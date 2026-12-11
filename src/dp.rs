@@ -255,46 +255,60 @@ pub fn learn_bins_dp(
     let m = intervals.len();
     let k_max = MAX_DP_BINS.min(m);
     let scale = (total_valid.max(1) as f64) / (sn as f64);
+    let meta_scaled = BIN_META_BITS / scale;
     let mut prefix_counts = vec![0u64; m + 1];
     for i in 0..m {
         prefix_counts[i + 1] = prefix_counts[i] + intervals[i].count;
     }
     let log2_sn = log2_f64(sn as f64);
 
-    let bin_cost = |l: usize, r: usize| -> f64 {
-        let c = prefix_counts[r] - prefix_counts[l];
-        let span = intervals[r - 1].max - intervals[l].min;
-        let ebits = if span == 0 {
-            0u32
-        } else {
-            64 - span.leading_zeros()
-        };
-        let c_f = c as f64;
-        (c_f * scale) * (log2_sn - log2_f64(c_f) + f64::from(ebits)) + BIN_META_BITS
-    };
-
-    let mut prev = vec![f64::INFINITY; m + 1];
-    let mut curr = vec![f64::INFINITY; m + 1];
-    let mut parent = vec![vec![0u16; m + 1]; k_max + 1];
+    // Precompute interval costs `cost[(j - 1) * m + l]` once for all `0 <= l < j <= m`.
+    // Storing rows by `j` makes the inner `l` scan contiguous in both `prev` and `cost`,
+    // eliminating redundant `log2_f64` calls across all `k` iterations.
+    let mut cost = vec![0.0f64; m * m];
     for j in 1..=m {
-        prev[j] = bin_cost(0, j);
+        let max_j = intervals[j - 1].max;
+        let pc_j = prefix_counts[j];
+        let row = &mut cost[(j - 1) * m..(j - 1) * m + j];
+        for l in 0..j {
+            let c = pc_j - prefix_counts[l];
+            let span = max_j - intervals[l].min;
+            let ebits = if span == 0 {
+                0u32
+            } else {
+                64 - span.leading_zeros()
+            };
+            let c_f = c as f64;
+            row[l] = c_f * (log2_sn - log2_f64(c_f) + f64::from(ebits)) + meta_scaled;
+        }
+    }
+
+    let stride = m + 1;
+    let mut prev = vec![f64::INFINITY; stride];
+    let mut curr = vec![f64::INFINITY; stride];
+    let mut parent = vec![0u16; (k_max + 1) * stride];
+    for j in 1..=m {
+        prev[j] = cost[(j - 1) * m];
     }
     let mut best_k = 1usize;
     let mut best_cost = prev[m];
     for k in 2..=k_max {
         curr.fill(f64::INFINITY);
+        let parent_row = &mut parent[k * stride..(k + 1) * stride];
         for j in k..=m {
+            let row = &cost[(j - 1) * m..(j - 1) * m + j];
+            let prev_s = &prev[..j];
             let mut best = f64::INFINITY;
             let mut best_i = k - 1;
             for l in (k - 1)..j {
-                let c = prev[l] + bin_cost(l, j);
+                let c = prev_s[l] + row[l];
                 if c < best {
                     best = c;
                     best_i = l;
                 }
             }
             curr[j] = best;
-            parent[k][j] = best_i as u16;
+            parent_row[j] = best_i as u16;
         }
         if curr[m] < best_cost {
             best_cost = curr[m];
@@ -309,7 +323,7 @@ pub fn learn_bins_dp(
     let mut dp_ranges = Vec::with_capacity(best_k);
     let mut j = m;
     for k in (1..=best_k).rev() {
-        let l = parent[k][j] as usize;
+        let l = parent[k * stride + j] as usize;
         dp_ranges.push((intervals[l].min, intervals[j - 1].max));
         j = l;
     }
