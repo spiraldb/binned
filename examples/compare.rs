@@ -1022,8 +1022,10 @@ fn load_u64_file(path: &Path) -> Vec<u64> {
     let bytes = fs::read(path).unwrap();
     let count = (bytes.len() / 8).min(MAX_REAL_ROWS);
     bytes[..count * 8]
-        .chunks_exact(8)
-        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|&c| u64::from_le_bytes(c))
         .collect()
 }
 
@@ -1031,8 +1033,10 @@ fn load_f64_file(path: &Path) -> Vec<f64> {
     let bytes = fs::read(path).unwrap();
     let count = (bytes.len() / 8).min(MAX_REAL_ROWS);
     bytes[..count * 8]
-        .chunks_exact(8)
-        .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|&c| f64::from_le_bytes(c))
         .collect()
 }
 
