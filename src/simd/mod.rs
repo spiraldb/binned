@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 SpiralDB, Inc. and the Vortex contributors
 
-//! ISA-specific SIMD kernels for 4-way interleaved unpacking.
+//! ISA-specific SIMD kernels for 4-way interleaved packing and unpacking.
 
 use crate::pack::DecodeLuts;
 
@@ -11,6 +11,8 @@ mod avx2;
 mod avx512;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
 mod neon;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+mod pow2;
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
@@ -44,6 +46,39 @@ fn has_avx2() -> bool {
     {
         false
     }
+}
+
+/// Packs narrow Pow2 blocks with SIMD, preserving the scalar stream layout.
+///
+/// # Safety
+///
+/// `max_ebits` bounds every value's remainder width. Each lane needs capacity for
+/// `ceil(vals.len() / 4) * max_ebits` bits plus 16 bytes of trailing slack.
+#[inline]
+pub(crate) unsafe fn try_pack_pow2(
+    vals: &[u64],
+    syms: &mut [u8],
+    max_ebits: u8,
+    lanes: [&mut [u8]; 4],
+) -> Option<[usize; 4]> {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if max_ebits <= 28 && vals.len() >= 8 && has_avx2() {
+        #[cfg(target_feature = "avx512cd")]
+        let has_cd = true;
+        #[cfg(all(not(target_feature = "avx512cd"), feature = "std"))]
+        let has_cd = std::arch::is_x86_feature_detected!("avx512cd");
+        #[cfg(all(not(target_feature = "avx512cd"), not(feature = "std")))]
+        let has_cd = false;
+
+        if has_avx512f() && has_cd {
+            // SAFETY: Required CPU features were checked. Caller guarantees lane capacity.
+            return Some(unsafe { pow2::pack_avx512(vals, syms, lanes) });
+        }
+        // SAFETY: AVX2 was checked. Caller guarantees lane capacity.
+        return Some(unsafe { pow2::pack_avx2(vals, syms, lanes) });
+    }
+    let _ = (vals, syms, max_ebits, lanes);
+    None
 }
 
 /// Dispatches to an ISA-specific SIMD 4-way `u64` unpacker if available. Returns `true` if handled.

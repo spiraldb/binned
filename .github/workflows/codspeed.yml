@@ -116,6 +116,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - features: avx2
+            family: c7i.metal-24xl
+            image: ubuntu24-full-x64
+            rustflags: "-C target-feature=+avx2,+popcnt -C force-frame-pointers=yes"
           - features: avx512
             family: c7i.metal-24xl
             image: ubuntu24-full-x64
