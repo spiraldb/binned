@@ -1,0 +1,61 @@
+[package]
+name = "binned"
+version = "0.1.0-unstable.1"
+description = "DP-learned and power-of-2 binned numeric compression with 4-way interleaved bitpacking"
+license = "Apache-2.0"
+repository = "https://github.com/spiraldb/binned"
+readme = "README.md"
+authors = ["SpiralDB <hello@spiraldb.com>"]
+keywords = ["binned", "compression", "codec", "numeric", "bitpacking"]
+categories = ["compression"]
+edition = "2024"
+rust-version = "1.91"
+exclude = [".github/*", "release-plz.toml", "renovate.json", ".git/*"]
+
+[features]
+default = []
+std = []
+
+[dependencies]
+
+[dev-dependencies]
+divan = { package = "codspeed-divan-compat", version = "6.1" }
+hegeltest = "0.54.3"
+rand = "0.9"
+
+[[bench]]
+name = "binned"
+harness = false
+
+[profile.bench]
+codegen-units = 1
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints.rust]
+warnings = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unexpected_cfgs = { level = "deny", check-cfg = ['cfg(codspeed)'] }
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+# enable pedantic lint group with overrides
+pedantic = { level = "deny", priority = -1 }
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+missing_errors_doc = "allow"
+needless_range_loop = "allow"
+too_many_lines = "allow"
+# opt-in to members of the "restrictions" lint group
+if_then_some_else_none = "deny"
+mem_forget = "deny"
+or_fun_call = "deny"
+panic = "deny"
+same_name_method = "deny"
+self_named_module_files = "deny"
+tests_outside_test_module = "deny"
+unwrap_used = "deny"
+use_debug = "deny"
