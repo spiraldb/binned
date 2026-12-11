@@ -9,10 +9,25 @@ on:
   push:
     branches:
       - develop
+  workflow_dispatch:
 
 jobs:
+  oidc-dry-run:
+    name: OIDC dry-run
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Authenticate with crates.io (OIDC dry-run)
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+      - name: Verify token issued
+        env:
+          TOKEN: ${{ steps.auth.outputs.token }}
+        run: test -n "$TOKEN"
+
   release-plz:
     name: Release-plz
+    if: github.event_name != 'workflow_dispatch'
     runs-on: >-
       ${{ github.repository == 'spiraldb/binned'
           && format('runs-on={0}/family=c7i.2xlarge/image=ubuntu24-full-x64/tag=ci-release-plz', github.run_id)
