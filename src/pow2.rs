@@ -34,11 +34,7 @@ pub const POW2_EBITS: [u8; 65] = {
 #[inline]
 #[must_use]
 pub const fn pow2_sym(v: u64) -> u8 {
-    if v == 0 {
-        0
-    } else {
-        (64 - v.leading_zeros()) as u8
-    }
+    (64 - v.leading_zeros()) as u8
 }
 
 /// Encodes non-negative `u64` values using the implicit `Pow2` bin table (`O(1)` `leading_zeros`,
@@ -52,11 +48,13 @@ pub fn encode_pow2_u64(vals: &[u64], block_size: usize) -> (Vec<u8>, Vec<u8>, Ve
         return (Vec::new(), Vec::new(), Vec::new(), 0);
     }
     let block_size = block_size.max(1);
-    let mut max_val = 0u64;
+    // The highest set bit of the bitwise OR equals the highest set bit of the maximum,
+    // and auto-vectorizes cleanly without a loop-carried compare/select chain.
+    let mut or_val = 0u64;
     for &v in vals {
-        max_val = max_val.max(v);
+        or_val |= v;
     }
-    let max_sym = pow2_sym(max_val);
+    let max_sym = pow2_sym(or_val);
     let max_ebits = POW2_EBITS[usize::from(max_sym)];
     let mut syms = vec![0u8; n];
     if max_ebits == 0 {
@@ -81,11 +79,6 @@ pub fn encode_pow2_u64(vals: &[u64], block_size: usize) -> (Vec<u8>, Vec<u8>, Ve
 
     for (block_vals, block_syms) in vals.chunks(block_size).zip(syms.chunks_mut(block_size)) {
         let blen = block_vals.len();
-        l0[..prev_b[0].min(lane_max_bytes)].fill(0);
-        l1[..prev_b[1].min(lane_max_bytes)].fill(0);
-        l2[..prev_b[2].min(lane_max_bytes)].fill(0);
-        l3[..prev_b[3].min(lane_max_bytes)].fill(0);
-
         let (mut bo0, mut bo1, mut bo2, mut bo3) = (0usize, 0usize, 0usize, 0usize);
         let quads = blen / 4;
         let (p0, p1, p2, p3) = (
@@ -94,62 +87,266 @@ pub fn encode_pow2_u64(vals: &[u64], block_size: usize) -> (Vec<u8>, Vec<u8>, Ve
             l2.as_mut_ptr(),
             l3.as_mut_ptr(),
         );
-        // SAFETY: lane scratch buffers are sized for `lane_cap * max_ebits` bits + 16 bytes slack.
-        unsafe {
-            for q in 0..quads {
-                let base = q * 4;
-                let u0 = *block_vals.get_unchecked(base);
-                let u1 = *block_vals.get_unchecked(base + 1);
-                let u2 = *block_vals.get_unchecked(base + 2);
-                let u3 = *block_vals.get_unchecked(base + 3);
-                let s0 = pow2_sym(u0);
-                let s1 = pow2_sym(u1);
-                let s2 = pow2_sym(u2);
-                let s3 = pow2_sym(u3);
-                *block_syms.get_unchecked_mut(base) = s0;
-                *block_syms.get_unchecked_mut(base + 1) = s1;
-                *block_syms.get_unchecked_mut(base + 2) = s2;
-                *block_syms.get_unchecked_mut(base + 3) = s3;
-                let eb0 = *POW2_EBITS.get_unchecked(usize::from(s0));
-                let eb1 = *POW2_EBITS.get_unchecked(usize::from(s1));
-                let eb2 = *POW2_EBITS.get_unchecked(usize::from(s2));
-                let eb3 = *POW2_EBITS.get_unchecked(usize::from(s3));
-                write_bits_u128(
-                    p0,
-                    bo0,
-                    u0.wrapping_sub(*POW2_LOWERS.get_unchecked(usize::from(s0))),
-                );
-                write_bits_u128(
-                    p1,
-                    bo1,
-                    u1.wrapping_sub(*POW2_LOWERS.get_unchecked(usize::from(s1))),
-                );
-                write_bits_u128(
-                    p2,
-                    bo2,
-                    u2.wrapping_sub(*POW2_LOWERS.get_unchecked(usize::from(s2))),
-                );
-                write_bits_u128(
-                    p3,
-                    bo3,
-                    u3.wrapping_sub(*POW2_LOWERS.get_unchecked(usize::from(s3))),
-                );
-                bo0 += usize::from(eb0);
-                bo1 += usize::from(eb1);
-                bo2 += usize::from(eb2);
-                bo3 += usize::from(eb3);
+
+        if max_ebits <= 28 {
+            // 2-quad (8-element) fused pure-write 64-bit register bit-buffer path:
+            // since `eb <= 28`, `(bo & 7) + eb_a + eb_b <= 7 + 28 + 28 = 63`, so two consecutive
+            // elements per lane pack into a single 64-bit store (halving store pressure).
+            let (mut buf0, mut buf1, mut buf2, mut buf3) = (0u64, 0u64, 0u64, 0u64);
+            let sym_ptr = block_syms.as_mut_ptr();
+            let pairs = blen / 8;
+            // SAFETY: lane scratch buffers are sized for `lane_cap * max_ebits` bits + 16B slack,
+            // and `eb <= 28` so `(bo & 7) + eb_a + eb_b <= 63`.
+            unsafe {
+                for p in 0..pairs {
+                    let base = p * 8;
+                    let u0a = *block_vals.get_unchecked(base);
+                    let u1a = *block_vals.get_unchecked(base + 1);
+                    let u2a = *block_vals.get_unchecked(base + 2);
+                    let u3a = *block_vals.get_unchecked(base + 3);
+                    let u0b = *block_vals.get_unchecked(base + 4);
+                    let u1b = *block_vals.get_unchecked(base + 5);
+                    let u2b = *block_vals.get_unchecked(base + 6);
+                    let u3b = *block_vals.get_unchecked(base + 7);
+
+                    let s0a = pow2_sym(u0a);
+                    let s1a = pow2_sym(u1a);
+                    let s2a = pow2_sym(u2a);
+                    let s3a = pow2_sym(u3a);
+                    let s0b = pow2_sym(u0b);
+                    let s1b = pow2_sym(u1b);
+                    let s2b = pow2_sym(u2b);
+                    let s3b = pow2_sym(u3b);
+
+                    sym_ptr
+                        .add(base)
+                        .cast::<u64>()
+                        .write_unaligned(u64::from_le_bytes([
+                            s0a, s1a, s2a, s3a, s0b, s1b, s2b, s3b,
+                        ]));
+
+                    let b0_a = usize::from(s0a.saturating_sub(1));
+                    let b1_a = usize::from(s1a.saturating_sub(1));
+                    let b2_a = usize::from(s2a.saturating_sub(1));
+                    let b3_a = usize::from(s3a.saturating_sub(1));
+                    let b0_b = usize::from(s0b.saturating_sub(1));
+                    let b1_b = usize::from(s1b.saturating_sub(1));
+                    let b2_b = usize::from(s2b.saturating_sub(1));
+                    let b3_b = usize::from(s3b.saturating_sub(1));
+
+                    let d0a = u0a & !(!0u64 << b0_a);
+                    let d1a = u1a & !(!0u64 << b1_a);
+                    let d2a = u2a & !(!0u64 << b2_a);
+                    let d3a = u3a & !(!0u64 << b3_a);
+                    let d0b = u0b & !(!0u64 << b0_b);
+                    let d1b = u1b & !(!0u64 << b1_b);
+                    let d2b = u2b & !(!0u64 << b2_b);
+                    let d3b = u3b & !(!0u64 << b3_b);
+
+                    let sh0 = bo0 & 7;
+                    let w0 = buf0 | (d0a << sh0) | (d0b << (sh0 + b0_a));
+                    p0.add(bo0 >> 3).cast::<u64>().write_unaligned(w0);
+                    let tot0 = b0_a + b0_b;
+                    buf0 = w0 >> ((sh0 + tot0) & !7);
+                    bo0 += tot0;
+
+                    let sh1 = bo1 & 7;
+                    let w1 = buf1 | (d1a << sh1) | (d1b << (sh1 + b1_a));
+                    p1.add(bo1 >> 3).cast::<u64>().write_unaligned(w1);
+                    let tot1 = b1_a + b1_b;
+                    buf1 = w1 >> ((sh1 + tot1) & !7);
+                    bo1 += tot1;
+
+                    let sh2 = bo2 & 7;
+                    let w2 = buf2 | (d2a << sh2) | (d2b << (sh2 + b2_a));
+                    p2.add(bo2 >> 3).cast::<u64>().write_unaligned(w2);
+                    let tot2 = b2_a + b2_b;
+                    buf2 = w2 >> ((sh2 + tot2) & !7);
+                    bo2 += tot2;
+
+                    let sh3 = bo3 & 7;
+                    let w3 = buf3 | (d3a << sh3) | (d3b << (sh3 + b3_a));
+                    p3.add(bo3 >> 3).cast::<u64>().write_unaligned(w3);
+                    let tot3 = b3_a + b3_b;
+                    buf3 = w3 >> ((sh3 + tot3) & !7);
+                    bo3 += tot3;
+                }
+                for q in (pairs * 2)..quads {
+                    let base = q * 4;
+                    let u0 = *block_vals.get_unchecked(base);
+                    let u1 = *block_vals.get_unchecked(base + 1);
+                    let u2 = *block_vals.get_unchecked(base + 2);
+                    let u3 = *block_vals.get_unchecked(base + 3);
+
+                    let s0 = pow2_sym(u0);
+                    let s1 = pow2_sym(u1);
+                    let s2 = pow2_sym(u2);
+                    let s3 = pow2_sym(u3);
+                    sym_ptr
+                        .add(base)
+                        .cast::<u32>()
+                        .write_unaligned(u32::from_le_bytes([s0, s1, s2, s3]));
+
+                    let eb0 = usize::from(s0.saturating_sub(1));
+                    let eb1 = usize::from(s1.saturating_sub(1));
+                    let eb2 = usize::from(s2.saturating_sub(1));
+                    let eb3 = usize::from(s3.saturating_sub(1));
+
+                    let d0 = u0 & !(!0u64 << eb0);
+                    let d1 = u1 & !(!0u64 << eb1);
+                    let d2 = u2 & !(!0u64 << eb2);
+                    let d3 = u3 & !(!0u64 << eb3);
+
+                    let sh0 = bo0 & 7;
+                    let w0 = buf0 | (d0 << sh0);
+                    p0.add(bo0 >> 3).cast::<u64>().write_unaligned(w0);
+                    buf0 = w0 >> ((sh0 + eb0) & !7);
+                    bo0 += eb0;
+
+                    let sh1 = bo1 & 7;
+                    let w1 = buf1 | (d1 << sh1);
+                    p1.add(bo1 >> 3).cast::<u64>().write_unaligned(w1);
+                    buf1 = w1 >> ((sh1 + eb1) & !7);
+                    bo1 += eb1;
+
+                    let sh2 = bo2 & 7;
+                    let w2 = buf2 | (d2 << sh2);
+                    p2.add(bo2 >> 3).cast::<u64>().write_unaligned(w2);
+                    buf2 = w2 >> ((sh2 + eb2) & !7);
+                    bo2 += eb2;
+
+                    let sh3 = bo3 & 7;
+                    let w3 = buf3 | (d3 << sh3);
+                    p3.add(bo3 >> 3).cast::<u64>().write_unaligned(w3);
+                    buf3 = w3 >> ((sh3 + eb3) & !7);
+                    bo3 += eb3;
+                }
+                for i in (quads * 4)..blen {
+                    let val = *block_vals.get_unchecked(i);
+                    let sym = pow2_sym(val);
+                    *block_syms.get_unchecked_mut(i) = sym;
+                    let eb = usize::from(sym.saturating_sub(1));
+                    let delta = val & !(!0u64 << eb);
+                    let sh = bo0 & 7;
+                    let word = buf0 | (delta << sh);
+                    p0.add(bo0 >> 3).cast::<u64>().write_unaligned(word);
+                    buf0 = word >> ((sh + eb) & !7);
+                    bo0 += eb;
+                }
             }
-            for i in (quads * 4)..blen {
-                let u = *block_vals.get_unchecked(i);
-                let s = pow2_sym(u);
-                *block_syms.get_unchecked_mut(i) = s;
-                let eb = *POW2_EBITS.get_unchecked(usize::from(s));
-                write_bits_u128(
-                    p0,
-                    bo0,
-                    u.wrapping_sub(*POW2_LOWERS.get_unchecked(usize::from(s))),
-                );
-                bo0 += usize::from(eb);
+        } else if max_ebits <= 56 {
+            // Pure-write 64-bit register bit-buffer path: zero memory reads from lane scratch
+            // buffers, zero store-to-load forwarding stalls, and zero per-block memsets.
+            let (mut buf0, mut buf1, mut buf2, mut buf3) = (0u64, 0u64, 0u64, 0u64);
+            let sym_ptr = block_syms.as_mut_ptr();
+            // SAFETY: lane scratch buffers are sized for `lane_cap * max_ebits` bits + 16B slack,
+            // and `eb <= 56` so `(bo & 7) + eb <= 63`.
+            unsafe {
+                for q in 0..quads {
+                    let base = q * 4;
+                    let u0 = *block_vals.get_unchecked(base);
+                    let u1 = *block_vals.get_unchecked(base + 1);
+                    let u2 = *block_vals.get_unchecked(base + 2);
+                    let u3 = *block_vals.get_unchecked(base + 3);
+
+                    let s0 = pow2_sym(u0);
+                    let s1 = pow2_sym(u1);
+                    let s2 = pow2_sym(u2);
+                    let s3 = pow2_sym(u3);
+                    sym_ptr
+                        .add(base)
+                        .cast::<u32>()
+                        .write_unaligned(u32::from_le_bytes([s0, s1, s2, s3]));
+
+                    let eb0 = usize::from(s0.saturating_sub(1));
+                    let eb1 = usize::from(s1.saturating_sub(1));
+                    let eb2 = usize::from(s2.saturating_sub(1));
+                    let eb3 = usize::from(s3.saturating_sub(1));
+
+                    let d0 = u0 & !(!0u64 << eb0);
+                    let d1 = u1 & !(!0u64 << eb1);
+                    let d2 = u2 & !(!0u64 << eb2);
+                    let d3 = u3 & !(!0u64 << eb3);
+
+                    let sh0 = bo0 & 7;
+                    let w0 = buf0 | (d0 << sh0);
+                    p0.add(bo0 >> 3).cast::<u64>().write_unaligned(w0);
+                    buf0 = w0 >> ((sh0 + eb0) & !7);
+                    bo0 += eb0;
+
+                    let sh1 = bo1 & 7;
+                    let w1 = buf1 | (d1 << sh1);
+                    p1.add(bo1 >> 3).cast::<u64>().write_unaligned(w1);
+                    buf1 = w1 >> ((sh1 + eb1) & !7);
+                    bo1 += eb1;
+
+                    let sh2 = bo2 & 7;
+                    let w2 = buf2 | (d2 << sh2);
+                    p2.add(bo2 >> 3).cast::<u64>().write_unaligned(w2);
+                    buf2 = w2 >> ((sh2 + eb2) & !7);
+                    bo2 += eb2;
+
+                    let sh3 = bo3 & 7;
+                    let w3 = buf3 | (d3 << sh3);
+                    p3.add(bo3 >> 3).cast::<u64>().write_unaligned(w3);
+                    buf3 = w3 >> ((sh3 + eb3) & !7);
+                    bo3 += eb3;
+                }
+                for i in (quads * 4)..blen {
+                    let val = *block_vals.get_unchecked(i);
+                    let sym = pow2_sym(val);
+                    *block_syms.get_unchecked_mut(i) = sym;
+                    let eb = usize::from(sym.saturating_sub(1));
+                    let delta = val & !(!0u64 << eb);
+                    let sh = bo0 & 7;
+                    let word = buf0 | (delta << sh);
+                    p0.add(bo0 >> 3).cast::<u64>().write_unaligned(word);
+                    buf0 = word >> ((sh + eb) & !7);
+                    bo0 += eb;
+                }
+            }
+        } else {
+            l0[..prev_b[0].min(lane_max_bytes)].fill(0);
+            l1[..prev_b[1].min(lane_max_bytes)].fill(0);
+            l2[..prev_b[2].min(lane_max_bytes)].fill(0);
+            l3[..prev_b[3].min(lane_max_bytes)].fill(0);
+            // SAFETY: lane scratch buffers are sized for `lane_cap * max_ebits` bits + 16B slack.
+            unsafe {
+                for q in 0..quads {
+                    let base = q * 4;
+                    let u0 = *block_vals.get_unchecked(base);
+                    let u1 = *block_vals.get_unchecked(base + 1);
+                    let u2 = *block_vals.get_unchecked(base + 2);
+                    let u3 = *block_vals.get_unchecked(base + 3);
+                    let s0 = pow2_sym(u0);
+                    let s1 = pow2_sym(u1);
+                    let s2 = pow2_sym(u2);
+                    let s3 = pow2_sym(u3);
+                    *block_syms.get_unchecked_mut(base) = s0;
+                    *block_syms.get_unchecked_mut(base + 1) = s1;
+                    *block_syms.get_unchecked_mut(base + 2) = s2;
+                    *block_syms.get_unchecked_mut(base + 3) = s3;
+                    let eb0 = usize::from(s0.saturating_sub(1));
+                    let eb1 = usize::from(s1.saturating_sub(1));
+                    let eb2 = usize::from(s2.saturating_sub(1));
+                    let eb3 = usize::from(s3.saturating_sub(1));
+                    write_bits_u128(p0, bo0, u0 & !(!0u64 << eb0));
+                    write_bits_u128(p1, bo1, u1 & !(!0u64 << eb1));
+                    write_bits_u128(p2, bo2, u2 & !(!0u64 << eb2));
+                    write_bits_u128(p3, bo3, u3 & !(!0u64 << eb3));
+                    bo0 += eb0;
+                    bo1 += eb1;
+                    bo2 += eb2;
+                    bo3 += eb3;
+                }
+                for i in (quads * 4)..blen {
+                    let u = *block_vals.get_unchecked(i);
+                    let s = pow2_sym(u);
+                    *block_syms.get_unchecked_mut(i) = s;
+                    let eb = usize::from(s.saturating_sub(1));
+                    write_bits_u128(p0, bo0, u & !(!0u64 << eb));
+                    bo0 += eb;
+                }
             }
         }
 

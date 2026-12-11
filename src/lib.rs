@@ -19,6 +19,7 @@ pub mod dp;
 pub mod float;
 pub mod pack;
 pub mod pow2;
+mod simd;
 
 pub use dp::find_bin_256;
 pub use dp::learn_bins_dp;
