@@ -19,13 +19,21 @@ std = []
 [dependencies]
 
 [dev-dependencies]
+alp = "0.0.6"
 divan = { package = "codspeed-divan-compat", version = "6.1" }
+fastlanes = { version = "0.8.3", features = ["runtime"] }
 hegeltest = "0.54.3"
+pco = "1.1.0"
+pivco = { version = "=0.1.0-unstable.4", features = ["std"] }
 rand = "0.9"
+zstd = "0.13.6"
 
 [[bench]]
 name = "binned"
 harness = false
+
+[[example]]
+name = "compare"
 
 [profile.bench]
 codegen-units = 1
