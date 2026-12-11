@@ -1,0 +1,10 @@
+# Read by the files in `benches/` with `env!`. BINNED_BENCH_SUFFIX is appended to every benchmark
+# name, so each walltime leg in `.github/workflows/codspeed.yml` reports into its own CodSpeed
+# series (`decode_avx512`, `decode_neon`) instead of sharing one with the other legs and with
+# simulation. CodSpeed identifies a walltime benchmark by its leaf name and arguments, so the
+# suffix has to be on the leaf name.
+#
+# The empty default is what a plain `cargo bench` and the simulation job want: bare names. It is
+# not `force`d, so the value a CI leg exports wins.
+[env]
+BINNED_BENCH_SUFFIX = ""

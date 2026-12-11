@@ -1,0 +1,154 @@
+name: Codspeed Benchmarking
+
+# Modelled on spiraldb/pivco's `.github/workflows/codspeed.yml`: one simulation job, and walltime
+# jobs on metal hosts for each CPU feature set, on RunsOn runners. Each runner is pinned to one
+# instance type and is never spot, because CodSpeed results depend on the CPU and a reclaimed host
+# would lose the run.
+concurrency:
+  group: >-
+    ${{ github.workflow }}-${{ github.event.action == 'labeled' && github.event.label.name != 'bench/codspeed'
+        && format('label-{0}', github.run_id)
+        || github.event_name == 'push' && format('{0}-{1}', github.ref, github.sha)
+        || format('{0}-{1}', github.event.pull_request.head.repo.full_name || github.repository, github.head_ref || github.ref_name) }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/develop' }}
+
+on:
+  push:
+    branches: [develop]
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, labeled]
+  workflow_dispatch: { }
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  changes:
+    name: "Detect benchmark changes"
+    if: >-
+      github.event.pull_request.draft != true
+      && (github.event.action != 'labeled' || github.event.label.name == 'bench/codspeed')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pull-requests: read
+    outputs:
+      run-codspeed: >-
+        ${{ github.event_name != 'pull_request'
+            || contains(github.event.pull_request.labels.*.name, 'bench/codspeed')
+            || steps.filter.outputs.bench == 'true'
+            || steps.filter.outputs.code == 'true' }}
+      run-codspeed-walltime: >-
+        ${{ github.event_name != 'pull_request'
+            || contains(github.event.pull_request.labels.*.name, 'bench/codspeed')
+            || steps.filter.outputs.bench == 'true' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: github.event_name == 'pull_request'
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
+        id: filter
+        if: github.event_name == 'pull_request'
+        with:
+          filters: |
+            bench:
+              - "benches/**"
+              - ".cargo/**"
+              - "scripts/bench-taskset.sh"
+              - "scripts/setup-benchmark.sh"
+              - ".github/actions/setup-codspeed/**"
+              - ".github/actions/setup-rust/**"
+              - ".github/actions/system-info/**"
+              - ".github/workflows/codspeed.yml"
+            code:
+              - "**/*.rs"
+              - "Cargo.toml"
+              - "Cargo.lock"
+              - "rust-toolchain.toml"
+
+  bench-codspeed:
+    name: "Benchmark with Codspeed (simulation)"
+    needs: [changes]
+    if: needs.changes.outputs.run-codspeed == 'true'
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 45
+    runs-on: >-
+      ${{ github.repository == 'spiraldb/binned'
+          && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+          && format('runs-on={0}/family=c7i.2xlarge/image=ubuntu24-full-x64/spot=false/tag=bench-codspeed', github.run_id)
+          || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/setup-rust
+      - uses: ./.github/actions/system-info
+      - name: Install Codspeed
+        uses: ./.github/actions/setup-codspeed
+      - name: Build benchmarks
+        env:
+          RUSTFLAGS: "-C target-feature=+avx2,+popcnt -C force-frame-pointers=yes"
+        run: cargo codspeed build --locked --profile bench
+      - name: Run benchmarks
+        uses: CodSpeedHQ/action@af75f77f17a054769abefaa42fe8dc2975469b5f # v5.6.3
+        env:
+          CODSPEED_PROCESS_ISOLATION: "false"
+          MALLOC_TRIM_THRESHOLD_: "1073741824"
+          MALLOC_TOP_PAD_: "67108864"
+        with:
+          run: cargo codspeed run
+          mode: "simulation"
+          cache-instruments: "false"
+
+  bench-codspeed-walltime:
+    needs: [changes]
+    if: >-
+      github.repository == 'spiraldb/binned'
+      && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      && needs.changes.outputs.run-codspeed-walltime == 'true'
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - features: avx512
+            family: c7i.metal-24xl
+            image: ubuntu24-full-x64
+            rustflags: >-
+              -C target-feature=+avx512f,+avx512bw,+avx512cd,+avx512dq,+avx512vl,+avx512ifma,+avx512vbmi,+avx512vbmi2,+avx512vnni,+avx512bitalg,+avx512vpopcntdq,+avx512bf16,+avx512fp16
+              -C force-frame-pointers=yes
+          - features: neon
+            family: c7g.metal
+            image: ubuntu24-full-arm64
+            rustflags: "-C target-feature=+neon -C force-frame-pointers=yes"
+    name: "Benchmark with Codspeed (walltime: ${{ matrix.features }})"
+    timeout-minutes: 45
+    runs-on: >-
+      runs-on=${{ github.run_id }}/family=${{ matrix.family }}/image=${{ matrix.image }}/spot=false/tag=bench-codspeed-${{ matrix.features }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/setup-rust
+      - uses: ./.github/actions/system-info
+      - name: Install Codspeed
+        uses: ./.github/actions/setup-codspeed
+      - name: Build benchmarks
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+          BINNED_BENCH_SUFFIX: "_${{ matrix.features }}"
+        run: |
+          export CARGO_ENCODED_RUSTFLAGS="${RUSTFLAGS// /$'\x1f'}"
+          cargo codspeed build --locked -m walltime --profile bench
+      - name: Setup benchmark environment
+        run: sudo bash scripts/setup-benchmark.sh
+      - name: Run benchmarks
+        uses: CodSpeedHQ/action@af75f77f17a054769abefaa42fe8dc2975469b5f # v5.6.3
+        env:
+          DIVAN_SAMPLE_COUNT: "1000"
+        with:
+          run: bash scripts/bench-taskset.sh cargo codspeed run
+          mode: "walltime"
