@@ -1,10 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 SpiralDB, Inc. and the Vortex contributors
 
-//! ISA-specific SIMD kernels for 4-way interleaved unpacking.
+//! ISA-specific SIMD kernels for 4-way interleaved packing and unpacking.
 
 use crate::pack::DecodeLuts;
 
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little",
+    not(miri)
+))]
+mod arm_encode;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 mod avx2;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -203,5 +210,49 @@ pub(crate) unsafe fn try_unpack_4way_f64(
     {
         let _ = (syms, lane_byte_offs, raw_bits, luts, max_ebits, tz, dst);
         false
+    }
+}
+
+/// Packs narrow `Pow2` blocks with ARM SIMD when available.
+///
+/// # Safety
+/// Every value is less than 2^29. `syms` has room for all values and the four
+/// disjoint lanes each have room for their packed bits plus 16 bytes of slack.
+#[inline]
+pub(crate) unsafe fn try_pack_pow2_narrow(
+    vals: &[u64],
+    syms: &mut [u8],
+    lanes: [*mut u8; 4],
+) -> Option<[usize; 4]> {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little",
+        not(miri)
+    ))]
+    {
+        let has_sve = {
+            #[cfg(feature = "std")]
+            {
+                std::arch::is_aarch64_feature_detected!("sve")
+            }
+            #[cfg(not(feature = "std"))]
+            {
+                cfg!(target_feature = "sve")
+            }
+        };
+        // SAFETY: Feature checks passed and the caller upholds the buffer bounds.
+        return Some(unsafe {
+            if has_sve {
+                arm_encode::pack_sve(vals, syms, lanes)
+            } else {
+                arm_encode::pack_neon(vals, syms, lanes)
+            }
+        });
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = (vals, syms, lanes);
+        None
     }
 }
