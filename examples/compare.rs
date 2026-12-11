@@ -719,6 +719,7 @@ const FLOAT_CODECS: &[&str] = &[
     "binned+op",
     "binned+fl",
     "alp+fl",
+    "alp+bin+piv",
     "pco(o0)",
     "pco",
     "zstd(3)",
@@ -761,6 +762,53 @@ fn alp_fl_decode(enc: &AlpEncoded, tmp_u64: &mut [u64], out: &mut [f64]) {
 impl AlpEncoded {
     fn total_bytes(&self) -> usize {
         2 + self.packed_ints.total_bytes() + self.exc_pos.len() * 4 + self.exc_vals.len() * 8
+    }
+}
+
+struct AlpBinnedPivcoEncoded {
+    exponents: alp::Exponents,
+    binned: EncodedBinned,
+    syms_pha: Vec<u8>,
+    exc_pos: Vec<u32>,
+    exc_vals: Vec<f64>,
+}
+
+fn alp_binned_pivco_encode(input: &[f64], pha_opts: ByteOptions) -> AlpBinnedPivcoEncoded {
+    let (exponents, encoded, exc_pos_u64, exc_vals, _chunk_offsets) = f64::encode(input, None);
+    let binned = encode_i64_learned(&encoded, DEFAULT_BLOCK_SIZE);
+    let syms_pha = compress_bytes(&binned.bin_ids, pha_opts).unwrap();
+    let exc_pos: Vec<u32> = exc_pos_u64.into_iter().map(|p| p as u32).collect();
+    AlpBinnedPivcoEncoded {
+        exponents,
+        binned,
+        syms_pha,
+        exc_pos,
+        exc_vals,
+    }
+}
+
+fn alp_binned_pivco_decode(
+    enc: &AlpBinnedPivcoEncoded,
+    luts: &DecodeLuts,
+    tmp_i64: &mut [i64],
+    out: &mut [f64],
+) {
+    let syms = decompress_bytes(&enc.syms_pha).unwrap();
+    decode_binned_i64(&enc.binned, &syms, luts, tmp_i64);
+    for (dst, &i) in out.iter_mut().zip(tmp_i64.iter()) {
+        *dst = f64::decode_single(i, enc.exponents);
+    }
+    for (&pos, &val) in enc.exc_pos.iter().zip(enc.exc_vals.iter()) {
+        out[pos as usize] = val;
+    }
+}
+
+impl AlpBinnedPivcoEncoded {
+    fn total_bytes(&self) -> usize {
+        2 + binned_meta_and_raw_bytes(&self.binned)
+            + self.syms_pha.len()
+            + self.exc_pos.len() * 4
+            + self.exc_vals.len() * 8
     }
 }
 
@@ -879,6 +927,29 @@ fn bench_f64_column(name: &str, is_real: bool, input: &[f64]) -> ColumnResult {
         ),
     };
 
+    // 5b. ALP + Binned + Pivco(PHA)
+    let alp_bp = alp_binned_pivco_encode(input, pha_opts);
+    let alp_bp_luts = DecodeLuts::from_slices(&alp_bp.binned.lowers, &alp_bp.binned.ebits);
+    let mut tmp_i64 = vec![0i64; n];
+    alp_binned_pivco_decode(&alp_bp, &alp_bp_luts, &mut tmp_i64, &mut out);
+    for (a, b) in out.iter().zip(input.iter()) {
+        assert_eq!(a.to_bits(), b.to_bits(), "alp+bin+piv f64 failed on {name}");
+    }
+    let m_alp_bp = Metrics {
+        bpv: alp_bp.total_bytes() as f64 * 8.0 / n as f64,
+        enc_gbs: to_gbs(
+            raw_bytes,
+            time_median(|| alp_binned_pivco_encode(black_box(input), pha_opts)),
+        ),
+        dec_gbs: to_gbs(
+            raw_bytes,
+            time_median(|| {
+                alp_binned_pivco_decode(black_box(&alp_bp), &alp_bp_luts, &mut tmp_i64, &mut out);
+                out[0]
+            }),
+        ),
+    };
+
     // 6. pco order-0
     let pco_o0_cfg = ChunkConfig::default().with_delta_spec(DeltaSpec::NoOp);
     let pco_o0_bytes = simple_compress(input, &pco_o0_cfg).unwrap();
@@ -927,7 +998,9 @@ fn bench_f64_column(name: &str, is_real: bool, input: &[f64]) -> ColumnResult {
     ColumnResult {
         name: name.to_owned(),
         is_real,
-        metrics: vec![m_raw, m_pha, m_op, m_bfl, m_alp, m_pco0, m_pco, m_zstd],
+        metrics: vec![
+            m_raw, m_pha, m_op, m_bfl, m_alp, m_alp_bp, m_pco0, m_pco, m_zstd,
+        ],
     }
 }
 
