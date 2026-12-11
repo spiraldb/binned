@@ -380,6 +380,12 @@ pub unsafe fn unpack_block_4way_u64(
     );
     let quads = blen / 4;
     if max_ebits <= 57 {
+        // SAFETY: Caller upholds `unpack_block_4way_u64` preconditions and `1 <= max_ebits <= 57`.
+        if unsafe {
+            crate::simd::try_unpack_4way_u64(syms, lane_byte_offs, raw_bits, luts, dst_ordered)
+        } {
+            return;
+        }
         // SAFETY: Caller guarantees `raw_bits` has >= 16 bytes trailing slack and `dst_ordered.len() == blen`.
         unsafe {
             for q in 0..quads {
@@ -508,6 +514,14 @@ pub unsafe fn unpack_block_4way_f64(
         lane_byte_offs[3] * 8,
     );
     let quads = blen / 4;
+    if max_ebits <= 57 {
+        // SAFETY: Caller upholds `unpack_block_4way_f64` preconditions and `1 <= max_ebits <= 57`.
+        if unsafe {
+            crate::simd::try_unpack_4way_f64(syms, lane_byte_offs, raw_bits, luts, tz, dst)
+        } {
+            return;
+        }
+    }
     if tz == 0 && max_ebits <= 57 {
         // SAFETY: Caller guarantees `raw_bits` has >= 16 bytes trailing slack.
         unsafe {
@@ -658,6 +672,10 @@ pub unsafe fn unpack_block_4way_i64(
     );
     let quads = blen / 4;
     if max_ebits <= 57 {
+        // SAFETY: Caller upholds `unpack_block_4way_i64` preconditions and `1 <= max_ebits <= 57`.
+        if unsafe { crate::simd::try_unpack_4way_i64(syms, lane_byte_offs, raw_bits, luts, dst) } {
+            return;
+        }
         // SAFETY: Caller guarantees `raw_bits` has >= 16 bytes trailing slack.
         unsafe {
             for q in 0..quads {
