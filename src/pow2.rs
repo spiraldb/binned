@@ -43,6 +43,33 @@ pub const fn pow2_sym(v: u64) -> u8 {
 /// Returns `(bin_ids, raw_lane_offsets, raw_bits, max_ebits)`.
 #[must_use]
 pub fn encode_pow2_u64(vals: &[u64], block_size: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>, u8) {
+    if cfg!(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little",
+        not(miri)
+    )) && block_size >= 64
+    {
+        encode_pow2_impl::<true>(vals, block_size)
+    } else {
+        encode_pow2_impl::<false>(vals, block_size)
+    }
+}
+
+// Select once per column so small blocks do not pay for SIMD dispatch.
+// Keep the existing public scalar encoder body on non-ARM targets.
+#[cfg_attr(not(target_arch = "aarch64"), inline(always))]
+#[cfg_attr(
+    not(target_arch = "aarch64"),
+    expect(
+        clippy::inline_always,
+        reason = "preserve scalar encoder code generation"
+    )
+)]
+fn encode_pow2_impl<const SIMD: bool>(
+    vals: &[u64],
+    block_size: usize,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>, u8) {
     let n = vals.len();
     if n == 0 {
         return (Vec::new(), Vec::new(), Vec::new(), 0);
@@ -65,7 +92,9 @@ pub fn encode_pow2_u64(vals: &[u64], block_size: usize) -> (Vec<u8>, Vec<u8>, Ve
     }
 
     let num_blocks = n.div_ceil(block_size);
-    let lane_cap = block_size.div_ceil(4);
+    // All trailing values go to lane 0; account for both full and final blocks.
+    let last_block = n % block_size;
+    let lane_cap = (block_size / 4 + block_size % 4).max(last_block / 4 + last_block % 4);
     let lane_max_bytes = (lane_cap * usize::from(max_ebits)).div_ceil(8) + 16;
     let mut l0 = vec![0u8; lane_max_bytes];
     let mut l1 = vec![0u8; lane_max_bytes];
@@ -88,7 +117,16 @@ pub fn encode_pow2_u64(vals: &[u64], block_size: usize) -> (Vec<u8>, Vec<u8>, Ve
             l3.as_mut_ptr(),
         );
 
-        if max_ebits <= 28 {
+        let packed = if SIMD && max_ebits <= 28 && blen >= 64 {
+            // SAFETY: Values fit in 29 bits, symbols cover the block, and each
+            // lane scratch buffer has room for its packed bits plus 16B slack.
+            unsafe { crate::simd::try_pack_pow2_narrow(block_vals, block_syms, [p0, p1, p2, p3]) }
+        } else {
+            None
+        };
+        if let Some(offsets) = packed {
+            [bo0, bo1, bo2, bo3] = offsets;
+        } else if max_ebits <= 28 {
             // 2-quad (8-element) fused pure-write 64-bit register bit-buffer path:
             // since `eb <= 28`, `(bo & 7) + eb_a + eb_b <= 7 + 28 + 28 = 63`, so two consecutive
             // elements per lane pack into a single 64-bit store (halving store pressure).
@@ -374,4 +412,76 @@ pub fn encode_pow2_u64(vals: &[u64], block_size: usize) -> (Vec<u8>, Vec<u8>, Ve
     raw_lane_offsets.extend_from_slice(&end_off.to_le_bytes());
     raw_bits.resize(raw_bits.len() + 16, 0);
     (syms, raw_lane_offsets, raw_bits, max_ebits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Deliberately bit-at-a-time: independent of the SIMD and scalar bit buffers.
+    fn reference(vals: &[u64], block_size: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>, u8) {
+        let syms: Vec<_> = vals.iter().map(|&v| pow2_sym(v)).collect();
+        let max_ebits = syms.iter().copied().max().unwrap_or(0).saturating_sub(1);
+        if max_ebits == 0 {
+            return (syms, Vec::new(), Vec::new(), 0);
+        }
+        let mut offsets = Vec::new();
+        let mut raw = Vec::new();
+        for block in vals.chunks(block_size.max(1)) {
+            let mut lanes: [Vec<u8>; 4] = core::array::from_fn(|_| Vec::new());
+            let mut bits = [0usize; 4];
+            for (i, &v) in block.iter().enumerate() {
+                let lane = if i < block.len() / 4 * 4 { i % 4 } else { 0 };
+                let eb = pow2_sym(v).saturating_sub(1);
+                for bit in 0..eb {
+                    if bits[lane] % 8 == 0 {
+                        lanes[lane].push(0);
+                    }
+                    lanes[lane][bits[lane] / 8] |= (((v >> bit) & 1) as u8) << (bits[lane] % 8);
+                    bits[lane] += 1;
+                }
+            }
+            for lane in lanes {
+                offsets.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+                raw.extend_from_slice(&lane);
+            }
+        }
+        offsets.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        raw.resize(raw.len() + 16, 0);
+        (syms, offsets, raw, max_ebits)
+    }
+
+    #[test]
+    fn pow2_stream_matches_reference() {
+        for width in [0, 1, 7, 8, 15, 24, 25, 27, 28, 29, 55, 56, 57, 63] {
+            let top = 1u64 << width;
+            let mask = top | (top - 1);
+            let mut seed = 42u64;
+            let vals: Vec<_> = (0..131)
+                .map(|i| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    match i % 8 {
+                        0 => 0,
+                        1 => 1,
+                        2 => top - 1,
+                        3 => top,
+                        4 => mask,
+                        _ => seed & mask,
+                    }
+                })
+                .collect();
+            for block_size in [0, 1, 3, 4, 5, 7, 8, 9, 11, 15, 16, 17, 31, 32, 33, 64, 8192] {
+                for input in [&[][..], &vals[..7], &vals[1..]] {
+                    assert_eq!(
+                        encode_pow2_u64(input, block_size),
+                        reference(input, block_size),
+                        "width={width}, block_size={block_size}, len={}",
+                        input.len()
+                    );
+                }
+            }
+        }
+    }
 }
