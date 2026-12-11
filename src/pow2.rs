@@ -81,6 +81,15 @@ pub fn encode_pow2_u64(vals: &[u64], block_size: usize) -> (Vec<u8>, Vec<u8>, Ve
         let blen = block_vals.len();
         let (mut bo0, mut bo1, mut bo2, mut bo3) = (0usize, 0usize, 0usize, 0usize);
         let quads = blen / 4;
+        // SAFETY: The global OR bounds every remainder width; scratch lanes include 16B slack.
+        let simd_bits = unsafe {
+            crate::simd::try_pack_pow2(
+                block_vals,
+                block_syms,
+                max_ebits,
+                [&mut l0, &mut l1, &mut l2, &mut l3],
+            )
+        };
         let (p0, p1, p2, p3) = (
             l0.as_mut_ptr(),
             l1.as_mut_ptr(),
@@ -88,7 +97,9 @@ pub fn encode_pow2_u64(vals: &[u64], block_size: usize) -> (Vec<u8>, Vec<u8>, Ve
             l3.as_mut_ptr(),
         );
 
-        if max_ebits <= 28 {
+        if let Some(bits) = simd_bits {
+            [bo0, bo1, bo2, bo3] = bits;
+        } else if max_ebits <= 28 {
             // 2-quad (8-element) fused pure-write 64-bit register bit-buffer path:
             // since `eb <= 28`, `(bo & 7) + eb_a + eb_b <= 7 + 28 + 28 = 63`, so two consecutive
             // elements per lane pack into a single 64-bit store (halving store pressure).
@@ -374,4 +385,50 @@ pub fn encode_pow2_u64(vals: &[u64], block_size: usize) -> (Vec<u8>, Vec<u8>, Ve
     raw_lane_offsets.extend_from_slice(&end_off.to_le_bytes());
     raw_bits.resize(raw_bits.len() + 16, 0);
     (syms, raw_lane_offsets, raw_bits, max_ebits)
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+
+    use super::POW2_EBITS;
+    use super::POW2_LOWERS;
+    use super::encode_pow2_u64;
+    use super::pow2_sym;
+    use crate::pack::pack_4way_from_ordered;
+
+    #[test]
+    fn pow2_matches_explicit_stream_at_width_and_block_boundaries() {
+        for width in 0..=30 {
+            let mask = if width == 0 {
+                0
+            } else {
+                u64::MAX >> (64 - width)
+            };
+            let vals: Vec<u64> = (0..259u64)
+                .map(|i| match i % 8 {
+                    0 => 0,
+                    1 => 1 & mask,
+                    2 => mask,
+                    3 => (mask / 2 + 1) & mask,
+                    _ => i.wrapping_mul(0x9e37_79b9_7f4a_7c15) & mask,
+                })
+                .collect();
+            let last = usize::from(pow2_sym(mask)) + 1;
+            for block_size in [0, 1, 3, 7, 8, 9, 15, 16, 17, 31, 64, 65, 128, 8192] {
+                let (syms, offsets, raw, _) = encode_pow2_u64(&vals, block_size);
+                let expected = pack_4way_from_ordered(
+                    &vals,
+                    &POW2_LOWERS[..last],
+                    &POW2_EBITS[..last],
+                    block_size,
+                );
+                assert_eq!(
+                    (syms, offsets, raw),
+                    expected,
+                    "width {width}, block size {block_size}"
+                );
+            }
+        }
+    }
 }
