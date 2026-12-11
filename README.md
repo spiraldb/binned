@@ -14,6 +14,10 @@ Two bin-table modes share the exact same remainder layout:
 - **Implicit `Pow2` bins** (`0, 1, 2..3, 4..7, ...`): zero bin-table metadata overhead, `O(1)` `leading_zeros` encoding for non-negative integers.
 - **DP-learned `Explicit` bins**: sampled dynamic programming picks up to 256 contiguous variable-width `[lower, lower + 2^ebits)` bins with zero patches, supporting arbitrary signed integers and floats with `FloatQuant` trailing-zero shift (`tz`).
 
+On little-endian AArch64, Pow2 encoding uses NEON for values below `2^29`.
+SVE scatter stores are selected with `-C target-feature=+sve`, or detected at runtime
+when the `std` feature is enabled. Both paths preserve the scalar byte layout.
+
 See [`FORMAT.md`](FORMAT.md) for the exact byte and bit layout specification.
 
 ## License

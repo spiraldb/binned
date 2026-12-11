@@ -265,7 +265,9 @@ pub fn pack_4way_from_ordered(
     }
 
     let num_blocks = n.div_ceil(block_size);
-    let lane_cap = block_size.div_ceil(4);
+    // All trailing values go to lane 0; account for both full and final blocks.
+    let last_block = n % block_size;
+    let lane_cap = (block_size / 4 + block_size % 4).max(last_block / 4 + last_block % 4);
     let lane_max_bytes = (lane_cap * usize::from(max_ebits)).div_ceil(8) + 16;
     let mut l0 = vec![0u8; lane_max_bytes];
     let mut l1 = vec![0u8; lane_max_bytes];
@@ -382,7 +384,9 @@ pub fn pack_4way_streaming(
     }
 
     let num_blocks = n.div_ceil(block_size);
-    let lane_cap = block_size.div_ceil(4);
+    // All trailing values go to lane 0; account for both full and final blocks.
+    let last_block = n % block_size;
+    let lane_cap = (block_size / 4 + block_size % 4).max(last_block / 4 + last_block % 4);
     let lane_max_bytes = (lane_cap * usize::from(max_ebits)).div_ceil(8) + 16;
     let mut l0 = vec![0u8; lane_max_bytes];
     let mut l1 = vec![0u8; lane_max_bytes];
