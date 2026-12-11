@@ -220,6 +220,10 @@ jobs:
             family: c7g.metal
             image: ubuntu24-full-arm64
             rustflags: "-C target-feature=+neon -C force-frame-pointers=yes"
+          - features: sve
+            family: c7g.metal
+            image: ubuntu24-full-arm64
+            rustflags: "-C target-feature=+sve -C force-frame-pointers=yes"
     name: "Benchmark with Codspeed (walltime: ${{ matrix.features }})"
     env:
       BENCH_FEATURES: ${{ matrix.features }}
