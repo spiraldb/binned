@@ -51,7 +51,7 @@ pub(crate) unsafe fn try_unpack_4way_u64(
     }
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
-        if max_ebits <= 57 && has_avx2() {
+        if (1..=57).contains(&max_ebits) && has_avx2() {
             // SAFETY: Runtime/compile-time AVX2 check passed; caller upholds unpack preconditions.
             unsafe {
                 avx2::unpack_block_4way_u64_avx2(syms, lane_byte_offs, raw_bits, luts, dst);
@@ -90,7 +90,7 @@ pub(crate) unsafe fn try_unpack_4way_i64(
     }
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
-        if max_ebits <= 57 && has_avx2() {
+        if (1..=57).contains(&max_ebits) && has_avx2() {
             // SAFETY: Runtime/compile-time AVX2 check passed; caller upholds unpack preconditions.
             unsafe {
                 avx2::unpack_block_4way_i64_avx2(syms, lane_byte_offs, raw_bits, luts, dst);
@@ -138,7 +138,7 @@ pub(crate) unsafe fn try_unpack_4way_f64(
     }
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
-        if max_ebits <= 57 && has_avx2() {
+        if (1..=57).contains(&max_ebits) && has_avx2() {
             // SAFETY: Runtime/compile-time AVX2 check passed; caller upholds unpack preconditions.
             unsafe {
                 avx2::unpack_block_4way_f64_avx2(syms, lane_byte_offs, raw_bits, luts, tz, dst);
