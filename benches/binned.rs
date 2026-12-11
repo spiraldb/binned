@@ -18,6 +18,9 @@ use binned::unpack_block_4way_f64;
 use binned::unpack_block_4way_i64;
 use binned::unpack_block_4way_u64;
 use divan::Bencher;
+use pivco::ByteOptions;
+use pivco::compress_bytes;
+use pivco::decompress_bytes;
 use rand::Rng;
 use rand::SeedableRng as _;
 use rand::rngs::StdRng;
@@ -151,6 +154,134 @@ fn f64_learned_decode(bencher: Bencher) {
         .bench_local(|| {
             for (b, (syms, dst)) in enc
                 .bin_ids
+                .chunks(DEFAULT_BLOCK_SIZE)
+                .zip(out.chunks_mut(DEFAULT_BLOCK_SIZE))
+                .enumerate()
+            {
+                let offs = read_lane_offsets(&enc.raw_lane_offsets, b);
+                // SAFETY: `encode_f64_learned` appends 16B trailing slack.
+                unsafe {
+                    unpack_block_4way_f64(
+                        syms,
+                        offs,
+                        &enc.raw_bits,
+                        &luts,
+                        enc.max_ebits,
+                        enc.tz,
+                        dst,
+                    );
+                }
+            }
+            divan::black_box(&out);
+        });
+}
+
+#[divan::bench(name = concat!("u64_pow2_pivco_encode", env!("BINNED_BENCH_SUFFIX")))]
+fn u64_pow2_pivco_encode(bencher: Bencher) {
+    let input = gen_u64_skewed();
+    let opts = ByteOptions::pha().with_block_size(DEFAULT_BLOCK_SIZE);
+    bencher
+        .counter(divan::counter::BytesCount::new(input.len() * 8))
+        .bench_local(|| {
+            let enc = encode_u64_pow2(divan::black_box(&input), DEFAULT_BLOCK_SIZE);
+            let syms = compress_bytes(&enc.bin_ids, opts).unwrap();
+            divan::black_box((enc, syms))
+        });
+}
+
+#[divan::bench(name = concat!("u64_pow2_pivco_decode", env!("BINNED_BENCH_SUFFIX")))]
+fn u64_pow2_pivco_decode(bencher: Bencher) {
+    let input = gen_u64_skewed();
+    let opts = ByteOptions::pha().with_block_size(DEFAULT_BLOCK_SIZE);
+    let enc = encode_u64_pow2(&input, DEFAULT_BLOCK_SIZE);
+    let compressed_syms = compress_bytes(&enc.bin_ids, opts).unwrap();
+    let luts = DecodeLuts::from_slices(&POW2_LOWERS, &POW2_EBITS);
+    let mut out = vec![0u64; input.len()];
+    bencher
+        .counter(divan::counter::BytesCount::new(input.len() * 8))
+        .bench_local(|| {
+            let syms_all = decompress_bytes(divan::black_box(&compressed_syms)).unwrap();
+            for (b, (syms, dst)) in syms_all
+                .chunks(DEFAULT_BLOCK_SIZE)
+                .zip(out.chunks_mut(DEFAULT_BLOCK_SIZE))
+                .enumerate()
+            {
+                let offs = read_lane_offsets(&enc.raw_lane_offsets, b);
+                // SAFETY: `encode_u64_pow2` appends 16B trailing slack.
+                unsafe {
+                    unpack_block_4way_u64(syms, offs, &enc.raw_bits, &luts, enc.max_ebits, dst);
+                }
+            }
+            divan::black_box(&out);
+        });
+}
+
+#[divan::bench(name = concat!("i64_learned_pivco_encode", env!("BINNED_BENCH_SUFFIX")))]
+fn i64_learned_pivco_encode(bencher: Bencher) {
+    let input = gen_i64_clustered();
+    let opts = ByteOptions::pha().with_block_size(DEFAULT_BLOCK_SIZE);
+    bencher
+        .counter(divan::counter::BytesCount::new(input.len() * 8))
+        .bench_local(|| {
+            let enc = encode_i64_learned(divan::black_box(&input), DEFAULT_BLOCK_SIZE);
+            let syms = compress_bytes(&enc.bin_ids, opts).unwrap();
+            divan::black_box((enc, syms))
+        });
+}
+
+#[divan::bench(name = concat!("i64_learned_pivco_decode", env!("BINNED_BENCH_SUFFIX")))]
+fn i64_learned_pivco_decode(bencher: Bencher) {
+    let input = gen_i64_clustered();
+    let opts = ByteOptions::pha().with_block_size(DEFAULT_BLOCK_SIZE);
+    let enc = encode_i64_learned(&input, DEFAULT_BLOCK_SIZE);
+    let compressed_syms = compress_bytes(&enc.bin_ids, opts).unwrap();
+    let luts = DecodeLuts::from_slices(&enc.lowers, &enc.ebits);
+    let mut out = vec![0i64; input.len()];
+    bencher
+        .counter(divan::counter::BytesCount::new(input.len() * 8))
+        .bench_local(|| {
+            let syms_all = decompress_bytes(divan::black_box(&compressed_syms)).unwrap();
+            for (b, (syms, dst)) in syms_all
+                .chunks(DEFAULT_BLOCK_SIZE)
+                .zip(out.chunks_mut(DEFAULT_BLOCK_SIZE))
+                .enumerate()
+            {
+                let offs = read_lane_offsets(&enc.raw_lane_offsets, b);
+                // SAFETY: `encode_i64_learned` appends 16B trailing slack.
+                unsafe {
+                    unpack_block_4way_i64(syms, offs, &enc.raw_bits, &luts, enc.max_ebits, dst);
+                }
+            }
+            divan::black_box(&out);
+        });
+}
+
+#[divan::bench(name = concat!("f64_learned_pivco_encode", env!("BINNED_BENCH_SUFFIX")))]
+fn f64_learned_pivco_encode(bencher: Bencher) {
+    let input = gen_f64_multimodal();
+    let opts = ByteOptions::pha().with_block_size(DEFAULT_BLOCK_SIZE);
+    bencher
+        .counter(divan::counter::BytesCount::new(input.len() * 8))
+        .bench_local(|| {
+            let enc = encode_f64_learned(divan::black_box(&input), DEFAULT_BLOCK_SIZE);
+            let syms = compress_bytes(&enc.bin_ids, opts).unwrap();
+            divan::black_box((enc, syms))
+        });
+}
+
+#[divan::bench(name = concat!("f64_learned_pivco_decode", env!("BINNED_BENCH_SUFFIX")))]
+fn f64_learned_pivco_decode(bencher: Bencher) {
+    let input = gen_f64_multimodal();
+    let opts = ByteOptions::pha().with_block_size(DEFAULT_BLOCK_SIZE);
+    let enc = encode_f64_learned(&input, DEFAULT_BLOCK_SIZE);
+    let compressed_syms = compress_bytes(&enc.bin_ids, opts).unwrap();
+    let luts = DecodeLuts::from_slices(&enc.lowers, &enc.ebits);
+    let mut out = vec![0.0f64; input.len()];
+    bencher
+        .counter(divan::counter::BytesCount::new(input.len() * 8))
+        .bench_local(|| {
+            let syms_all = decompress_bytes(divan::black_box(&compressed_syms)).unwrap();
+            for (b, (syms, dst)) in syms_all
                 .chunks(DEFAULT_BLOCK_SIZE)
                 .zip(out.chunks_mut(DEFAULT_BLOCK_SIZE))
                 .enumerate()
