@@ -57,6 +57,15 @@ pub fn encode_pow2_u64(vals: &[u64], block_size: usize) -> (Vec<u8>, Vec<u8>, Ve
 }
 
 // Select once per column so small blocks do not pay for SIMD dispatch.
+// Keep the existing public scalar encoder body on non-ARM targets.
+#[cfg_attr(not(target_arch = "aarch64"), inline(always))]
+#[cfg_attr(
+    not(target_arch = "aarch64"),
+    expect(
+        clippy::inline_always,
+        reason = "preserve scalar encoder code generation"
+    )
+)]
 fn encode_pow2_impl<const SIMD: bool>(
     vals: &[u64],
     block_size: usize,
