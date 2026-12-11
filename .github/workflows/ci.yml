@@ -54,6 +54,18 @@ jobs:
         run: |
             cargo test --workspace --all-features
             cargo test --workspace
+      - name: Rust Test (aarch64 SVE)
+        if: matrix.os == 'ubuntu-24.04-arm'
+        env:
+          RUSTFLAGS: "-C target-feature=+sve"
+        run: |
+            if ! grep -qw sve /proc/cpuinfo; then
+              echo "SVE is unavailable on this runner"
+              exit 0
+            fi
+            cargo test --workspace --all-features
+            cargo test --workspace
+
       - name: Rust Test (x86_64 AVX2 + POPCNT)
         if: matrix.os == 'ubuntu-latest'
         env:
