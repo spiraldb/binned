@@ -76,4 +76,4 @@ jobs:
           RUSTFLAGS: ${{ matrix.rustflags }}
           ASAN_OPTIONS: "detect_leaks=0"
           HEGEL_TEST_CASES: ${{ github.event_name == 'pull_request' && '100' || '500' }}
-        run: cargo +nightly test --target ${{ matrix.target }} -p binned --lib --features std
+        run: cargo +nightly test --target ${{ matrix.target }} -p binned --lib --test hegel_props --features std
