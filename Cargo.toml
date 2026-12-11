@@ -1,6 +1,6 @@
 [package]
 name = "binned"
-version = "0.1.0-unstable.1"
+version = "0.1.0-unstable.2"
 description = "DP-learned and power-of-2 binned numeric compression with 4-way interleaved bitpacking"
 license = "Apache-2.0"
 repository = "https://github.com/spiraldb/binned"

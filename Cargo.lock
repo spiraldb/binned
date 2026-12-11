@@ -62,7 +62,7 @@ checksum = "ef0a3155e943e341e557863e69a708999c94ede624e37865c8e2a91b94efa78f"
 
 [[package]]
 name = "binned"
-version = "0.1.0-unstable.1"
+version = "0.1.0-unstable.2"
 dependencies = [
  "alp",
  "codspeed-divan-compat",
