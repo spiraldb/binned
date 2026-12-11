@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  push:
+    branches: [ "develop" ]
+  pull_request: { }
+  workflow_dispatch: { }
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            family: c7i.2xlarge
+            image: ubuntu24-full-x64
+            tag: ci-build-x64
+          - os: ubuntu-24.04-arm
+            family: c7g.2xlarge
+            image: ubuntu24-full-arm64
+            tag: ci-build-arm64
+    runs-on: >-
+      ${{ github.repository == 'spiraldb/binned'
+          && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+          && format('runs-on={0}/family={1}/image={2}/tag={3}', github.run_id, matrix.family, matrix.image, matrix.tag)
+          || matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/setup-rust
+
+      - name: Rust Build
+        run: |
+            cargo build --all-features --all-targets
+            cargo build --all-targets
+      - name: Rust Lint - Format
+        run: cargo fmt --all --check
+      - name: Rust Lint - Clippy
+        run: |
+            cargo clippy --all-features --all-targets
+            cargo clippy --all-targets
+      - name: Rust Lint - Clippy (wasm32, scalar kernels)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+            rustup target add wasm32-unknown-unknown
+            cargo clippy --target wasm32-unknown-unknown --lib
+            cargo clippy --target wasm32-unknown-unknown --lib --all-features
+      - name: Rust Test
+        run: |
+            cargo test --workspace --all-features
+            cargo test --workspace
+      - name: Rust Test (x86_64 AVX2 + POPCNT)
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          RUSTFLAGS: "-C target-feature=+avx2,+popcnt"
+        run: |
+            cargo test --workspace --all-features
+            cargo test --workspace
+
+  docs:
+    name: Docs
+    runs-on: >-
+      ${{ github.repository == 'spiraldb/binned'
+          && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+          && format('runs-on={0}/family=c7i.2xlarge/image=ubuntu24-full-x64/tag=ci-docs', github.run_id)
+          || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/setup-rust
+
+      - name: Rust Docs
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps --all-features
+
+  msrv:
+    name: MSRV
+    runs-on: >-
+      ${{ github.repository == 'spiraldb/binned'
+          && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+          && format('runs-on={0}/family=c7i.2xlarge/image=ubuntu24-full-x64/tag=ci-msrv', github.run_id)
+          || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/setup-rust
+
+      - name: Install cargo-msrv
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2
+        with:
+          tool: cargo-msrv
+
+      - name: Verify MSRV
+        run: cargo msrv verify

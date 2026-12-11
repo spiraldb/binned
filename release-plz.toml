@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 SpiralDB, Inc. and the Vortex contributors
+
+[workspace]
+# Automatically mark GitHub releases as pre-releases whenever Cargo.toml carries a SemVer
+# prerelease suffix (e.g. `0.1.0-unstable.1` -> `0.1.0-unstable.2`), and switch to full releases
+# once the suffix is dropped (`0.1.0` / `1.0.0`).
+git_release_type = "auto"
