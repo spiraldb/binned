@@ -273,45 +273,82 @@ pub fn learn_bins_dp(
         (c_f * scale) * (log2_sn - log2_f64(c_f) + f64::from(ebits)) + BIN_META_BITS
     };
 
-    let mut prev = vec![f64::INFINITY; m + 1];
-    let mut curr = vec![f64::INFINITY; m + 1];
-    let mut parent = vec![vec![0u16; m + 1]; k_max + 1];
+    // Fast path: unconstrained 1D shortest-path DP in O(M^2). Because `BIN_META_BITS` is an
+    // additive per-bin cost, whenever the unconstrained optimum uses `<= k_max` bins it is
+    // identical to the global optimum over `1..=k_max` bins without the `O(K)` outer loop.
+    let mut dp = vec![f64::INFINITY; m + 1];
+    let mut prev_idx = vec![0u16; m + 1];
+    dp[0] = 0.0;
     for j in 1..=m {
-        prev[j] = bin_cost(0, j);
-    }
-    let mut best_k = 1usize;
-    let mut best_cost = prev[m];
-    for k in 2..=k_max {
-        curr.fill(f64::INFINITY);
-        for j in k..=m {
-            let mut best = f64::INFINITY;
-            let mut best_i = k - 1;
-            for l in (k - 1)..j {
-                let c = prev[l] + bin_cost(l, j);
-                if c < best {
-                    best = c;
-                    best_i = l;
-                }
+        let mut best = f64::INFINITY;
+        let mut best_l = 0usize;
+        for l in 0..j {
+            let c = dp[l] + bin_cost(l, j);
+            if c < best {
+                best = c;
+                best_l = l;
             }
-            curr[j] = best;
-            parent[k][j] = best_i as u16;
         }
-        if curr[m] < best_cost {
-            best_cost = curr[m];
-            best_k = k;
-        }
-        mem::swap(&mut prev, &mut curr);
-        if k >= best_k + 4 {
-            break;
-        }
+        dp[j] = best;
+        prev_idx[j] = best_l as u16;
     }
 
-    let mut dp_ranges = Vec::with_capacity(best_k);
+    let mut dp_ranges = Vec::with_capacity(k_max);
     let mut j = m;
-    for k in (1..=best_k).rev() {
-        let l = parent[k][j] as usize;
+    while j > 0 {
+        let l = usize::from(prev_idx[j]);
         dp_ranges.push((intervals[l].min, intervals[j - 1].max));
         j = l;
+    }
+
+    // Rare fallback: unconstrained optimum exceeded `k_max`; solve k-bounded DP with a
+    // precomputed `O(M^2)` cost table so `log2` is never recomputed inside the `k` loop.
+    if dp_ranges.len() > k_max {
+        let stride = m + 1;
+        let mut costs = vec![f64::INFINITY; m * stride];
+        for l in 0..m {
+            let row = &mut costs[l * stride..(l + 1) * stride];
+            for r in (l + 1)..=m {
+                row[r] = bin_cost(l, r);
+            }
+        }
+        let mut prev = vec![f64::INFINITY; m + 1];
+        let mut curr = vec![f64::INFINITY; m + 1];
+        let mut parent = vec![vec![0u16; m + 1]; k_max + 1];
+        prev[1..=m].copy_from_slice(&costs[1..=m]);
+        let mut best_k = 1usize;
+        let mut best_cost = prev[m];
+        for k in 2..=k_max {
+            curr.fill(f64::INFINITY);
+            for j in k..=m {
+                let mut best = f64::INFINITY;
+                let mut best_i = k - 1;
+                for l in (k - 1)..j {
+                    let c = prev[l] + costs[l * stride + j];
+                    if c < best {
+                        best = c;
+                        best_i = l;
+                    }
+                }
+                curr[j] = best;
+                parent[k][j] = best_i as u16;
+            }
+            if curr[m] < best_cost {
+                best_cost = curr[m];
+                best_k = k;
+            }
+            mem::swap(&mut prev, &mut curr);
+            if k >= best_k + 4 {
+                break;
+            }
+        }
+        dp_ranges.clear();
+        let mut cur = m;
+        for k in (1..=best_k).rev() {
+            let l = usize::from(parent[k][cur]);
+            dp_ranges.push((intervals[l].min, intervals[cur - 1].max));
+            cur = l;
+        }
     }
     dp_ranges.reverse();
 
