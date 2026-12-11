@@ -14,6 +14,8 @@ Two bin-table modes share the exact same remainder layout:
 - **Implicit `Pow2` bins** (`0, 1, 2..3, 4..7, ...`): zero bin-table metadata overhead, `O(1)` `leading_zeros` encoding for non-negative integers.
 - **DP-learned `Explicit` bins**: sampled dynamic programming picks up to 256 contiguous variable-width `[lower, lower + 2^ebits)` bins with zero patches, supporting arbitrary signed integers and floats with `FloatQuant` trailing-zero shift (`tz`).
 
+See [`FORMAT.md`](FORMAT.md) for the exact byte and bit layout specification.
+
 ## License
 
 Apache-2.0
