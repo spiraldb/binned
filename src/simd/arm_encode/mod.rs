@@ -6,6 +6,8 @@
 
 #![expect(clippy::inline_always, reason = "keep SIMD bit buffers in registers")]
 
+mod sve;
+
 use core::arch::aarch64::uint32x4_t;
 use core::arch::aarch64::uint64x2_t;
 use core::arch::aarch64::vaddq_u64;
@@ -18,7 +20,6 @@ use core::arch::aarch64::vdupq_n_u32;
 use core::arch::aarch64::vdupq_n_u64;
 use core::arch::aarch64::vget_low_u32;
 use core::arch::aarch64::vgetq_lane_u64;
-use core::arch::aarch64::vld1q_u64;
 use core::arch::aarch64::vld2q_u32;
 use core::arch::aarch64::vmovl_high_u32;
 use core::arch::aarch64::vmovl_u32;
@@ -31,7 +32,6 @@ use core::arch::aarch64::vreinterpretq_s32_u32;
 use core::arch::aarch64::vreinterpretq_s64_u64;
 use core::arch::aarch64::vshlq_u32;
 use core::arch::aarch64::vshlq_u64;
-use core::arch::aarch64::vshrq_n_u64;
 use core::arch::aarch64::vst1_u8;
 use core::arch::aarch64::vsubq_u32;
 
@@ -51,7 +51,7 @@ unsafe fn classify(ptr: *const u64) -> (uint32x4_t, uint32x4_t, uint32x4_t) {
 }
 
 #[inline(always)]
-unsafe fn pack_pair<const SVE: bool>(
+unsafe fn pack_pair(
     a: uint64x2_t,
     b: uint64x2_t,
     ea: uint64x2_t,
@@ -61,7 +61,7 @@ unsafe fn pack_pair<const SVE: bool>(
     lanes: [*mut u8; 2],
 ) {
     // SAFETY: Caller guarantees lane capacity including 16 bytes of slack.
-    // Each width is <=28, so shift + ea + eb <=63. SVE is enabled when SVE=true.
+    // Each width is <=28, so shift + ea + eb <=63.
     unsafe {
         let shift = vandq_u64(*offsets, vdupq_n_u64(7));
         let word = vorrq_u64(
@@ -71,29 +71,14 @@ unsafe fn pack_pair<const SVE: bool>(
                 vshlq_u64(b, vreinterpretq_s64_u64(vaddq_u64(shift, ea))),
             ),
         );
-        if SVE {
-            // Only the first two 64-bit lanes are active, at every SVE vector
-            // length. Lane buffers are disjoint, so scatter addresses cannot alias.
-            let addresses = vaddq_u64(
-                vshrq_n_u64::<3>(*offsets),
-                vld1q_u64([lanes[0] as u64, lanes[1] as u64].as_ptr()),
-            );
-            core::arch::asm!(
-                "ptrue p0.d, vl2",
-                "st1d {{z0.d}}, p0, [z1.d]",
-                in("v0") word, in("v1") addresses, out("p0") _,
-                options(nostack, preserves_flags),
-            );
-        } else {
-            lanes[0]
-                .add((vgetq_lane_u64::<0>(*offsets) >> 3) as usize)
-                .cast::<u64>()
-                .write_unaligned(vgetq_lane_u64::<0>(word));
-            lanes[1]
-                .add((vgetq_lane_u64::<1>(*offsets) >> 3) as usize)
-                .cast::<u64>()
-                .write_unaligned(vgetq_lane_u64::<1>(word));
-        }
+        lanes[0]
+            .add((vgetq_lane_u64::<0>(*offsets) >> 3) as usize)
+            .cast::<u64>()
+            .write_unaligned(vgetq_lane_u64::<0>(word));
+        lanes[1]
+            .add((vgetq_lane_u64::<1>(*offsets) >> 3) as usize)
+            .cast::<u64>()
+            .write_unaligned(vgetq_lane_u64::<1>(word));
         let total = vaddq_u64(ea, eb);
         let consumed = vbicq_u64(vaddq_u64(shift, total), vdupq_n_u64(7));
         *buffer = vshlq_u64(word, vnegq_s64(vreinterpretq_s64_u64(consumed)));
@@ -103,11 +88,7 @@ unsafe fn pack_pair<const SVE: bool>(
 
 /// Caller upholds `try_pack_pow2_narrow`'s safety contract.
 #[inline(always)]
-unsafe fn pack_pow2_narrow<const SVE: bool>(
-    vals: &[u64],
-    syms: &mut [u8],
-    lanes: [*mut u8; 4],
-) -> [usize; 4] {
+unsafe fn pack_pow2_narrow(vals: &[u64], syms: &mut [u8], lanes: [*mut u8; 4]) -> [usize; 4] {
     // SAFETY: Every vector load covers eight values in the current block;
     // stores stay within the caller-provided symbols and padded lane buffers.
     unsafe {
@@ -123,7 +104,7 @@ unsafe fn pack_pow2_narrow<const SVE: bool>(
                 syms.as_mut_ptr().add(base),
                 vmovn_u16(vcombine_u16(vmovn_u32(sa), vmovn_u32(sb))),
             );
-            pack_pair::<SVE>(
+            pack_pair(
                 vmovl_u32(vget_low_u32(a)),
                 vmovl_u32(vget_low_u32(b)),
                 vmovl_u32(vget_low_u32(ea)),
@@ -132,7 +113,7 @@ unsafe fn pack_pow2_narrow<const SVE: bool>(
                 &mut buffer01,
                 [lanes[0], lanes[1]],
             );
-            pack_pair::<SVE>(
+            pack_pair(
                 vmovl_high_u32(a),
                 vmovl_high_u32(b),
                 vmovl_high_u32(ea),
@@ -178,12 +159,12 @@ unsafe fn pack_pow2_narrow<const SVE: bool>(
 #[target_feature(enable = "sve")]
 pub(super) unsafe fn pack_sve(vals: &[u64], syms: &mut [u8], lanes: [*mut u8; 4]) -> [usize; 4] {
     // SAFETY: The caller supplies valid narrow inputs and padded buffers; SVE is enabled.
-    unsafe { pack_pow2_narrow::<true>(vals, syms, lanes) }
+    unsafe { sve::pack(vals, syms, lanes) }
 }
 #[target_feature(enable = "neon")]
 pub(super) unsafe fn pack_neon(vals: &[u64], syms: &mut [u8], lanes: [*mut u8; 4]) -> [usize; 4] {
     // SAFETY: The caller supplies valid narrow inputs and padded buffers; NEON is enabled.
-    unsafe { pack_pow2_narrow::<false>(vals, syms, lanes) }
+    unsafe { pack_pow2_narrow(vals, syms, lanes) }
 }
 
 #[cfg(test)]
