@@ -43,6 +43,24 @@ pub const fn pow2_sym(v: u64) -> u8 {
 /// Returns `(bin_ids, raw_lane_offsets, raw_bits, max_ebits)`.
 #[must_use]
 pub fn encode_pow2_u64(vals: &[u64], block_size: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>, u8) {
+    if cfg!(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little",
+        not(miri)
+    )) && block_size >= 64
+    {
+        encode_pow2_impl::<true>(vals, block_size)
+    } else {
+        encode_pow2_impl::<false>(vals, block_size)
+    }
+}
+
+// Select once per column so small blocks do not pay for SIMD dispatch.
+fn encode_pow2_impl<const SIMD: bool>(
+    vals: &[u64],
+    block_size: usize,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>, u8) {
     let n = vals.len();
     if n == 0 {
         return (Vec::new(), Vec::new(), Vec::new(), 0);
@@ -90,7 +108,7 @@ pub fn encode_pow2_u64(vals: &[u64], block_size: usize) -> (Vec<u8>, Vec<u8>, Ve
             l3.as_mut_ptr(),
         );
 
-        let packed = if max_ebits <= 28 && blen >= 64 {
+        let packed = if SIMD && max_ebits <= 28 && blen >= 64 {
             // SAFETY: Values fit in 29 bits, symbols cover the block, and each
             // lane scratch buffer has room for its packed bits plus 16B slack.
             unsafe { crate::simd::try_pack_pow2_narrow(block_vals, block_syms, [p0, p1, p2, p3]) }
