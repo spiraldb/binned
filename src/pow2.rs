@@ -57,7 +57,16 @@ pub fn encode_pow2_u64(vals: &[u64], block_size: usize) -> (Vec<u8>, Vec<u8>, Ve
 }
 
 // Select once per column so small blocks do not pay for SIMD dispatch.
-fn encode_pow2_impl<const SIMD: bool>(
+// Keep the original encoder inlined on non-ARM targets.
+#[cfg_attr(not(target_arch = "aarch64"), inline(always))]
+#[cfg_attr(
+    not(target_arch = "aarch64"),
+    expect(
+        clippy::inline_always,
+        reason = "preserve non-ARM encoder code generation"
+    )
+)]
+fn encode_pow2_impl<const ARM_SIMD: bool>(
     vals: &[u64],
     block_size: usize,
 ) -> (Vec<u8>, Vec<u8>, Vec<u8>, u8) {
@@ -117,7 +126,7 @@ fn encode_pow2_impl<const SIMD: bool>(
             l3.as_mut_ptr(),
         );
 
-        let packed = if SIMD && max_ebits <= 28 && blen >= 64 {
+        let packed = if ARM_SIMD && max_ebits <= 28 && blen >= 64 {
             // SAFETY: Values fit in 29 bits, symbols cover the block, and each
             // lane scratch buffer has room for its packed bits plus 16B slack.
             unsafe { crate::simd::try_pack_pow2_narrow(block_vals, block_syms, [p0, p1, p2, p3]) }
@@ -416,6 +425,7 @@ fn encode_pow2_impl<const SIMD: bool>(
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
     use alloc::vec::Vec;
 
     use super::POW2_EBITS;
@@ -458,6 +468,7 @@ mod tests {
             }
         }
     }
+
     // Deliberately bit-at-a-time: independent of the SIMD and scalar bit buffers.
     fn reference(vals: &[u64], block_size: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>, u8) {
         let syms: Vec<_> = vals.iter().map(|&v| pow2_sym(v)).collect();
