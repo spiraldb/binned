@@ -47,23 +47,6 @@ fn has_avx512vbmi() -> bool {
     }
 }
 
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-#[inline]
-fn has_avx2() -> bool {
-    #[cfg(target_feature = "avx2")]
-    {
-        true
-    }
-    #[cfg(all(not(target_feature = "avx2"), feature = "std"))]
-    {
-        std::arch::is_x86_feature_detected!("avx2")
-    }
-    #[cfg(all(not(target_feature = "avx2"), not(feature = "std")))]
-    {
-        false
-    }
-}
-
 /// Dispatches to an ISA-specific SIMD 4-way `u64` unpacker if available. Returns `true` if handled.
 ///
 /// # Safety
@@ -88,27 +71,12 @@ pub(crate) unsafe fn try_unpack_4way_u64(
     }
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
-        if (1..=57).contains(&max_ebits) {
-            if has_avx512vbmi() {
-                // SAFETY: Runtime/compile-time AVX-512VBMI check passed; caller upholds unpack preconditions.
-                unsafe {
-                    x86::unpack_block_4way_u64_avx512vbmi(
-                        syms,
-                        lane_byte_offs,
-                        raw_bits,
-                        luts,
-                        dst,
-                    );
-                }
-                return true;
+        if (1..=57).contains(&max_ebits) && has_avx512vbmi() {
+            // SAFETY: Runtime/compile-time AVX-512VBMI + BMI2 check passed; caller upholds unpack preconditions.
+            unsafe {
+                x86::unpack_block_4way_u64_avx512vbmi(syms, lane_byte_offs, raw_bits, luts, dst);
             }
-            if has_avx2() {
-                // SAFETY: Runtime/compile-time AVX2 check passed; caller upholds unpack preconditions.
-                unsafe {
-                    x86::unpack_block_4way_u64_avx2(syms, lane_byte_offs, raw_bits, luts, dst);
-                }
-                return true;
-            }
+            return true;
         }
     }
     #[allow(unreachable_code)]
@@ -142,27 +110,12 @@ pub(crate) unsafe fn try_unpack_4way_i64(
     }
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
-        if (1..=57).contains(&max_ebits) {
-            if has_avx512vbmi() {
-                // SAFETY: Runtime/compile-time AVX-512VBMI check passed; caller upholds unpack preconditions.
-                unsafe {
-                    x86::unpack_block_4way_i64_avx512vbmi(
-                        syms,
-                        lane_byte_offs,
-                        raw_bits,
-                        luts,
-                        dst,
-                    );
-                }
-                return true;
+        if (1..=57).contains(&max_ebits) && has_avx512vbmi() {
+            // SAFETY: Runtime/compile-time AVX-512VBMI + BMI2 check passed; caller upholds unpack preconditions.
+            unsafe {
+                x86::unpack_block_4way_i64_avx512vbmi(syms, lane_byte_offs, raw_bits, luts, dst);
             }
-            if has_avx2() {
-                // SAFETY: Runtime/compile-time AVX2 check passed; caller upholds unpack preconditions.
-                unsafe {
-                    x86::unpack_block_4way_i64_avx2(syms, lane_byte_offs, raw_bits, luts, dst);
-                }
-                return true;
-            }
+            return true;
         }
     }
     #[allow(unreachable_code)]
@@ -205,28 +158,19 @@ pub(crate) unsafe fn try_unpack_4way_f64(
     }
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
-        if (1..=57).contains(&max_ebits) {
-            if has_avx512vbmi() {
-                // SAFETY: Runtime/compile-time AVX-512VBMI check passed; caller upholds unpack preconditions.
-                unsafe {
-                    x86::unpack_block_4way_f64_avx512vbmi(
-                        syms,
-                        lane_byte_offs,
-                        raw_bits,
-                        luts,
-                        tz,
-                        dst,
-                    );
-                }
-                return true;
+        if (1..=57).contains(&max_ebits) && has_avx512vbmi() {
+            // SAFETY: Runtime/compile-time AVX-512VBMI + BMI2 check passed; caller upholds unpack preconditions.
+            unsafe {
+                x86::unpack_block_4way_f64_avx512vbmi(
+                    syms,
+                    lane_byte_offs,
+                    raw_bits,
+                    luts,
+                    tz,
+                    dst,
+                );
             }
-            if has_avx2() {
-                // SAFETY: Runtime/compile-time AVX2 check passed; caller upholds unpack preconditions.
-                unsafe {
-                    x86::unpack_block_4way_f64_avx2(syms, lane_byte_offs, raw_bits, luts, tz, dst);
-                }
-                return true;
-            }
+            return true;
         }
     }
     #[allow(unreachable_code)]

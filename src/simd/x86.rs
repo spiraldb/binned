@@ -1,28 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 SpiralDB, Inc. and the Vortex contributors
 
-//! `x86_64` 4-way interleaved unpackers.
+//! `x86_64` AVX-512VBMI + BMI2 4-way interleaved unpackers.
 //!
-//! Keeps bit extraction in GPRs to avoid GPR→SIMD cross-domain packing overhead, computes bit
-//! masks in registers via `!(!0u64 << eb)` (zero `luts.mask` loads for `eb <= 57`), pre-XORs
-//! `luts.lo` for `i64` (`(lo + r) ^ sign == (lo ^ sign) + r`), and uses register-resident SIMD
-//! table lookups (`vpermb` on AVX-512VBMI, `pshufb` on AVX2) for `luts.eb` when symbols fit.
+//! Keeps bit extraction in GPRs (using BMI2 `shrx`/`bzhi` to avoid GPR→SIMD cross-domain packing
+//! overhead and `cl` shift contention), computes bit masks in registers via `!(!0u64 << eb)` (zero
+//! `luts.mask` loads for `eb <= 57`), pre-XORs `luts.lo` for `i64`
+//! (`(lo + r) ^ sign == (lo ^ sign) + r`), and uses AVX-512VBMI `vpermb` (`_mm512_permutexvar_epi8`)
+//! to look up 64 `luts.eb` entries in a single register-resident instruction.
 
 #![expect(
     clippy::inline_always,
     reason = "inner-loop x86_64 unpack helpers must inline into the block loop to avoid spills"
 )]
-#![expect(
-    clippy::cast_ptr_alignment,
-    reason = "all u32/u64/u128/SIMD pointer casts use unaligned loads/stores"
-)]
 
 use core::arch::x86_64::_mm_cvtsi128_si64;
 use core::arch::x86_64::_mm_extract_epi64;
-use core::arch::x86_64::_mm_loadu_si128;
-use core::arch::x86_64::_mm_set1_epi8;
-use core::arch::x86_64::_mm_shuffle_epi8;
-use core::arch::x86_64::_mm_testz_si128;
 use core::arch::x86_64::_mm512_castsi512_si128;
 use core::arch::x86_64::_mm512_extracti32x4_epi32;
 use core::arch::x86_64::_mm512_loadu_si512;
@@ -37,7 +30,7 @@ use crate::pack::DecodeLuts;
 /// Output store strategy for a decoded quad `(u0, u1, u2, u3)`.
 trait QuadStore {
     unsafe fn store_quad(&self, dst: *mut u64, u0: u64, u1: u64, u2: u64, u3: u64);
-    fn transform_scalar(&self, u: u64) -> u64;
+    fn transform_scalar(&self, val: u64) -> u64;
 }
 
 /// Direct `u64` store (also used for `i64` with pre-XORed `lo` table).
@@ -56,8 +49,8 @@ impl QuadStore for StoreIdentity {
     }
 
     #[inline(always)]
-    fn transform_scalar(&self, u: u64) -> u64 {
-        u
+    fn transform_scalar(&self, val: u64) -> u64 {
+        val
     }
 }
 
@@ -77,8 +70,8 @@ impl QuadStore for StoreF64Tz0 {
     }
 
     #[inline(always)]
-    fn transform_scalar(&self, u: u64) -> u64 {
-        ordered_to_f64_tz0(u).to_bits()
+    fn transform_scalar(&self, val: u64) -> u64 {
+        ordered_to_f64_tz0(val).to_bits()
     }
 }
 
@@ -105,8 +98,8 @@ impl QuadStore for StoreF64Quant {
     }
 
     #[inline(always)]
-    fn transform_scalar(&self, u: u64) -> u64 {
-        ordered_quant_to_f64(u, self.tz, self.width_mask, self.top_bit).to_bits()
+    fn transform_scalar(&self, val: u64) -> u64 {
+        ordered_quant_to_f64(val, self.tz, self.width_mask, self.top_bit).to_bits()
     }
 }
 
@@ -260,20 +253,21 @@ unsafe fn unpack_tail_u64<S: QuadStore>(
             base += 4;
         }
         while base < blen {
-            let s = usize::from(*syms_ptr.add(base));
-            let eb = usize::from(*eb_ptr.add(s));
-            let b = *bo0;
-            *bo0 = b + eb;
-            let w = raw_ptr.add(b >> 3).cast::<u64>().read_unaligned();
-            let r = (w >> (b & 7)) & !(!0u64 << eb);
-            let u = (*lo_ptr.add(s)).wrapping_add(r);
-            *dst_ptr.add(base) = store.transform_scalar(u);
+            let sym = usize::from(*syms_ptr.add(base));
+            let eb = usize::from(*eb_ptr.add(sym));
+            let bit_off = *bo0;
+            *bo0 = bit_off + eb;
+            let word = raw_ptr.add(bit_off >> 3).cast::<u64>().read_unaligned();
+            let rem = (word >> (bit_off & 7)) & !(!0u64 << eb);
+            let val = (*lo_ptr.add(sym)).wrapping_add(rem);
+            *dst_ptr.add(base) = store.transform_scalar(val);
             base += 1;
         }
     }
 }
 
-/// AVX-512VBMI 64-wide `vpermb` `eb` lookup + GPR 4-way bit extraction (`1 <= max_ebits <= 57`).
+/// AVX-512VBMI + BMI2 64-wide `vpermb` `eb` lookup + GPR 4-way bit extraction
+/// (`1 <= max_ebits <= 57`).
 #[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vbmi")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn unpack_block_avx512vbmi<S: QuadStore>(
@@ -299,7 +293,7 @@ unsafe fn unpack_block_avx512vbmi<S: QuadStore>(
     let chunks64 = blen / 64;
     let mut base = 0usize;
 
-    // SAFETY: AVX-512F/BW/VBMI are enabled; caller upholds unpack preconditions.
+    // SAFETY: AVX-512F/BW/VBMI and BMI2 are enabled; caller upholds unpack preconditions.
     unsafe {
         if chunks64 > 0 {
             let eb_tbl = _mm512_loadu_si512(eb_ptr.cast());
@@ -411,124 +405,6 @@ unsafe fn unpack_block_avx512vbmi<S: QuadStore>(
     }
 }
 
-/// AVX2 16-wide `pshufb` `eb` lookup (for symbols in `0..16`) + GPR 4-way bit extraction
-/// (`1 <= max_ebits <= 57`).
-#[target_feature(enable = "avx2")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn unpack_block_avx2<S: QuadStore>(
-    syms: &[u8],
-    lane_byte_offs: [usize; 4],
-    raw_bits: &[u8],
-    lo_ptr: *const u64,
-    luts: &DecodeLuts,
-    dst_ptr: *mut u64,
-    store: &S,
-) {
-    let blen = syms.len();
-    let syms_ptr = syms.as_ptr();
-    let raw_ptr = raw_bits.as_ptr();
-    let eb_ptr = luts.eb.as_ptr();
-    let (mut bo0, mut bo1, mut bo2, mut bo3) = (
-        lane_byte_offs[0] * 8,
-        lane_byte_offs[1] * 8,
-        lane_byte_offs[2] * 8,
-        lane_byte_offs[3] * 8,
-    );
-
-    let chunks16 = blen / 16;
-    let mut base = 0usize;
-
-    // SAFETY: AVX2 (which implies SSSE3 + SSE4.1) is enabled; caller upholds unpack preconditions.
-    unsafe {
-        if chunks16 > 0 {
-            let eb_tbl16 = _mm_loadu_si128(eb_ptr.cast());
-            let hi4_mask = _mm_set1_epi8(0xf0u8 as i8);
-            for _ in 0..chunks16 {
-                let s16 = _mm_loadu_si128(syms_ptr.add(base).cast());
-                if _mm_testz_si128(s16, hi4_mask) != 0 {
-                    // All 16 symbols are in 0..16, so `pshufb` looks up all 16 `eb` values
-                    // in a single instruction with zero `luts.eb` memory loads.
-                    let eb16 = _mm_shuffle_epi8(eb_tbl16, s16);
-                    let s_lo = _mm_cvtsi128_si64(s16) as u64;
-                    let s_hi = _mm_extract_epi64::<1>(s16) as u64;
-                    let eb_lo = _mm_cvtsi128_si64(eb16) as u64;
-                    let eb_hi = _mm_extract_epi64::<1>(eb16) as u64;
-
-                    unpack_quad_u64_preloaded::<0, _>(
-                        s_lo,
-                        eb_lo,
-                        raw_ptr,
-                        lo_ptr,
-                        dst_ptr.add(base),
-                        &mut bo0,
-                        &mut bo1,
-                        &mut bo2,
-                        &mut bo3,
-                        store,
-                    );
-                    unpack_quad_u64_preloaded::<32, _>(
-                        s_lo,
-                        eb_lo,
-                        raw_ptr,
-                        lo_ptr,
-                        dst_ptr.add(base + 4),
-                        &mut bo0,
-                        &mut bo1,
-                        &mut bo2,
-                        &mut bo3,
-                        store,
-                    );
-                    unpack_quad_u64_preloaded::<0, _>(
-                        s_hi,
-                        eb_hi,
-                        raw_ptr,
-                        lo_ptr,
-                        dst_ptr.add(base + 8),
-                        &mut bo0,
-                        &mut bo1,
-                        &mut bo2,
-                        &mut bo3,
-                        store,
-                    );
-                    unpack_quad_u64_preloaded::<32, _>(
-                        s_hi,
-                        eb_hi,
-                        raw_ptr,
-                        lo_ptr,
-                        dst_ptr.add(base + 12),
-                        &mut bo0,
-                        &mut bo1,
-                        &mut bo2,
-                        &mut bo3,
-                        store,
-                    );
-                } else {
-                    for q in 0..4 {
-                        let off = base + q * 4;
-                        unpack_quad_u64_gpr(
-                            syms_ptr.add(off),
-                            raw_ptr,
-                            lo_ptr,
-                            eb_ptr,
-                            dst_ptr.add(off),
-                            &mut bo0,
-                            &mut bo1,
-                            &mut bo2,
-                            &mut bo3,
-                            store,
-                        );
-                    }
-                }
-                base += 16;
-            }
-        }
-        unpack_tail_u64(
-            syms, base, raw_ptr, lo_ptr, eb_ptr, dst_ptr, &mut bo0, &mut bo1, &mut bo2, &mut bo3,
-            store,
-        );
-    }
-}
-
 /// Pre-XORs `luts.lo` with `1u64 << 63` once per block so `i64` decode uses `StoreIdentity`.
 #[inline]
 fn prexor_lo_i64(lo: &[u64; 256]) -> [u64; 256] {
@@ -539,7 +415,7 @@ fn prexor_lo_i64(lo: &[u64; 256]) -> [u64; 256] {
     out
 }
 
-/// AVX-512VBMI 4-way unpack into `u64` for `1 <= max_ebits <= 57`.
+/// AVX-512VBMI + BMI2 4-way unpack into `u64` for `1 <= max_ebits <= 57`.
 #[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vbmi")]
 pub(crate) unsafe fn unpack_block_4way_u64_avx512vbmi(
     syms: &[u8],
@@ -548,7 +424,7 @@ pub(crate) unsafe fn unpack_block_4way_u64_avx512vbmi(
     luts: &DecodeLuts,
     dst: &mut [u64],
 ) {
-    // SAFETY: Caller upholds unpack preconditions and AVX-512F/BW/VBMI are enabled.
+    // SAFETY: Caller upholds unpack preconditions and AVX-512F/BW/VBMI + BMI2 are enabled.
     unsafe {
         unpack_block_avx512vbmi(
             syms,
@@ -562,7 +438,7 @@ pub(crate) unsafe fn unpack_block_4way_u64_avx512vbmi(
     }
 }
 
-/// AVX-512VBMI 4-way unpack directly into `i64` for `1 <= max_ebits <= 57`.
+/// AVX-512VBMI + BMI2 4-way unpack directly into `i64` for `1 <= max_ebits <= 57`.
 #[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vbmi")]
 pub(crate) unsafe fn unpack_block_4way_i64_avx512vbmi(
     syms: &[u8],
@@ -572,7 +448,7 @@ pub(crate) unsafe fn unpack_block_4way_i64_avx512vbmi(
     dst: &mut [i64],
 ) {
     let lo_xor = prexor_lo_i64(&luts.lo);
-    // SAFETY: Caller upholds unpack preconditions and AVX-512F/BW/VBMI are enabled.
+    // SAFETY: Caller upholds unpack preconditions and AVX-512F/BW/VBMI + BMI2 are enabled.
     unsafe {
         unpack_block_avx512vbmi(
             syms,
@@ -586,7 +462,7 @@ pub(crate) unsafe fn unpack_block_4way_i64_avx512vbmi(
     }
 }
 
-/// AVX-512VBMI 4-way unpack directly into `f64` for `1 <= max_ebits <= 57`.
+/// AVX-512VBMI + BMI2 4-way unpack directly into `f64` for `1 <= max_ebits <= 57`.
 #[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vbmi")]
 pub(crate) unsafe fn unpack_block_4way_f64_avx512vbmi(
     syms: &[u8],
@@ -596,7 +472,7 @@ pub(crate) unsafe fn unpack_block_4way_f64_avx512vbmi(
     tz: u8,
     dst: &mut [f64],
 ) {
-    // SAFETY: Caller upholds unpack preconditions and AVX-512F/BW/VBMI are enabled.
+    // SAFETY: Caller upholds unpack preconditions and AVX-512F/BW/VBMI + BMI2 are enabled.
     unsafe {
         if tz == 0 {
             unpack_block_avx512vbmi(
@@ -615,94 +491,6 @@ pub(crate) unsafe fn unpack_block_4way_f64_avx512vbmi(
                 top_bit: 1u64 << (63 - tz),
             };
             unpack_block_avx512vbmi(
-                syms,
-                lane_byte_offs,
-                raw_bits,
-                luts.lo.as_ptr(),
-                luts,
-                dst.as_mut_ptr().cast::<u64>(),
-                &store,
-            );
-        }
-    }
-}
-
-/// AVX2 4-way unpack into `u64` for `1 <= max_ebits <= 57`.
-#[target_feature(enable = "avx2")]
-pub(crate) unsafe fn unpack_block_4way_u64_avx2(
-    syms: &[u8],
-    lane_byte_offs: [usize; 4],
-    raw_bits: &[u8],
-    luts: &DecodeLuts,
-    dst: &mut [u64],
-) {
-    // SAFETY: Caller upholds unpack preconditions and AVX2 is enabled.
-    unsafe {
-        unpack_block_avx2(
-            syms,
-            lane_byte_offs,
-            raw_bits,
-            luts.lo.as_ptr(),
-            luts,
-            dst.as_mut_ptr(),
-            &StoreIdentity,
-        );
-    }
-}
-
-/// AVX2 4-way unpack directly into `i64` for `1 <= max_ebits <= 57`.
-#[target_feature(enable = "avx2")]
-pub(crate) unsafe fn unpack_block_4way_i64_avx2(
-    syms: &[u8],
-    lane_byte_offs: [usize; 4],
-    raw_bits: &[u8],
-    luts: &DecodeLuts,
-    dst: &mut [i64],
-) {
-    let lo_xor = prexor_lo_i64(&luts.lo);
-    // SAFETY: Caller upholds unpack preconditions and AVX2 is enabled.
-    unsafe {
-        unpack_block_avx2(
-            syms,
-            lane_byte_offs,
-            raw_bits,
-            lo_xor.as_ptr(),
-            luts,
-            dst.as_mut_ptr().cast::<u64>(),
-            &StoreIdentity,
-        );
-    }
-}
-
-/// AVX2 4-way unpack directly into `f64` for `1 <= max_ebits <= 57`.
-#[target_feature(enable = "avx2")]
-pub(crate) unsafe fn unpack_block_4way_f64_avx2(
-    syms: &[u8],
-    lane_byte_offs: [usize; 4],
-    raw_bits: &[u8],
-    luts: &DecodeLuts,
-    tz: u8,
-    dst: &mut [f64],
-) {
-    // SAFETY: Caller upholds unpack preconditions and AVX2 is enabled.
-    unsafe {
-        if tz == 0 {
-            unpack_block_avx2(
-                syms,
-                lane_byte_offs,
-                raw_bits,
-                luts.lo.as_ptr(),
-                luts,
-                dst.as_mut_ptr().cast::<u64>(),
-                &StoreF64Tz0,
-            );
-        } else {
-            let store = StoreF64Quant {
-                tz,
-                width_mask: u64::MAX >> tz,
-                top_bit: 1u64 << (63 - tz),
-            };
-            unpack_block_avx2(
                 syms,
                 lane_byte_offs,
                 raw_bits,
