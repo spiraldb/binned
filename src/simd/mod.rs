@@ -2,6 +2,10 @@
 // SPDX-FileCopyrightText: Copyright 2026 SpiralDB, Inc. and the Vortex contributors
 
 //! ISA-specific SIMD kernels for 4-way interleaved packing and unpacking.
+//!
+//! On x86-64, the scalar four-way integer decoder avoids moving each lane into
+//! a vector register for just a shift and a mask. Float decoding also vectorizes
+//! the conversion from ordered bits, so it still uses AVX2 or AVX-512.
 
 use crate::pack::DecodeLuts;
 
@@ -141,25 +145,6 @@ pub(crate) unsafe fn try_unpack_4way_u64(
         }
         return true;
     }
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
-    {
-        if (1..=57).contains(&max_ebits) {
-            if has_avx512f() {
-                // SAFETY: Runtime/compile-time AVX-512F check passed; caller upholds unpack preconditions.
-                unsafe {
-                    avx512::unpack_block_4way_u64_avx512(syms, lane_byte_offs, raw_bits, luts, dst);
-                }
-                return true;
-            }
-            if has_avx2() {
-                // SAFETY: Runtime/compile-time AVX2 check passed; caller upholds unpack preconditions.
-                unsafe {
-                    avx2::unpack_block_4way_u64_avx2(syms, lane_byte_offs, raw_bits, luts, dst);
-                }
-                return true;
-            }
-        }
-    }
     #[allow(unreachable_code)]
     {
         let _ = (syms, lane_byte_offs, raw_bits, luts, max_ebits, dst);
@@ -188,25 +173,6 @@ pub(crate) unsafe fn try_unpack_4way_i64(
             neon::unpack_block_4way_i64_neon(syms, lane_byte_offs, raw_bits, luts, max_ebits, dst);
         }
         return true;
-    }
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
-    {
-        if (1..=57).contains(&max_ebits) {
-            if has_avx512f() {
-                // SAFETY: Runtime/compile-time AVX-512F check passed; caller upholds unpack preconditions.
-                unsafe {
-                    avx512::unpack_block_4way_i64_avx512(syms, lane_byte_offs, raw_bits, luts, dst);
-                }
-                return true;
-            }
-            if has_avx2() {
-                // SAFETY: Runtime/compile-time AVX2 check passed; caller upholds unpack preconditions.
-                unsafe {
-                    avx2::unpack_block_4way_i64_avx2(syms, lane_byte_offs, raw_bits, luts, dst);
-                }
-                return true;
-            }
-        }
     }
     #[allow(unreachable_code)]
     {
