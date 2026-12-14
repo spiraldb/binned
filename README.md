@@ -34,8 +34,19 @@ installed. Set `BINNED_BENCH_DATA` for both commands to use a directory other th
 The script writes six ClickBench integer columns and four January 2024 NYC yellow taxi float
 columns, each with 262,144 rows.
 
-Use `bench/codspeed` for the separate bare-metal microbenchmarks. Code changes already run
-CodSpeed simulation on non-draft PRs.
+Use `bench/codspeed` for bare-metal microbenchmarks. Code changes already run CodSpeed
+simulation on non-draft PRs.
+
+When the benchmark source matches, each host also runs Divan on one pinned CPU, using the
+same benchmark names and compiler flags for both builds. After warming both binaries, the
+runner alternates base–PR–PR–base and PR–base–base–PR for 12 groups. Each process reports
+its median of 100 samples. Each group compares the two PR timings with the two base timings.
+
+The comment shows the median percentage change when at least 10 groups agree on direction.
+Negative is faster. A warning requires at least 10 groups over 5% slower. Expand the report
+for the middle 50%, both execution orders and the original CodSpeed results. The per-target
+artifacts include `paired.json` with the process medians. If the benchmark source changed,
+the comment shows only the individual CodSpeed runs.
 
 ## License
 

@@ -59,6 +59,7 @@ jobs:
               - "benches/**"
               - ".cargo/**"
               - "scripts/*benchmark_report.py"
+              - "scripts/paired_bench.py"
               - "scripts/bench-taskset.sh"
               - "scripts/setup-benchmark.sh"
               - ".github/actions/setup-codspeed/**"
@@ -81,9 +82,11 @@ jobs:
       contents: read
     outputs:
       report: ${{ steps.report.outputs.markdown }}
+      base_sha: ${{ steps.report.outputs.base_sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          fetch-depth: 2
           persist-credentials: false
       - name: Download walltime measurements
         env:
@@ -98,6 +101,7 @@ jobs:
           python3 scripts/benchmark_report.py "$RUNNER_TEMP/results" > report.md
           cat report.md >> "$GITHUB_STEP_SUMMARY"
           {
+            echo "base_sha=$(git rev-parse HEAD^1)"
             echo 'markdown<<END_REPORT'
             cat report.md
             echo 'END_REPORT'
@@ -117,7 +121,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ needs.compare.outputs.base_sha }}
           REPORT: ${{ needs.compare.outputs.report }}
         run: |
           repo="repos/$GITHUB_REPOSITORY"
@@ -192,7 +196,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: codspeed-${{ env.BENCH_FEATURES || 'simulation' }}
-          path: ${{ runner.temp }}/profile.*.out/
+          path: |
+            ${{ runner.temp }}/profile.*.out/
+            ${{ runner.temp }}/paired.json
           if-no-files-found: error
 
   bench-codspeed-walltime:
@@ -242,19 +248,36 @@ jobs:
         uses: ./.github/actions/setup-codspeed
       - name: Build benchmarks
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           RUSTFLAGS: ${{ matrix.rustflags }}
           BINNED_BENCH_SUFFIX: "_${{ matrix.features }}"
         run: |
           export CARGO_ENCODED_RUSTFLAGS="${RUSTFLAGS// /$'\x1f'}"
-          if [[ -n "$BASE_SHA" ]]; then
-            git worktree add --detach "$RUNNER_TEMP/base" "$BASE_SHA"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            git worktree add --detach "$RUNNER_TEMP/base" HEAD^1
             (
               cd "$RUNNER_TEMP/base"
               BINNED_BENCH_SUFFIX="_base" cargo codspeed build --locked -m walltime --profile bench
             )
           fi
           cargo codspeed build --locked -m walltime --profile bench
+      - name: Build matching Divan binaries
+        if: github.event_name == 'pull_request'
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+          BINNED_BENCH_SUFFIX: ""
+        run: |
+          # Use identical benchmark names on both sides. Keep the separate
+          # CodSpeed builds above for tracking added and removed benchmarks.
+          if ! cmp -s benches/binned.rs "$RUNNER_TEMP/base/benches/binned.rs"; then
+            echo "Benchmark source changed. Reporting the individual CodSpeed profiles only."
+            exit 0
+          fi
+          build_bench() {
+            cargo bench --locked --bench binned --no-run --message-format=json-render-diagnostics \
+              | jq -r 'select(.target.name == "binned" and .executable != null) | .executable'
+          }
+          (cd "$RUNNER_TEMP/base" && build_bench) > "$RUNNER_TEMP/base-bin"
+          build_bench > "$RUNNER_TEMP/pr-bin"
       - name: Setup benchmark environment
         run: sudo bash scripts/setup-benchmark.sh
       - *profile-destination
@@ -271,4 +294,13 @@ jobs:
             fi
             bash scripts/bench-taskset.sh cargo codspeed run
           mode: "walltime"
+      - name: Compare alternating runs on one CPU
+        if: github.event_name == 'pull_request'
+        env:
+          BENCH_MAX_CPUS: "1"
+        run: |
+          if [[ -f "$RUNNER_TEMP/base-bin" ]]; then
+            bash scripts/bench-taskset.sh python3 scripts/paired_bench.py \
+              "$(cat "$RUNNER_TEMP/base-bin")" "$(cat "$RUNNER_TEMP/pr-bin")" > "$RUNNER_TEMP/paired.json"
+          fi
       - *save-profiles
