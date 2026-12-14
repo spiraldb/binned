@@ -1,0 +1,42 @@
+name: Paired i64 decode experiment
+on:
+  pull_request:
+    paths:
+      - .github/workflows/paired-decode.yml
+      - examples/paired_decode.rs
+      - scripts/paired_decode.py
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    if: github.repository == 'spiraldb/binned' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: runs-on=${{ github.run_id }}/family=c7i.metal-24xl/image=ubuntu24-full-x64/spot=false/tag=paired-decode
+    timeout-minutes: 20
+    env:
+      RUSTFLAGS: "-C target-cpu=x86-64-v3 -C force-frame-pointers=yes"
+      BENCH_MAX_CPUS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+      - uses: ./.github/actions/system-info
+      - name: Build identical probes before and after PR 13
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/base" e8dce9a3f45ac92acf637ce1edcc7fd500450584603d773da83af681d985bfb8
+          git worktree add --detach "$RUNNER_TEMP/arm" 5ba7f8da73b948f7110ffd0dc6a9a3be37638cf9b5652f6d439f9bf1a4b2b35d
+          for side in base arm; do
+            cp examples/paired_decode.rs "$RUNNER_TEMP/$side/examples/"
+            (cd "$RUNNER_TEMP/$side" && cargo build --locked --profile bench --example paired_decode)
+          done
+      - name: Setup benchmark environment
+        run: sudo bash scripts/setup-benchmark.sh
+      - name: Alternate 40 processes on one core
+        run: |
+          set -o pipefail
+          bash scripts/bench-taskset.sh python3 scripts/paired_decode.py \
+            "$RUNNER_TEMP/base/target/release/examples/paired_decode" \
+            "$RUNNER_TEMP/arm/target/release/examples/paired_decode" | tee -a "$GITHUB_STEP_SUMMARY"
