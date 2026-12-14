@@ -82,7 +82,10 @@ jobs:
         run: |
           # The PR event can lag behind the base used to create the merge commit.
           git worktree add --detach "$RUNNER_TEMP/base" HEAD^1
-          cp examples/compare.rs "$RUNNER_TEMP/base/examples/compare.rs"
+          # Older bases have a single compare.rs. Replace the example tree so
+          # both builds resolve exactly the same benchmark modules.
+          mv "$RUNNER_TEMP/base/examples" "$RUNNER_TEMP/base-examples"
+          cp -R examples "$RUNNER_TEMP/base/examples"
           cd "$RUNNER_TEMP/base"
           cargo build --locked --release --example compare
       - name: Setup benchmark environment
