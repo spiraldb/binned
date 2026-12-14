@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 SpiralDB, Inc. and the Vortex contributors
 
-//! `x86_64` AVX2 4-way interleaved unpackers (1× `__m256i` = 4 `u64` lanes per quad).
+//! `x86_64` AVX2 4-way interleaved `f64` unpacker (1× `__m256i` = 4 `u64` lanes per quad).
 
 #![expect(
     clippy::cast_ptr_alignment,
@@ -81,93 +81,6 @@ unsafe fn decode_quad_avx2(
 
         let rem = _mm256_and_si256(_mm256_srlv_epi64(w, sh), mask);
         _mm256_add_epi64(lo, rem)
-    }
-}
-
-/// AVX2 4-way unpack into `u64` for `1 <= max_ebits <= 57`.
-#[target_feature(enable = "avx2")]
-pub(crate) unsafe fn unpack_block_4way_u64_avx2(
-    syms: &[u8],
-    lane_byte_offs: [usize; 4],
-    raw_bits: &[u8],
-    luts: &DecodeLuts,
-    dst: &mut [u64],
-) {
-    let blen = syms.len();
-    let quads = blen / 4;
-    let raw_ptr = raw_bits.as_ptr();
-    let dst_ptr = dst.as_mut_ptr();
-    let (mut bo0, mut bo1, mut bo2, mut bo3) = (
-        lane_byte_offs[0] * 8,
-        lane_byte_offs[1] * 8,
-        lane_byte_offs[2] * 8,
-        lane_byte_offs[3] * 8,
-    );
-
-    // SAFETY: Caller guarantees `dst.len() == blen` and `raw_bits` has >= 16B trailing slack.
-    unsafe {
-        for q in 0..quads {
-            let base = q * 4;
-            let u = decode_quad_avx2(
-                syms, base, raw_ptr, luts, &mut bo0, &mut bo1, &mut bo2, &mut bo3,
-            );
-            _mm256_storeu_si256(dst_ptr.add(base).cast::<__m256i>(), u);
-        }
-        for i in (quads * 4)..blen {
-            let s = usize::from(*syms.get_unchecked(i));
-            let w = raw_ptr.add(bo0 >> 3).cast::<u64>().read_unaligned();
-            *dst.get_unchecked_mut(i) = luts
-                .lo
-                .get_unchecked(s)
-                .wrapping_add((w >> (bo0 & 7)) & *luts.mask.get_unchecked(s));
-            bo0 += usize::from(*luts.eb.get_unchecked(s));
-        }
-    }
-}
-
-/// AVX2 4-way unpack directly into `i64` (unbiasing `^ (1 << 63)`) for `1 <= max_ebits <= 57`.
-#[target_feature(enable = "avx2")]
-pub(crate) unsafe fn unpack_block_4way_i64_avx2(
-    syms: &[u8],
-    lane_byte_offs: [usize; 4],
-    raw_bits: &[u8],
-    luts: &DecodeLuts,
-    dst: &mut [i64],
-) {
-    let blen = syms.len();
-    let quads = blen / 4;
-    let raw_ptr = raw_bits.as_ptr();
-    let dst_ptr = dst.as_mut_ptr();
-    let sign = _mm256_set1_epi64x(i64::MIN);
-    let (mut bo0, mut bo1, mut bo2, mut bo3) = (
-        lane_byte_offs[0] * 8,
-        lane_byte_offs[1] * 8,
-        lane_byte_offs[2] * 8,
-        lane_byte_offs[3] * 8,
-    );
-
-    // SAFETY: Caller guarantees `dst.len() == blen` and `raw_bits` has >= 16B trailing slack.
-    unsafe {
-        for q in 0..quads {
-            let base = q * 4;
-            let u = decode_quad_avx2(
-                syms, base, raw_ptr, luts, &mut bo0, &mut bo1, &mut bo2, &mut bo3,
-            );
-            _mm256_storeu_si256(
-                dst_ptr.add(base).cast::<__m256i>(),
-                _mm256_xor_si256(u, sign),
-            );
-        }
-        for i in (quads * 4)..blen {
-            let s = usize::from(*syms.get_unchecked(i));
-            let w = raw_ptr.add(bo0 >> 3).cast::<u64>().read_unaligned();
-            let u = luts
-                .lo
-                .get_unchecked(s)
-                .wrapping_add((w >> (bo0 & 7)) & *luts.mask.get_unchecked(s));
-            bo0 += usize::from(*luts.eb.get_unchecked(s));
-            *dst.get_unchecked_mut(i) = (u ^ (1u64 << 63)) as i64;
-        }
     }
 }
 
