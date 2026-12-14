@@ -1,10 +1,11 @@
-name: Paired i64 decode experiment
+name: Paired i64 experiments
 on:
   pull_request:
     paths:
       - .github/workflows/paired-decode.yml
       - examples/paired_decode.rs
       - scripts/paired_decode.py
+      - scripts/paired_encode.py
 
 permissions:
   contents: read
@@ -32,6 +33,24 @@ jobs:
             cp examples/paired_decode.rs "$RUNNER_TEMP/$side/examples/"
             (cd "$RUNNER_TEMP/$side" && cargo build --locked --profile bench --example paired_decode)
           done
+      - name: Build PR 20 and its base with both benchmark suffixes
+        env:
+          RUSTFLAGS: "-C target-cpu=x86-64-v4 -C force-frame-pointers=yes"
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/writer" 2304f44a07ad9720ebfeabeb5a660603ddfc2eb09a24e89b9ccbf68f82e4261b
+          git worktree add --detach "$RUNNER_TEMP/learned" b65f11e3672fec484023bf0f2eea406c4754a9758f78d008cb75ffd650771a40
+          cmp "$RUNNER_TEMP/writer/benches/binned.rs" "$RUNNER_TEMP/learned/benches/binned.rs"
+          build_probe() {
+            local side="$1" suffix="$2" key="$3"
+            cd "$RUNNER_TEMP/$side"
+            BINNED_BENCH_SUFFIX="$suffix" cargo bench --locked --bench binned --no-run --message-format=json \
+              | jq -r 'select(.target.name == "binned" and .executable != null) | .executable' > "$RUNNER_TEMP/binary-path"
+            cp "$(cat "$RUNNER_TEMP/binary-path")" "$RUNNER_TEMP/$key"
+          }
+          build_probe writer _base A
+          build_probe writer _x86_v4 C
+          build_probe learned _x86_v4 B
+          build_probe learned _base D
       - name: Setup benchmark environment
         run: sudo bash scripts/setup-benchmark.sh
       - name: Alternate 40 processes on one core
@@ -40,3 +59,7 @@ jobs:
           bash scripts/bench-taskset.sh python3 scripts/paired_decode.py \
             "$RUNNER_TEMP/base/target/release/examples/paired_decode" \
             "$RUNNER_TEMP/arm/target/release/examples/paired_decode" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Compare PR 20 with both names and both execution orders
+        run: |
+          set -o pipefail
+          bash scripts/bench-taskset.sh python3 scripts/paired_encode.py "$RUNNER_TEMP" | tee -a "$GITHUB_STEP_SUMMARY"
