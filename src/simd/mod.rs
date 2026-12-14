@@ -2,52 +2,28 @@
 // SPDX-FileCopyrightText: Copyright 2026 SpiralDB, Inc. and the Vortex contributors
 
 //! ISA-specific SIMD kernels for 4-way interleaved packing and unpacking.
+//!
+//! On x86-64, the scalar four-way integer decoder avoids moving each lane into
+//! a vector register for just a shift and a mask. Float decoding also vectorizes
+//! the conversion from ordered bits, so it still uses AVX2 or AVX-512.
 
 use crate::pack::DecodeLuts;
 
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little",
+    not(miri)
+))]
+mod arm_encode;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+mod avx2;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+mod avx512;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
 mod neon;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 mod pow2;
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-mod x86;
-
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-#[inline]
-fn has_avx512vbmi() -> bool {
-    #[cfg(all(
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        target_feature = "avx512vbmi"
-    ))]
-    {
-        true
-    }
-    #[cfg(all(
-        not(all(
-            target_feature = "avx512f",
-            target_feature = "avx512bw",
-            target_feature = "avx512vbmi"
-        )),
-        feature = "std"
-    ))]
-    {
-        std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-            && std::arch::is_x86_feature_detected!("avx512vbmi")
-    }
-    #[cfg(all(
-        not(all(
-            target_feature = "avx512f",
-            target_feature = "avx512bw",
-            target_feature = "avx512vbmi"
-        )),
-        not(feature = "std")
-    ))]
-    {
-        false
-    }
-}
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
@@ -138,16 +114,6 @@ pub(crate) unsafe fn try_unpack_4way_u64(
         }
         return true;
     }
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
-    {
-        if (1..=57).contains(&max_ebits) && has_avx512vbmi() {
-            // SAFETY: Runtime/compile-time AVX-512VBMI + BMI2 check passed; caller upholds unpack preconditions.
-            unsafe {
-                x86::unpack_block_4way_u64_avx512vbmi(syms, lane_byte_offs, raw_bits, luts, dst);
-            }
-            return true;
-        }
-    }
     #[allow(unreachable_code)]
     {
         let _ = (syms, lane_byte_offs, raw_bits, luts, max_ebits, dst);
@@ -176,16 +142,6 @@ pub(crate) unsafe fn try_unpack_4way_i64(
             neon::unpack_block_4way_i64_neon(syms, lane_byte_offs, raw_bits, luts, max_ebits, dst);
         }
         return true;
-    }
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
-    {
-        if (1..=57).contains(&max_ebits) && has_avx512vbmi() {
-            // SAFETY: Runtime/compile-time AVX-512VBMI + BMI2 check passed; caller upholds unpack preconditions.
-            unsafe {
-                x86::unpack_block_4way_i64_avx512vbmi(syms, lane_byte_offs, raw_bits, luts, dst);
-            }
-            return true;
-        }
     }
     #[allow(unreachable_code)]
     {
@@ -227,24 +183,77 @@ pub(crate) unsafe fn try_unpack_4way_f64(
     }
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
-        if (1..=57).contains(&max_ebits) && has_avx512vbmi() {
-            // SAFETY: Runtime/compile-time AVX-512VBMI + BMI2 check passed; caller upholds unpack preconditions.
-            unsafe {
-                x86::unpack_block_4way_f64_avx512vbmi(
-                    syms,
-                    lane_byte_offs,
-                    raw_bits,
-                    luts,
-                    tz,
-                    dst,
-                );
+        if (1..=57).contains(&max_ebits) {
+            if has_avx512f() {
+                // SAFETY: Runtime/compile-time AVX-512F check passed; caller upholds unpack preconditions.
+                unsafe {
+                    avx512::unpack_block_4way_f64_avx512(
+                        syms,
+                        lane_byte_offs,
+                        raw_bits,
+                        luts,
+                        tz,
+                        dst,
+                    );
+                }
+                return true;
             }
-            return true;
+            if has_avx2() {
+                // SAFETY: Runtime/compile-time AVX2 check passed; caller upholds unpack preconditions.
+                unsafe {
+                    avx2::unpack_block_4way_f64_avx2(syms, lane_byte_offs, raw_bits, luts, tz, dst);
+                }
+                return true;
+            }
         }
     }
     #[allow(unreachable_code)]
     {
         let _ = (syms, lane_byte_offs, raw_bits, luts, max_ebits, tz, dst);
         false
+    }
+}
+
+/// Packs narrow `Pow2` blocks with ARM SIMD when available.
+///
+/// # Safety
+/// Every value is less than 2^29. `syms` has room for all values and the four
+/// disjoint lanes each have room for their packed bits plus 16 bytes of slack.
+#[inline]
+pub(crate) unsafe fn try_pack_pow2_narrow(
+    vals: &[u64],
+    syms: &mut [u8],
+    lanes: [*mut u8; 4],
+) -> Option<[usize; 4]> {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little",
+        not(miri)
+    ))]
+    {
+        let has_sve = {
+            #[cfg(feature = "std")]
+            {
+                std::arch::is_aarch64_feature_detected!("sve")
+            }
+            #[cfg(not(feature = "std"))]
+            {
+                cfg!(target_feature = "sve")
+            }
+        };
+        // SAFETY: Feature checks passed and the caller upholds the buffer bounds.
+        return Some(unsafe {
+            if has_sve {
+                arm_encode::pack_sve(vals, syms, lanes)
+            } else {
+                arm_encode::pack_neon(vals, syms, lanes)
+            }
+        });
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = (vals, syms, lanes);
+        None
     }
 }

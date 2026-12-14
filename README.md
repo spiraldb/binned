@@ -14,7 +14,28 @@ Two bin-table modes share the exact same remainder layout:
 - **Implicit `Pow2` bins** (`0, 1, 2..3, 4..7, ...`): zero bin-table metadata overhead, `O(1)` `leading_zeros` encoding for non-negative integers.
 - **DP-learned `Explicit` bins**: sampled dynamic programming picks up to 256 contiguous variable-width `[lower, lower + 2^ebits)` bins with zero patches, supporting arbitrary signed integers and floats with `FloatQuant` trailing-zero shift (`tz`).
 
+On little-endian AArch64, Pow2 encoding uses NEON for values below `2^29`.
+SVE packs all four lanes together when vectors are at least 256 bits wide;
+128-bit SVE uses the NEON path. Select SVE with `-C target-feature=+sve`, or enable
+`std` for runtime detection. Both paths preserve the scalar byte layout.
+
 See [`FORMAT.md`](FORMAT.md) for the exact byte and bit layout specification.
+
+## Benchmarks
+
+Apply `bench/all` to a same-repository PR to compare its merge build with the base commit on
+`neon`, `x86_v3` (AVX2) and `x86_v4` (AVX-512). Each host runs the same comparison program
+on both revisions. The bot updates one comment with bits per value and encode and decode GB/s.
+The run summary includes each input and the artifacts contain the raw TSV files.
+
+Run `cargo run --locked --release --example compare` locally for synthetic data. To include
+the CI inputs, run `python3 scripts/fetch_bench_data.py` with NumPy 2.3.5 and PyArrow 22.0.0
+installed. Set `BINNED_BENCH_DATA` for both commands to use a directory other than `.bench-data`.
+The script writes six ClickBench integer columns and four January 2024 NYC yellow taxi float
+columns, each with 262,144 rows.
+
+Use `bench/codspeed` for the separate bare-metal microbenchmarks. Code changes already run
+CodSpeed simulation on non-draft PRs.
 
 ## License
 
