@@ -56,7 +56,6 @@ jobs:
     env:
       RUSTFLAGS: ${{ matrix.rustflags }}
       BINNED_BENCH_DATA: ${{ github.workspace }}/.bench-data
-      BASE_SHA: ${{ github.event.pull_request.base.sha }}
       BENCH_MAX_CPUS: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -81,7 +80,8 @@ jobs:
       - name: Build the same benchmark against the PR base
         if: github.event_name == 'pull_request'
         run: |
-          git worktree add --detach "$RUNNER_TEMP/base" "$BASE_SHA"
+          # The PR event can lag behind the base used to create the merge commit.
+          git worktree add --detach "$RUNNER_TEMP/base" HEAD^1
           cp examples/compare.rs "$RUNNER_TEMP/base/examples/compare.rs"
           cd "$RUNNER_TEMP/base"
           cargo build --locked --release --example compare
@@ -91,7 +91,7 @@ jobs:
         run: |
           set -o pipefail
           bash scripts/bench-taskset.sh target/release/examples/compare --tsv | tee head.tsv
-          if [[ -n "$BASE_SHA" ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             bash scripts/bench-taskset.sh "$RUNNER_TEMP/base/target/release/examples/compare" --tsv | tee base.tsv
           fi
       - name: Report
@@ -100,7 +100,7 @@ jobs:
           FAMILY: ${{ matrix.family }}
         run: |
           args=(head.tsv)
-          if [[ -n "$BASE_SHA" ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             args+=(base.tsv)
             python3 scripts/bench_all_report.py "${args[@]}" --overview "$LABEL" > overview.md
           fi
@@ -144,12 +144,17 @@ jobs:
       - name: Combine reports
         env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_REF: ${{ github.base_ref }}
         run: |
+          # Keep the last successful comparison if every host failed.
+          if ! compgen -G 'reports/bench-all-report-*/overview.md' > /dev/null; then
+            echo "No benchmark results to publish."
+            exit 0
+          fi
           {
             echo "## Codec benchmarks"
             echo
-            echo "Range of changes from \`${BASE_SHA:0:7}\` to \`${HEAD_SHA:0:7}\` across codec averages. ⚠️ flags regressions over 5%."
+            echo "Changes across codec averages for \`${HEAD_SHA:0:7}\` vs \`$BASE_REF\`. ⚠️ flags regressions over 5%."
             echo
             echo "| CPU | Size ↓ | Encode ↑ | Decode ↑ |"
             echo "| --- | ---: | ---: | ---: |"
@@ -169,6 +174,7 @@ jobs:
             echo "[Per-input results and raw data]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
           } > comment.md
       - name: Update benchmark comment
+        if: hashFiles('comment.md') != ''
         uses: thollander/actions-comment-pull-request@24bffb9b452ba05a4f3f77933840a6a841d1b32b # v3.0.1
         with:
           file-path: comment.md
