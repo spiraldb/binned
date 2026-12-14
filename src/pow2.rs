@@ -425,7 +425,6 @@ fn encode_pow2_impl<const ARM_SIMD: bool>(
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec;
     use alloc::vec::Vec;
 
     use super::POW2_EBITS;
