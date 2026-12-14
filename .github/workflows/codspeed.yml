@@ -30,7 +30,8 @@ jobs:
   changes:
     name: "Detect benchmark changes"
     if: >-
-      github.event.pull_request.draft != true
+      (github.event.pull_request.draft != true
+        || contains(github.event.pull_request.labels.*.name, 'bench/codspeed'))
       && (github.event.action != 'labeled' || github.event.label.name == 'bench/codspeed')
     runs-on: ubuntu-latest
     timeout-minutes: 10
