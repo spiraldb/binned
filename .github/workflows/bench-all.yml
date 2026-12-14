@@ -154,7 +154,10 @@ jobs:
           {
             echo "## Codec benchmarks"
             echo
-            echo "Changes across codec averages for \`${HEAD_SHA:0:7}\` vs \`$BASE_REF\`. ⚠️ flags regressions over 5%."
+            echo "Each range shows the smallest and largest change across codec averages for \`${HEAD_SHA:0:7}\` vs \`$BASE_REF\`. ⚠️ flags regressions over 5%."
+            echo
+            echo "- **Size ↓** Lower is better. −5% means 5% fewer bits per value."
+            echo "- **Encode and decode ↑** Higher is better. +5% means 5% more data processed per second (GB/s)."
             echo
             echo "| CPU | Size ↓ | Encode ↑ | Decode ↑ |"
             echo "| --- | ---: | ---: | ---: |"
