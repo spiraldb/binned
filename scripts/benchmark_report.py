@@ -8,6 +8,8 @@ import math
 import sys
 from pathlib import Path
 
+from paired_bench import paired_medians
+
 
 def medians(directory, feature):
     base, pr = {}, {}
@@ -49,9 +51,14 @@ def comparison(base, pr):
 def report(root):
     pairs = []
     names = set()
-    for feature in ("x86_v4", "x86_v3", "neon", "sve"):
+    features = ("x86_v4", "x86_v3", "neon", "sve")
+    paired = any((root / f"codspeed-{feature}" / "paired.json").exists() for feature in features)
+    for feature in features:
         directory = root / f"codspeed-{feature}"
-        base, pr = medians(directory, feature)
+        if paired:
+            base, pr = paired_medians(json.loads((directory / "paired.json").read_text()))
+        else:
+            base, pr = medians(directory, feature)
         pairs.append((base, pr))
         names.update(base, pr)
 
