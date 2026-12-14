@@ -90,7 +90,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
-            -n codspeed-x86_v4 -n codspeed-x86_v3 -n codspeed-neon -D "$RUNNER_TEMP/results"
+            -n codspeed-x86_v4 -n codspeed-x86_v3 -n codspeed-neon -n codspeed-sve -D "$RUNNER_TEMP/results"
       - name: Compare base and PR
         id: report
         run: |
@@ -220,6 +220,10 @@ jobs:
             family: c7g.metal
             image: ubuntu24-full-arm64
             rustflags: "-C target-feature=+neon -C force-frame-pointers=yes"
+          - features: sve
+            family: c7g.metal
+            image: ubuntu24-full-arm64
+            rustflags: "-C target-feature=+sve -C force-frame-pointers=yes"
     name: "Benchmark with Codspeed (walltime: ${{ matrix.features }})"
     env:
       BENCH_FEATURES: ${{ matrix.features }}
