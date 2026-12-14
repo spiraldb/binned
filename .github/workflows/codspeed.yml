@@ -42,10 +42,6 @@ jobs:
             || contains(github.event.pull_request.labels.*.name, 'bench/codspeed')
             || steps.filter.outputs.bench == 'true'
             || steps.filter.outputs.code == 'true' }}
-      run-codspeed-walltime: >-
-        ${{ github.event_name != 'pull_request'
-            || contains(github.event.pull_request.labels.*.name, 'bench/codspeed')
-            || steps.filter.outputs.bench == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: github.event_name == 'pull_request'
@@ -57,6 +53,8 @@ jobs:
             bench:
               - "benches/**"
               - ".cargo/**"
+              - "scripts/benchmark_report.py"
+              - "scripts/test_benchmark_report.py"
               - "scripts/bench-taskset.sh"
               - "scripts/setup-benchmark.sh"
               - ".github/actions/setup-codspeed/**"
@@ -113,11 +111,13 @@ jobs:
           cache-instruments: "false"
       - &save-profiles
         name: Save benchmark profiles
-        if: env.CODSPEED_SKIP_UPLOAD == 'true'
+        if: env.CODSPEED_SKIP_UPLOAD == 'true' || (github.event_name == 'pull_request' && env.BENCH_FEATURES != '')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: codspeed-${{ env.BENCH_FEATURES || 'simulation' }}
-          path: ${{ runner.temp }}/profile.*.out/
+          path: |
+            ${{ runner.temp }}/profile.*.out/
+            ${{ runner.temp }}/baseline/profile.*.out/results/*.json
           if-no-files-found: error
 
   bench-codspeed-walltime:
@@ -125,7 +125,7 @@ jobs:
     if: >-
       github.repository == 'spiraldb/binned'
       && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-      && needs.changes.outputs.run-codspeed-walltime == 'true'
+      && needs.changes.outputs.run-codspeed == 'true'
     permissions:
       contents: read
       id-token: write
@@ -151,20 +151,41 @@ jobs:
       runs-on=${{ github.run_id }}/family=${{ matrix.family }}/image=${{ matrix.image }}/spot=false/tag=bench-codspeed-${{ matrix.features }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # The PR merge commit has the exact base revision as its first parent.
+          fetch-depth: 2
+          persist-credentials: false
       - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/system-info
       - name: Install Codspeed
         uses: ./.github/actions/setup-codspeed
       - name: Build benchmarks
         env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           RUSTFLAGS: ${{ matrix.rustflags }}
           BINNED_BENCH_SUFFIX: "_${{ matrix.features }}"
         run: |
           export CARGO_ENCODED_RUSTFLAGS="${RUSTFLAGS// /$'\x1f'}"
+          if [[ -n "$BASE_SHA" ]]; then
+            git worktree add --detach "$RUNNER_TEMP/base" "$BASE_SHA"
+            mkdir -p "$RUNNER_TEMP/baseline"
+            (cd "$RUNNER_TEMP/base" && cargo codspeed build --locked -m walltime --profile bench)
+          fi
           cargo codspeed build --locked -m walltime --profile bench
       - name: Setup benchmark environment
         run: sudo bash scripts/setup-benchmark.sh
       - *profile-destination
+      - name: Measure PR base
+        if: github.event_name == 'pull_request'
+        uses: CodSpeedHQ/action@af75f77f17a054769abefaa42fe8dc2975469b5f # v5.6.3
+        env:
+          TMPDIR: ${{ runner.temp }}/baseline
+          CODSPEED_SKIP_UPLOAD: "true"
+          DIVAN_SAMPLE_COUNT: "1000"
+        with:
+          working-directory: ${{ runner.temp }}/base
+          run: bash "$GITHUB_WORKSPACE/scripts/bench-taskset.sh" cargo codspeed run
+          mode: "walltime"
       - name: Run benchmarks
         uses: CodSpeedHQ/action@af75f77f17a054769abefaa42fe8dc2975469b5f # v5.6.3
         env:
@@ -174,3 +195,76 @@ jobs:
           run: bash scripts/bench-taskset.sh cargo codspeed run
           mode: "walltime"
       - *save-profiles
+
+  compare:
+    name: Compare benchmark medians
+    needs: bench-codspeed-walltime
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      report: ${{ steps.report.outputs.markdown }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Download walltime measurements
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            -n codspeed-avx512 -n codspeed-neon -D "$RUNNER_TEMP/results"
+      - name: Compare base and PR
+        id: report
+        run: |
+          python3 -m unittest discover -s scripts -p 'test_benchmark_report.py'
+          python3 scripts/benchmark_report.py "$RUNNER_TEMP/results" > report.md
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo 'markdown<<END_REPORT'
+            cat report.md
+            echo 'END_REPORT'
+          } >> "$GITHUB_OUTPUT"
+
+  comment:
+    name: Update benchmark comment
+    needs: compare
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      # Never check out or execute benchmark code in the job that can post comments.
+      - name: Create or update the bot's report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          REPORT: ${{ needs.compare.outputs.report }}
+        run: |
+          repo="repos/$GITHUB_REPOSITORY"
+          current=$(gh api "$repo/pulls/$PR" --jq .head.sha)
+          if [[ "$current" != "$HEAD_SHA" ]]; then
+            echo "The PR has moved on. Skipping this report."
+            exit 0
+          fi
+          comments="$repo/issues/$PR/comments"
+          id=$(gh api --paginate "$comments" --jq '
+            .[] | select(.user.login == "github-actions[bot]" and
+                         (.body | startswith("<!-- binned-benchmarks -->"))) | .id')
+          {
+            echo '<!-- binned-benchmarks -->'
+            echo '## Benchmark comparison'
+            echo
+            echo "Base \`${BASE_SHA:0:7}\` → PR \`${HEAD_SHA:0:7}\` (merge build) · [Run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
+            echo
+            printf '%s\n' "$REPORT"
+          } > comment.md
+          if [[ -n "$id" ]]; then
+            gh api --silent -X PATCH "$repo/issues/comments/$id" -F body=@comment.md
+          else
+            gh api --silent -X POST "$comments" -F body=@comment.md
+          fi
