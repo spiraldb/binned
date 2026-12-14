@@ -6,6 +6,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::pack::LaneWriter;
 use crate::pack::write_bits_u128;
 
 /// Implicit power-of-2 bin lower bounds (`0, 1, 2, 4, ..., 1 << 63`).
@@ -91,33 +92,15 @@ fn encode_pow2_impl<const ARM_SIMD: bool>(
         return (syms, Vec::new(), Vec::new(), 0);
     }
 
-    let num_blocks = n.div_ceil(block_size);
-    // All trailing values go to lane 0; account for both full and final blocks.
-    let last_block = n % block_size;
-    let lane_cap = (block_size / 4 + block_size % 4).max(last_block / 4 + last_block % 4);
-    let lane_max_bytes = (lane_cap * usize::from(max_ebits)).div_ceil(8) + 16;
-    let mut l0 = vec![0u8; lane_max_bytes];
-    let mut l1 = vec![0u8; lane_max_bytes];
-    let mut l2 = vec![0u8; lane_max_bytes];
-    let mut l3 = vec![0u8; lane_max_bytes];
-    let mut prev_b = [lane_max_bytes; 4];
-
-    let mut raw_lane_offsets = Vec::with_capacity((num_blocks * 4 + 1) * 4);
-    let mut raw_bits =
-        Vec::with_capacity((n * usize::from(max_ebits)).div_ceil(8) + num_blocks * 4 + 16);
-
+    let mut writer = LaneWriter::new(n, block_size, max_ebits);
     for (block_vals, block_syms) in vals.chunks(block_size).zip(syms.chunks_mut(block_size)) {
+        let [l0, l1, l2, l3] = writer.lanes();
         let blen = block_vals.len();
         let (mut bo0, mut bo1, mut bo2, mut bo3) = (0usize, 0usize, 0usize, 0usize);
         let quads = blen / 4;
         // SAFETY: The global OR bounds every remainder width; scratch lanes include 16B slack.
         let simd_bits = unsafe {
-            crate::simd::try_pack_pow2(
-                block_vals,
-                block_syms,
-                max_ebits,
-                [&mut l0, &mut l1, &mut l2, &mut l3],
-            )
+            crate::simd::try_pack_pow2(block_vals, block_syms, max_ebits, [l0, l1, l2, l3])
         };
         let (p0, p1, p2, p3) = (
             l0.as_mut_ptr(),
@@ -353,10 +336,6 @@ fn encode_pow2_impl<const ARM_SIMD: bool>(
                 }
             }
         } else {
-            l0[..prev_b[0].min(lane_max_bytes)].fill(0);
-            l1[..prev_b[1].min(lane_max_bytes)].fill(0);
-            l2[..prev_b[2].min(lane_max_bytes)].fill(0);
-            l3[..prev_b[3].min(lane_max_bytes)].fill(0);
             // SAFETY: lane scratch buffers are sized for `lane_cap * max_ebits` bits + 16B slack.
             unsafe {
                 for q in 0..quads {
@@ -397,29 +376,9 @@ fn encode_pow2_impl<const ARM_SIMD: bool>(
             }
         }
 
-        let b0 = bo0.div_ceil(8);
-        let b1 = bo1.div_ceil(8);
-        let b2 = bo2.div_ceil(8);
-        let b3 = bo3.div_ceil(8);
-        prev_b = [b0 + 16, b1 + 16, b2 + 16, b3 + 16];
-
-        let o0 = raw_bits.len() as u32;
-        raw_bits.extend_from_slice(&l0[..b0]);
-        let o1 = raw_bits.len() as u32;
-        raw_bits.extend_from_slice(&l1[..b1]);
-        let o2 = raw_bits.len() as u32;
-        raw_bits.extend_from_slice(&l2[..b2]);
-        let o3 = raw_bits.len() as u32;
-        raw_bits.extend_from_slice(&l3[..b3]);
-
-        raw_lane_offsets.extend_from_slice(&o0.to_le_bytes());
-        raw_lane_offsets.extend_from_slice(&o1.to_le_bytes());
-        raw_lane_offsets.extend_from_slice(&o2.to_le_bytes());
-        raw_lane_offsets.extend_from_slice(&o3.to_le_bytes());
+        writer.append([bo0, bo1, bo2, bo3]);
     }
-    let end_off = raw_bits.len() as u32;
-    raw_lane_offsets.extend_from_slice(&end_off.to_le_bytes());
-    raw_bits.resize(raw_bits.len() + 16, 0);
+    let (raw_lane_offsets, raw_bits) = writer.finish();
     (syms, raw_lane_offsets, raw_bits, max_ebits)
 }
 
