@@ -60,7 +60,6 @@ pub(crate) unsafe fn write_bits_u128(ptr: *mut u8, bit_off: usize, delta: u64) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 #[inline]
 fn pack_block_4way(
     block_vals: &[u64],
@@ -69,11 +68,9 @@ fn pack_block_4way(
     ebits_256: &[u8; 256],
     num_bins: usize,
     max_ebits: u8,
-    p0: *mut u8,
-    p1: *mut u8,
-    p2: *mut u8,
-    p3: *mut u8,
+    lanes: [&mut [u8]; 4],
 ) -> [usize; 4] {
+    let [p0, p1, p2, p3] = lanes.map(<[u8]>::as_mut_ptr);
     let blen = block_vals.len();
     let quads = blen / 4;
     let last_bin = num_bins - 1;
@@ -212,6 +209,127 @@ fn pack_block_4way(
     [bo0, bo1, bo2, bo3]
 }
 
+const SLACK: usize = 16;
+
+/// Reuses scratch space across blocks and writes the four lanes in wire order.
+pub(crate) struct LaneWriter {
+    lanes: [Vec<u8>; 4],
+    dirty: [usize; 4],
+    clear: bool,
+    offsets: Vec<u8>,
+    raw: Vec<u8>,
+}
+
+impl LaneWriter {
+    pub(crate) fn new(n: usize, block_size: usize, max_ebits: u8) -> Self {
+        let blocks = n.div_ceil(block_size);
+        // Lane zero takes the whole tail. A shorter final block can need more
+        // space than a full block, e.g. 7 values after a block of 8.
+        let lane_len = |len: usize| len / 4 + len % 4;
+        let capacity = lane_len(block_size.min(n)).max(lane_len(n % block_size));
+        let width = usize::from(max_ebits);
+        let bytes = (capacity * width).div_ceil(8) + SLACK;
+        Self {
+            lanes: core::array::from_fn(|_| vec![0; bytes]),
+            dirty: [0; 4],
+            // Wide kernels OR into the scratch buffer. Narrow kernels overwrite it.
+            clear: max_ebits > 56,
+            offsets: Vec::with_capacity((blocks * 4 + 1) * 4),
+            raw: Vec::with_capacity((n * width).div_ceil(8) + blocks * 4 + SLACK),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn lanes(&mut self) -> [&mut [u8]; 4] {
+        if self.clear {
+            for (lane, len) in self.lanes.iter_mut().zip(self.dirty) {
+                lane[..len].fill(0);
+            }
+        }
+        self.lanes.each_mut().map(Vec::as_mut_slice)
+    }
+
+    #[inline]
+    pub(crate) fn append(&mut self, bits: [usize; 4]) {
+        for (i, count) in bits.into_iter().enumerate() {
+            let bytes = count.div_ceil(8);
+            self.offsets
+                .extend_from_slice(&(self.raw.len() as u32).to_le_bytes());
+            self.raw.extend_from_slice(&self.lanes[i][..bytes]);
+            self.dirty[i] = bytes + SLACK;
+        }
+    }
+
+    pub(crate) fn finish(mut self) -> (Vec<u8>, Vec<u8>) {
+        self.offsets
+            .extend_from_slice(&(self.raw.len() as u32).to_le_bytes());
+        self.raw.resize(self.raw.len() + SLACK, 0);
+        (self.offsets, self.raw)
+    }
+}
+
+struct PackTable {
+    lowers: [u64; 256],
+    ebits: [u8; 256],
+    len: usize,
+    max_ebits: u8,
+}
+
+impl PackTable {
+    fn new(lowers: &[u64], ebits: &[u8]) -> Self {
+        let len = lowers.len().min(ebits.len()).min(256);
+        let mut table = Self {
+            lowers: [u64::MAX; 256],
+            ebits: [0; 256],
+            len,
+            max_ebits: ebits[..len].iter().copied().max().unwrap_or(0),
+        };
+        table.lowers[..len].copy_from_slice(&lowers[..len]);
+        table.ebits[..len].copy_from_slice(&ebits[..len]);
+        table
+    }
+
+    fn symbols(&self, ordered: &[u64], syms: &mut [u8]) {
+        let last_bin = self.len - 1;
+        if self.len <= 8 {
+            let mut l = [u64::MAX; 8];
+            l.copy_from_slice(&self.lowers[..8]);
+            for (dst, &u) in syms.iter_mut().zip(ordered) {
+                *dst = find_bin_8(&l, last_bin, u) as u8;
+            }
+        } else if self.len <= 64 {
+            let mut l = [u64::MAX; 64];
+            l.copy_from_slice(&self.lowers[..64]);
+            for (dst, &u) in syms.iter_mut().zip(ordered) {
+                *dst = find_bin_64(&l, last_bin, u) as u8;
+            }
+        } else if self.len <= 128 {
+            let mut l = [u64::MAX; 128];
+            l.copy_from_slice(&self.lowers[..128]);
+            for (dst, &u) in syms.iter_mut().zip(ordered) {
+                *dst = find_bin_128(&l, last_bin, u) as u8;
+            }
+        } else {
+            for (dst, &u) in syms.iter_mut().zip(ordered) {
+                *dst = find_bin_256(&self.lowers, last_bin, u) as u8;
+            }
+        }
+    }
+
+    fn pack(&self, vals: &[u64], syms: &mut [u8], writer: &mut LaneWriter) {
+        let bits = pack_block_4way(
+            vals,
+            syms,
+            &self.lowers,
+            &self.ebits,
+            self.len,
+            self.max_ebits,
+            writer.lanes(),
+        );
+        writer.append(bits);
+    }
+}
+
 /// Packs `ordered` values into `(bin_ids, raw_lane_offsets, raw_bits)` with `block_size`-row blocks.
 #[must_use]
 pub fn pack_4way_from_ordered(
@@ -221,108 +339,22 @@ pub fn pack_4way_from_ordered(
     block_size: usize,
 ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     let n = ordered.len();
-    if n == 0 || lowers.is_empty() {
+    if n == 0 || lowers.is_empty() || ebits.is_empty() {
         return (Vec::new(), Vec::new(), Vec::new());
     }
     let block_size = block_size.max(1);
-    let num_bins = lowers.len().min(ebits.len()).min(256);
-    let mut lowers_256 = [u64::MAX; 256];
-    let mut ebits_256 = [0u8; 256];
-    let mut max_ebits = 0u8;
-    for i in 0..num_bins {
-        lowers_256[i] = lowers[i];
-        ebits_256[i] = ebits[i];
-        max_ebits = max_ebits.max(ebits[i]);
-    }
-
-    let mut syms = vec![0u8; n];
-    if max_ebits == 0 {
-        let last_bin = num_bins - 1;
-        if num_bins <= 8 {
-            let mut l = [u64::MAX; 8];
-            l.copy_from_slice(&lowers_256[..8]);
-            for (dst, &u) in syms.iter_mut().zip(ordered) {
-                *dst = find_bin_8(&l, last_bin, u) as u8;
-            }
-        } else if num_bins <= 64 {
-            let mut l = [u64::MAX; 64];
-            l.copy_from_slice(&lowers_256[..64]);
-            for (dst, &u) in syms.iter_mut().zip(ordered) {
-                *dst = find_bin_64(&l, last_bin, u) as u8;
-            }
-        } else if num_bins <= 128 {
-            let mut l = [u64::MAX; 128];
-            l.copy_from_slice(&lowers_256[..128]);
-            for (dst, &u) in syms.iter_mut().zip(ordered) {
-                *dst = find_bin_128(&l, last_bin, u) as u8;
-            }
-        } else {
-            for (dst, &u) in syms.iter_mut().zip(ordered) {
-                *dst = find_bin_256(&lowers_256, last_bin, u) as u8;
-            }
-        }
+    let table = PackTable::new(lowers, ebits);
+    let mut syms = vec![0; n];
+    if table.max_ebits == 0 {
+        table.symbols(ordered, &mut syms);
         return (syms, Vec::new(), Vec::new());
     }
-
-    let num_blocks = n.div_ceil(block_size);
-    // All trailing values go to lane 0; account for both full and final blocks.
-    let last_block = n % block_size;
-    let lane_cap = (block_size / 4 + block_size % 4).max(last_block / 4 + last_block % 4);
-    let lane_max_bytes = (lane_cap * usize::from(max_ebits)).div_ceil(8) + 16;
-    let mut l0 = vec![0u8; lane_max_bytes];
-    let mut l1 = vec![0u8; lane_max_bytes];
-    let mut l2 = vec![0u8; lane_max_bytes];
-    let mut l3 = vec![0u8; lane_max_bytes];
-    let mut prev_b = [lane_max_bytes; 4];
-
-    let mut raw_lane_offsets = Vec::with_capacity((num_blocks * 4 + 1) * 4);
-    let mut raw_bits =
-        Vec::with_capacity((n * usize::from(max_ebits)).div_ceil(8) + num_blocks * 4 + 16);
-
-    for (block_vals, block_syms) in ordered.chunks(block_size).zip(syms.chunks_mut(block_size)) {
-        if max_ebits > 56 {
-            l0[..prev_b[0].min(lane_max_bytes)].fill(0);
-            l1[..prev_b[1].min(lane_max_bytes)].fill(0);
-            l2[..prev_b[2].min(lane_max_bytes)].fill(0);
-            l3[..prev_b[3].min(lane_max_bytes)].fill(0);
-        }
-        let [bo0, bo1, bo2, bo3] = pack_block_4way(
-            block_vals,
-            block_syms,
-            &lowers_256,
-            &ebits_256,
-            num_bins,
-            max_ebits,
-            l0.as_mut_ptr(),
-            l1.as_mut_ptr(),
-            l2.as_mut_ptr(),
-            l3.as_mut_ptr(),
-        );
-
-        let b0 = bo0.div_ceil(8);
-        let b1 = bo1.div_ceil(8);
-        let b2 = bo2.div_ceil(8);
-        let b3 = bo3.div_ceil(8);
-        prev_b = [b0 + 16, b1 + 16, b2 + 16, b3 + 16];
-
-        let o0 = raw_bits.len() as u32;
-        raw_bits.extend_from_slice(&l0[..b0]);
-        let o1 = raw_bits.len() as u32;
-        raw_bits.extend_from_slice(&l1[..b1]);
-        let o2 = raw_bits.len() as u32;
-        raw_bits.extend_from_slice(&l2[..b2]);
-        let o3 = raw_bits.len() as u32;
-        raw_bits.extend_from_slice(&l3[..b3]);
-
-        raw_lane_offsets.extend_from_slice(&o0.to_le_bytes());
-        raw_lane_offsets.extend_from_slice(&o1.to_le_bytes());
-        raw_lane_offsets.extend_from_slice(&o2.to_le_bytes());
-        raw_lane_offsets.extend_from_slice(&o3.to_le_bytes());
+    let mut writer = LaneWriter::new(n, block_size, table.max_ebits);
+    for (vals, ids) in ordered.chunks(block_size).zip(syms.chunks_mut(block_size)) {
+        table.pack(vals, ids, &mut writer);
     }
-    let end_off = raw_bits.len() as u32;
-    raw_lane_offsets.extend_from_slice(&end_off.to_le_bytes());
-    raw_bits.resize(raw_bits.len() + 16, 0);
-    (syms, raw_lane_offsets, raw_bits)
+    let (offsets, raw) = writer.finish();
+    (syms, offsets, raw)
 }
 
 /// Streams blocks of ordered `u64` values via `fill_block(start, dst)` and packs them into
@@ -335,115 +367,25 @@ pub fn pack_4way_streaming(
     block_size: usize,
     mut fill_block: impl FnMut(usize, &mut [u64]),
 ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-    if n == 0 || lowers.is_empty() {
+    if n == 0 || lowers.is_empty() || ebits.is_empty() {
         return (Vec::new(), Vec::new(), Vec::new());
     }
     let block_size = block_size.max(1);
-    let num_bins = lowers.len().min(ebits.len()).min(256);
-    let mut lowers_256 = [u64::MAX; 256];
-    let mut ebits_256 = [0u8; 256];
-    let mut max_ebits = 0u8;
-    for i in 0..num_bins {
-        lowers_256[i] = lowers[i];
-        ebits_256[i] = ebits[i];
-        max_ebits = max_ebits.max(ebits[i]);
-    }
-
-    let mut syms = vec![0u8; n];
-    let mut block_buf = vec![0u64; block_size.min(n)];
-    if max_ebits == 0 {
-        let last_bin = num_bins - 1;
-        for (b_idx, block_syms) in syms.chunks_mut(block_size).enumerate() {
-            let blen = block_syms.len();
-            fill_block(b_idx * block_size, &mut block_buf[..blen]);
-            if num_bins <= 8 {
-                let mut l = [u64::MAX; 8];
-                l.copy_from_slice(&lowers_256[..8]);
-                for (dst, &u) in block_syms.iter_mut().zip(&block_buf[..blen]) {
-                    *dst = find_bin_8(&l, last_bin, u) as u8;
-                }
-            } else if num_bins <= 64 {
-                let mut l = [u64::MAX; 64];
-                l.copy_from_slice(&lowers_256[..64]);
-                for (dst, &u) in block_syms.iter_mut().zip(&block_buf[..blen]) {
-                    *dst = find_bin_64(&l, last_bin, u) as u8;
-                }
-            } else if num_bins <= 128 {
-                let mut l = [u64::MAX; 128];
-                l.copy_from_slice(&lowers_256[..128]);
-                for (dst, &u) in block_syms.iter_mut().zip(&block_buf[..blen]) {
-                    *dst = find_bin_128(&l, last_bin, u) as u8;
-                }
-            } else {
-                for (dst, &u) in block_syms.iter_mut().zip(&block_buf[..blen]) {
-                    *dst = find_bin_256(&lowers_256, last_bin, u) as u8;
-                }
-            }
+    let table = PackTable::new(lowers, ebits);
+    let mut syms = vec![0; n];
+    let mut block_buf = vec![0; block_size.min(n)];
+    let mut writer = (table.max_ebits > 0).then(|| LaneWriter::new(n, block_size, table.max_ebits));
+    for (index, ids) in syms.chunks_mut(block_size).enumerate() {
+        let vals = &mut block_buf[..ids.len()];
+        fill_block(index * block_size, vals);
+        if let Some(writer) = &mut writer {
+            table.pack(vals, ids, writer);
+        } else {
+            table.symbols(vals, ids);
         }
-        return (syms, Vec::new(), Vec::new());
     }
-
-    let num_blocks = n.div_ceil(block_size);
-    // All trailing values go to lane 0; account for both full and final blocks.
-    let last_block = n % block_size;
-    let lane_cap = (block_size / 4 + block_size % 4).max(last_block / 4 + last_block % 4);
-    let lane_max_bytes = (lane_cap * usize::from(max_ebits)).div_ceil(8) + 16;
-    let mut l0 = vec![0u8; lane_max_bytes];
-    let mut l1 = vec![0u8; lane_max_bytes];
-    let mut l2 = vec![0u8; lane_max_bytes];
-    let mut l3 = vec![0u8; lane_max_bytes];
-    let mut prev_b = [lane_max_bytes; 4];
-
-    let mut raw_lane_offsets = Vec::with_capacity((num_blocks * 4 + 1) * 4);
-    let mut raw_bits =
-        Vec::with_capacity((n * usize::from(max_ebits)).div_ceil(8) + num_blocks * 4 + 16);
-
-    for (b_idx, block_syms) in syms.chunks_mut(block_size).enumerate() {
-        let blen = block_syms.len();
-        fill_block(b_idx * block_size, &mut block_buf[..blen]);
-        if max_ebits > 56 {
-            l0[..prev_b[0].min(lane_max_bytes)].fill(0);
-            l1[..prev_b[1].min(lane_max_bytes)].fill(0);
-            l2[..prev_b[2].min(lane_max_bytes)].fill(0);
-            l3[..prev_b[3].min(lane_max_bytes)].fill(0);
-        }
-        let [bo0, bo1, bo2, bo3] = pack_block_4way(
-            &block_buf[..blen],
-            block_syms,
-            &lowers_256,
-            &ebits_256,
-            num_bins,
-            max_ebits,
-            l0.as_mut_ptr(),
-            l1.as_mut_ptr(),
-            l2.as_mut_ptr(),
-            l3.as_mut_ptr(),
-        );
-
-        let b0 = bo0.div_ceil(8);
-        let b1 = bo1.div_ceil(8);
-        let b2 = bo2.div_ceil(8);
-        let b3 = bo3.div_ceil(8);
-        prev_b = [b0 + 16, b1 + 16, b2 + 16, b3 + 16];
-
-        let o0 = raw_bits.len() as u32;
-        raw_bits.extend_from_slice(&l0[..b0]);
-        let o1 = raw_bits.len() as u32;
-        raw_bits.extend_from_slice(&l1[..b1]);
-        let o2 = raw_bits.len() as u32;
-        raw_bits.extend_from_slice(&l2[..b2]);
-        let o3 = raw_bits.len() as u32;
-        raw_bits.extend_from_slice(&l3[..b3]);
-
-        raw_lane_offsets.extend_from_slice(&o0.to_le_bytes());
-        raw_lane_offsets.extend_from_slice(&o1.to_le_bytes());
-        raw_lane_offsets.extend_from_slice(&o2.to_le_bytes());
-        raw_lane_offsets.extend_from_slice(&o3.to_le_bytes());
-    }
-    let end_off = raw_bits.len() as u32;
-    raw_lane_offsets.extend_from_slice(&end_off.to_le_bytes());
-    raw_bits.resize(raw_bits.len() + 16, 0);
-    (syms, raw_lane_offsets, raw_bits)
+    let (offsets, raw) = writer.map(LaneWriter::finish).unwrap_or_default();
+    (syms, offsets, raw)
 }
 
 /// Reads the 4 lane byte offsets for `block_idx` from a little-endian `u32` `raw_lane_offsets` slice.
@@ -876,6 +818,56 @@ pub unsafe fn unpack_block_4way_i64(
         }
         for (d, &u) in dst.iter_mut().zip(&scratch) {
             *d = (u ^ (1u64 << 63)) as i64;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+
+    use super::pack_4way_from_ordered;
+    use super::pack_4way_streaming;
+    use crate::pow2::POW2_EBITS;
+    use crate::pow2::POW2_LOWERS;
+
+    #[test]
+    fn seven_rows_put_the_last_three_remainders_in_lane_zero() {
+        let (ids, offsets, raw) =
+            pack_4way_from_ordered(&[13, 5, 8, 0, 3, 2, 6], &POW2_LOWERS, &POW2_EBITS, 7);
+        assert_eq!(ids, [4, 3, 4, 0, 2, 2, 3]);
+        assert_eq!(offsets, [0u32, 1, 2, 3, 3].map(u32::to_le_bytes).concat());
+        assert_eq!(&raw[..3], &[0x4d, 1, 0]);
+        assert_eq!(&raw[3..], &[0; 16]);
+    }
+
+    #[test]
+    fn streaming_matches_borrowed_at_lane_and_block_boundaries() {
+        for width in [0, 1, 28, 56, 57, 63, 64] {
+            let mask = u64::MAX.checked_shr(64 - width).unwrap_or(0);
+            let values: Vec<_> = (0..35u64)
+                .map(|i| {
+                    if i < 8 {
+                        mask
+                    } else {
+                        i.wrapping_mul(0x9e37_79b9) & mask
+                    }
+                })
+                .collect();
+            for len in [0, 1, 2, 3, 7, 8, 9, 10, 11, 15, 16, 17, 35] {
+                let input = &values[..len];
+                for block in [0, 4, 7, 8, 9, 16, 8192] {
+                    let widths = [width as u8];
+                    let expected = pack_4way_from_ordered(input, &[0], &widths, block);
+                    let actual = pack_4way_streaming(len, &[0], &widths, block, |i, dst| {
+                        dst.copy_from_slice(&input[i..i + dst.len()]);
+                    });
+                    assert_eq!(actual, expected, "width={width} len={len} block={block}");
+                    if len == 0 || width == 0 {
+                        assert!(actual.1.is_empty() && actual.2.is_empty());
+                    }
+                }
+            }
         }
     }
 }
