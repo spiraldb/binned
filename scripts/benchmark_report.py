@@ -10,22 +10,26 @@ from pathlib import Path
 
 
 def medians(directory, feature):
-    times = {}
+    base, pr = {}, {}
     for path in directory.glob("profile.*.out/results/*.json"):
         profile = json.loads(path.read_text())
         if profile["instrument"]["type"] != "walltime":
             continue
         for bench in profile["benchmarks"]:
-            name = bench["name"].removesuffix(f"_{feature}")
+            name = bench["name"]
+            if name.endswith("_base"):
+                times, name = base, name.removesuffix("_base")
+            else:
+                times, name = pr, name.removesuffix(f"_{feature}")
             ns = bench["stats"]["median_ns"]
             if name in times or not math.isfinite(ns) or ns <= 0:
                 raise ValueError(
                     f"Duplicate or invalid measurement for {name} in {path}"
                 )
             times[name] = ns
-    if not times:
-        raise ValueError(f"No walltime measurements in {directory}")
-    return times
+    if not base or not pr:
+        raise ValueError(f"Missing base or PR walltime measurements in {directory}")
+    return base, pr
 
 
 def comparison(base, pr):
@@ -37,6 +41,8 @@ def comparison(base, pr):
         return f"{base / 1000:.2f} | removed"
     delta = 100 * (pr - base) / base
     flag = "⚠️ " if delta > 5 else ""
+    if abs(delta) < 0.05:
+        delta = 0.0
     return f"{base / 1000:.2f} → {pr / 1000:.2f} | {flag}{delta:+.1f}%"
 
 
@@ -45,8 +51,7 @@ def report(root):
     names = set()
     for feature in ("avx512", "neon"):
         directory = root / f"codspeed-{feature}"
-        base = medians(directory / "baseline", feature)
-        pr = medians(directory, feature)
+        base, pr = medians(directory, feature)
         pairs.append((base, pr))
         names.update(base, pr)
 

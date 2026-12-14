@@ -11,7 +11,7 @@ from benchmark_report import medians, report
 
 def write_profile(directory, feature, times):
     results = directory / "profile.test.out" / "results"
-    results.mkdir(parents=True)
+    results.mkdir(parents=True, exist_ok=True)
     profile = {
         "instrument": {"type": "walltime"},
         "benchmarks": [
@@ -19,7 +19,7 @@ def write_profile(directory, feature, times):
             for name, ns in times.items()
         ],
     }
-    (results / "123.json").write_text(json.dumps(profile))
+    (results / f"{feature}.json").write_text(json.dumps(profile))
 
 
 class ReportTests(unittest.TestCase):
@@ -29,8 +29,8 @@ class ReportTests(unittest.TestCase):
             for feature, time in [("avx512", 1050), ("neon", 1060)]:
                 directory = root / f"codspeed-{feature}"
                 write_profile(
-                    directory / "baseline",
-                    feature,
+                    directory,
+                    "base",
                     {"decode": 1000, "encode": 2000, "old": 1000},
                 )
                 write_profile(
