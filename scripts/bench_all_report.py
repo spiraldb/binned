@@ -9,6 +9,20 @@ import math
 import statistics
 
 METRICS = ("bits", "encode", "decode")
+CODECS = {
+    "binned-raw": "Binned",
+    "binned+pivco": "Binned + PivCo",
+    "binned+op": "Binned + PivCo (OP)",
+    "binned+fl": "Binned + FastLanes",
+    "fl(for+bp)": "FastLanes",
+    "alp+fl": "ALP + FastLanes",
+    "alp+bin+piv": "ALP + Binned + PivCo",
+    "pcodec(o0)": "Pcodec (no delta)",
+    "pcodec": "Pcodec (default)",
+    "pcodec-12": "Pcodec 12",
+    "zstd-3": "Zstd 3",
+    "zstd-9": "Zstd 9",
+}
 
 
 def read_results(path):
@@ -27,33 +41,64 @@ def read_results(path):
     return rows
 
 
-def table(rows, base):
-    smallest = {}
-    for (_, name, _), (bits, _, _) in rows.items():
-        smallest[name] = min(bits, smallest.get(name, math.inf))
-    print("| Input | Codec | Bits/value | Encode GB/s | Decode GB/s |")
-    print("| --- | --- | ---: | ---: | ---: |")
-    for key, values in rows.items():
-        _, name, codec = key
-        cells = []
-        for i, value in enumerate(values):
-            cell = f"{value:.2f}"
-            if base:
-                previous = base[key][i]
-                delta = 100 * (value - previous) / previous
-                regression = delta > 5 if i == 0 else delta < -5
-                flag = "⚠️ " if regression else ""
-                cell = f"{flag}{previous:.2f} → {cell} ({delta:+.1f}%)"
-            if i == 0 and value == smallest[name]:
-                cell = f"**{cell}**"
-            cells.append(cell)
-        print(f"| {name} | `{codec}` | {' | '.join(cells)} |")
+def percent(value, reference):
+    return 100 * (value - reference) / reference
+
+
+def regressed(delta, metric):
+    return delta > 5 if metric == "bits" else delta < -5
+
+
+def change_range(changes, metric):
+    low, high = min(changes), max(changes)
+    if low == high == 0:
+        return "Unchanged"
+    if max(abs(low), abs(high)) < 0.05:
+        return "<0.1%"
+    flag = "⚠️ " if any(regressed(x, metric) for x in changes) else ""
+    start, end = (f"{x:+.1f}%" if abs(x) >= 0.05 else "0%" for x in (low, high))
+    return flag + (start if start == end else f"{start} to {end}")
+
+
+def overview(label, rows, base):
+    cells = []
+    for i, metric in enumerate(METRICS):
+        changes = [percent(values[i], base[key][i]) for key, values in rows.items()]
+        cells.append(change_range(changes, metric))
+    print(f"| {label} | {' | '.join(cells)} |")
+
+
+def tables(rows, base):
+    groups = {}
+    for key in rows:
+        groups.setdefault(key[1], []).append(key)
+    for name, keys in groups.items():
+        print(f"\n#### {name}\n")
+        print("| Codec | Bits/value ↓ | Encode GB/s ↑ | Decode GB/s ↑ |")
+        print("| --- | ---: | ---: | ---: |")
+        best = [
+            pick(rows[k][i] for k in keys) for i, pick in enumerate((min, max, max))
+        ]
+        for key in sorted(keys, key=lambda k: rows[k][0]):
+            codec = CODECS.get(key[2], key[2])
+            cells = []
+            for i, value in enumerate(rows[key]):
+                cell = f"{value:.2f}"
+                if value == best[i]:
+                    cell = f"**{cell}**"
+                if base:
+                    delta = percent(value, base[key][i])
+                    if abs(delta) >= 1:
+                        flag = "⚠️ " if regressed(delta, METRICS[i]) else ""
+                        cell += f" ({flag}{delta:+.1f}%)"
+                cells.append(cell)
+            print(f"| {codec} | {' | '.join(cells)} |")
 
 
 def averages(rows):
     groups = {}
     for (suite, _, codec), values in rows.items():
-        groups.setdefault((suite, suite, codec), []).append(values)
+        groups.setdefault((suite, suite + "s", codec), []).append(values)
     return {
         key: tuple(statistics.geometric_mean(column) for column in zip(*group))
         for key, group in groups.items()
@@ -64,7 +109,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("head")
     parser.add_argument("base", nargs="?")
-    parser.add_argument("--details", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--details", action="store_true")
+    mode.add_argument("--overview", metavar="CPU")
     args = parser.parse_args()
     head = read_results(args.head)
     base = read_results(args.base) if args.base else {}
@@ -72,15 +119,14 @@ def main():
         raise ValueError("Base and PR must benchmark the same codecs and inputs")
     if args.details:
         print("\n<details><summary>Per-input measurements</summary>\n")
-        table(head, base)
+        tables(head, base)
         print("\n</details>")
-        return
-
-    print("Geometric means across inputs. **Bold** marks the smallest size per suite.")
-    if base:
-        print("Base → PR. ⚠️ marks size increases or throughput drops over 5%.")
-    print()
-    table(averages(head), averages(base))
+    elif args.overview:
+        if not base:
+            parser.error("--overview requires a base measurement")
+        overview(args.overview, averages(head), averages(base))
+    else:
+        tables(averages(head), averages(base))
 
 
 if __name__ == "__main__":

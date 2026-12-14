@@ -33,17 +33,17 @@ jobs:
       matrix:
         include:
           - features: x86_v4
-            label: "x86_v4 (avx512)"
+            label: "x86_v4 (AVX-512)"
             family: c7i.2xlarge
             image: ubuntu24-full-x64
             rustflags: "-C target-cpu=x86-64-v4"
           - features: x86_v3
-            label: "x86_v3 (avx2)"
+            label: "x86_v3 (AVX2)"
             family: c6a.2xlarge
             image: ubuntu24-full-x64
             rustflags: "-C target-cpu=x86-64-v3"
           - features: neon
-            label: "neon"
+            label: "NEON"
             family: c7g.2xlarge
             image: ubuntu24-full-arm64
             rustflags: "-C target-feature=+neon"
@@ -100,18 +100,29 @@ jobs:
           FAMILY: ${{ matrix.family }}
         run: |
           args=(head.tsv)
-          if [[ -n "$BASE_SHA" ]]; then args+=(base.tsv); fi
-          echo "### $LABEL · $FAMILY" > report.md
-          echo >> report.md
-          python3 scripts/bench_all_report.py "${args[@]}" >> report.md
-          cat report.md >> "$GITHUB_STEP_SUMMARY"
+          if [[ -n "$BASE_SHA" ]]; then
+            args+=(base.tsv)
+            python3 scripts/bench_all_report.py "${args[@]}" --overview "$LABEL" > overview.md
+          fi
+          python3 scripts/bench_all_report.py "${args[@]}" > tables.md
+          {
+            echo "### $LABEL · $FAMILY"
+            cat tables.md
+          } >> "$GITHUB_STEP_SUMMARY"
           python3 scripts/bench_all_report.py "${args[@]}" --details >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "<details><summary><strong>$LABEL</strong> · $FAMILY</summary>"
+            cat tables.md
+            echo
+            echo "</details>"
+          } > report.md
       - name: Upload report
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bench-all-report-${{ matrix.features }}
           path: |
             report.md
+            overview.md
             *.tsv
           retention-days: 7
 
@@ -136,14 +147,26 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           {
-            echo "## Binned bench/all"
+            echo "## Codec benchmarks"
             echo
-            echo "Base \`${BASE_SHA:0:7}\` → PR \`${HEAD_SHA:0:7}\` (merge build) · [Per-input results]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
+            echo "Range of changes from \`${BASE_SHA:0:7}\` to \`${HEAD_SHA:0:7}\` across codec averages. ⚠️ flags regressions over 5%."
+            echo
+            echo "| CPU | Size ↓ | Encode ↑ | Decode ↑ |"
+            echo "| --- | ---: | ---: | ---: |"
             for cpu in x86_v4 x86_v3 neon; do
-              echo
-              file="reports/bench-all-report-$cpu/report.md"
-              if [[ -s "$file" ]]; then cat "$file"; else echo "⚠️ No report for $cpu."; fi
+              file="reports/bench-all-report-$cpu/overview.md"
+              if [[ -s "$file" ]]; then cat "$file"; else echo "| $cpu | No results | — | — |"; fi
             done
+            echo
+            echo "Expand a CPU for geometric means and changes of at least 1%. **Bold** marks the best result."
+            for cpu in x86_v4 x86_v3 neon; do
+              file="reports/bench-all-report-$cpu/report.md"
+              [[ -s "$file" ]] || continue
+              echo
+              cat "$file"
+            done
+            echo
+            echo "[Per-input results and raw data]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
           } > comment.md
       - name: Update benchmark comment
         uses: thollander/actions-comment-pull-request@24bffb9b452ba05a4f3f77933840a6a841d1b32b # v3.0.1
