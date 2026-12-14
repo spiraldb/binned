@@ -42,11 +42,10 @@ same benchmark names and compiler flags for both builds. After warming both bina
 runner alternates base–PR–PR–base and PR–base–base–PR for 12 groups. Each process reports
 its median of 100 samples. Each group compares the two PR timings with the two base timings.
 
-The comment shows the median percentage change when at least 10 groups agree on direction.
-Negative is faster. A warning requires at least 10 groups over 5% slower. Expand the report
-for the middle 50%, both execution orders and the original CodSpeed results. The per-target
-artifacts include `paired.json` with the process medians. If the benchmark source changed,
-the comment shows only the individual CodSpeed runs.
+The comment shows the median of the 12 group times for each build in µs, followed by the
+percentage change from base to PR. Lower is better. A warning marks slowdowns over 5%.
+The per-target artifacts include `paired.json` with the process medians. If the benchmark
+source changed, the same table uses the individual CodSpeed runs.
 
 ## License
 

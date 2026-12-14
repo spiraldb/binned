@@ -8,9 +8,7 @@ import math
 import sys
 from pathlib import Path
 
-from paired_bench import summarize
-
-FEATURES = ("x86_v4", "x86_v3", "neon", "sve")
+from paired_bench import paired_medians
 
 
 def medians(directory, feature):
@@ -50,12 +48,17 @@ def comparison(base, pr):
     return f"{base / 1000:.2f} → {pr / 1000:.2f} | {flag}{delta:+.1f}%"
 
 
-def codspeed_report(root):
+def report(root):
     pairs = []
     names = set()
-    for feature in FEATURES:
+    features = ("x86_v4", "x86_v3", "neon", "sve")
+    paired = any((root / f"codspeed-{feature}" / "paired.json").exists() for feature in features)
+    for feature in features:
         directory = root / f"codspeed-{feature}"
-        base, pr = medians(directory, feature)
+        if paired:
+            base, pr = paired_medians(json.loads((directory / "paired.json").read_text()))
+        else:
+            base, pr = medians(directory, feature)
         pairs.append((base, pr))
         names.update(base, pr)
 
@@ -69,60 +72,6 @@ def codspeed_report(root):
         cells = [comparison(base.get(name), pr.get(name)) for base, pr in pairs]
         label = name.replace("|", r"\|").replace("`", "'").replace("\n", " ")
         lines.append(f"| `{label}` | {' | '.join(cells)} |")
-    return "\n".join(lines)
-
-
-def report(root):
-    profiles = codspeed_report(root)
-    paths = [root / f"codspeed-{feature}" / "paired.json" for feature in FEATURES]
-    if not any(path.exists() for path in paths):
-        return "Single runs only. No paired comparison available.\n\n" + profiles
-
-    targets = [summarize(json.loads(path.read_text())) for path in paths]
-    names = sorted(set().union(*targets))
-    lines = [
-        "**Paired time vs base** · Negative is faster. ⚠️ means over 5% slower in at least 10 of 12 groups.",
-        "",
-        "| Benchmark | x86_v4 | x86_v3 | NEON | SVE |",
-        "| --- | ---: | ---: | ---: | ---: |",
-    ]
-    details = [
-        "| Benchmark | CPU | Change | Middle 50% | Base first | PR first |",
-        "| --- | --- | ---: | ---: | ---: | ---: |",
-    ]
-    for name in names:
-        cells = []
-        label = name.replace("|", r"\|").replace("`", "'")
-        for feature, target in zip(FEATURES, targets):
-            if name not in target:
-                cells.append("—")
-                continue
-            cell, delta, q1, q3, abba, baab = target[name]
-            cells.append(cell)
-            details.append(
-                f"| `{label}` | {feature} | {delta:+.2f}% | {q1:+.2f}% to {q3:+.2f}% "
-                f"| {abba:+.2f}% | {baab:+.2f}% |"
-            )
-        lines.append(f"| `{label}` | {' | '.join(cells)} |")
-    lines += [
-        "",
-        "**Mixed** means fewer than 10 groups agree on direction. **Order split** means switching which build ran first reversed the median change.",
-        "",
-        "<details><summary>Spread and run order</summary>",
-        "",
-        "Each host uses one pinned CPU. Six groups run base–PR–PR–base, six run the reverse. "
-        "Each process contributes its median of 100 samples. Changes are medians across paired groups.",
-        "",
-        *details,
-        "",
-        "</details>",
-        "",
-        "<details><summary>Single-run CodSpeed timings</summary>",
-        "",
-        profiles,
-        "",
-        "</details>",
-    ]
     return "\n".join(lines)
 
 

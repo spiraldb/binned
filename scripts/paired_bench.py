@@ -8,7 +8,7 @@ import math
 import os
 import subprocess
 import sys
-from statistics import median, quantiles
+from statistics import median
 
 ORDERS = ("ABBA", "BAAB") * 6
 SAMPLES = 100
@@ -60,34 +60,29 @@ def run(base, pr):
     return {"cpu": next(iter(cpus)), "samples": SAMPLES, "groups": groups}
 
 
-def summarize(data):
+def paired_medians(data):
+    """Return base and PR medians in ns for the existing CodSpeed table."""
     groups = data["groups"]
     if tuple(g["order"] for g in groups) != ORDERS:
         raise ValueError("Missing or out-of-order benchmark groups")
-    results = {}
+
+    base, pr = {}, {}
     for name in groups[0]["runs_us"][0]:
-        changes = []
+        # Each side runs twice, symmetrically around the midpoint of its group.
+        # Compare the medians of these group timings using the usual % formula.
+        timings = {"A": [], "B": []}
         for group in groups:
-            order = group["order"]
-            times = [run[name] for run in group["runs_us"]]
-            outer, left, right, last = times
-            base, pr = (outer + last) / 2, (left + right) / 2
-            if order == "BAAB":
-                base, pr = pr, base
-            changes.append(100 * (pr - base) / base)
-        q1, delta, q3 = quantiles(changes, n=4, method="inclusive")
-        abba, baab = median(changes[::2]), median(changes[1::2])
-        # Require agreement across processes, not just many samples in one run.
-        if abba * baab < 0:
-            label = "order split"
-        elif sum(c > 5 for c in changes) >= 10:
-            label = f"⚠️ {delta:+.1f}%"
-        elif sum(c * delta > 0 for c in changes) >= 10:
-            label = f"{delta:+.1f}%"
-        else:
-            label = "mixed"
-        results[name] = (label, delta, q1, q3, abba, baab)
-    return results
+            by_side = {"A": [], "B": []}
+            for side, run in zip(group["order"], group["runs_us"], strict=True):
+                us = run[name]
+                if not math.isfinite(us) or us <= 0:
+                    raise ValueError(f"Invalid paired measurement for {name}")
+                by_side[side].append(us)
+            for side, values in by_side.items():
+                timings[side].append(median(values))
+        base[name] = median(timings["A"]) * 1000
+        pr[name] = median(timings["B"]) * 1000
+    return base, pr
 
 
 if __name__ == "__main__":

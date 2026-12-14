@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 
 from benchmark_report import medians, report
+from paired_bench import ORDERS, paired_medians, parse_divan
 
 
 def write_profile(directory, feature, times):
@@ -58,8 +59,6 @@ class ReportTests(unittest.TestCase):
 class PairedTests(unittest.TestCase):
     @staticmethod
     def groups(changes):
-        from paired_bench import ORDERS
-
         return {"groups": [
             {"order": order, "runs_us": [
                 {"decode": 100 if side == "A" else 100 + change}
@@ -68,39 +67,33 @@ class PairedTests(unittest.TestCase):
             for order, change in zip(ORDERS, changes)
         ]}
 
-    def test_direction_threshold_and_order(self):
-        from paired_bench import summarize
-
-        for changes, label in [
-            ([-7] * 12, "-7.0%"),
-            ([5] * 12, "+5.0%"),
-            ([6] * 10 + [-1] * 2, "⚠️ +6.0%"),
-            ([0] * 11 + [400], "mixed"),
-            ([-2, 5] * 6, "order split"),
-            ([1, -1, -1, 1] * 3, "mixed"),
-        ]:
-            self.assertEqual(summarize(self.groups(changes))["decode"][0], label)
-
     def test_rejects_incomplete_group_or_bad_divan_output(self):
-        from paired_bench import parse_divan, summarize
-
         with self.assertRaises(ValueError):
-            summarize(self.groups([1] * 11))
+            paired_medians(self.groups([1] * 11))
         row = "╰─ decode  1 µs │ 2 µs │ 1500 ns │ 1.6 µs │ 100 │ 100"
         self.assertEqual(parse_divan(row), {"decode": 1.5})
         for value in ["", row.replace("1500", "nan"), row + "\n" + row]:
             with self.assertRaises(ValueError):
                 parse_divan(value)
 
-    def test_paired_summary_and_single_run_details(self):
+    def test_paired_runs_use_the_existing_numeric_table(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for feature in ("x86_v4", "x86_v3", "neon", "sve"):
+            for feature, changes in [
+                ("x86_v4", [-2, 5] * 6),
+                ("x86_v3", [0] * 11 + [400]),
+                ("neon", [-7] * 12),
+                ("sve", [6] * 12),
+            ]:
                 directory = root / f"codspeed-{feature}"
                 write_profile(directory, "base", {"decode": 1000})
                 write_profile(directory, feature, {"decode": 1500})
-                (directory / "paired.json").write_text(json.dumps(self.groups([2] * 12)))
+                (directory / "paired.json").write_text(json.dumps(self.groups(changes)))
             table = report(root)
-            self.assertIn("| `decode` | +2.0% | +2.0% | +2.0% | +2.0% |", table)
-            self.assertIn("+2.00% to +2.00%", table)
-            self.assertIn("1.00 → 1.50", table)
+            self.assertEqual(table.count("| Benchmark |"), 1)
+            self.assertIn(
+                "| `decode` | 100.00 → 101.50 | +1.5% | 100.00 → 100.00 | +0.0% | "
+                "100.00 → 93.00 | -7.0% | 100.00 → 106.00 | ⚠️ +6.0% |",
+                table,
+            )
+            self.assertNotIn("1.00 → 1.50", table)
