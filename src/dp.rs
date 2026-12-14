@@ -197,22 +197,7 @@ pub fn learn_bins_dp(
     for k in 1..QUANTILE_SPLITS {
         splitters.push(sample[k * sn / QUANTILE_SPLITS]);
     }
-    let hh_thresh = (sn / 300).max(2);
-    let mut idx = 0;
-    while idx < sn {
-        let v = sample[idx];
-        let mut end = idx + 1;
-        while end < sn && sample[end] == v {
-            end += 1;
-        }
-        if end - idx >= hh_thresh {
-            splitters.push(v);
-            if let Some(next_v) = v.checked_add(1) {
-                splitters.push(next_v);
-            }
-        }
-        idx = end;
-    }
+    add_frequent_values(sample, (sn / 300).max(2), &mut splitters);
     splitters.sort_unstable();
     splitters.dedup();
     if splitters.len() > MAX_SPLITTERS {
@@ -278,6 +263,28 @@ pub fn learn_bins_dp(
     lowers.reverse();
     ebits.reverse();
     (lowers, ebits)
+}
+
+fn add_frequent_values(sorted: &[u64], threshold: usize, splitters: &mut Vec<u64>) {
+    // Every run of at least `threshold` values crosses a chunk end. At the
+    // first such end, the run starts inside this chunk. Probe its last
+    // required element, which may be in the final partial chunk.
+    let mut previous = None;
+    for (i, chunk) in sorted.chunks_exact(threshold).enumerate() {
+        let value = chunk[threshold - 1];
+        if previous == Some(value) {
+            continue;
+        }
+        previous = Some(value);
+        let start = chunk.partition_point(|&v| v < value);
+        let chunk_end = (i + 1) * threshold - 1;
+        if sorted.get(chunk_end + start) == Some(&value) {
+            splitters.push(value);
+            if let Some(next) = value.checked_add(1) {
+                splitters.push(next);
+            }
+        }
+    }
 }
 
 /// Set `parent[j]` to the start of each bin on the cheapest path to `m`.
@@ -361,6 +368,31 @@ fn bounded_partition<const K: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frequent_values_match_full_run_counts_at_every_alignment() {
+        for threshold in 2..=12 {
+            for prefix in 0..threshold {
+                for len in 0..=3 * threshold {
+                    let mut sample = vec![0; prefix];
+                    sample.extend(core::iter::repeat_n(1, len));
+                    sample.extend(core::iter::repeat_n(2, threshold - 1));
+                    sample.extend(core::iter::repeat_n(u64::MAX, threshold));
+
+                    let mut expected = Vec::new();
+                    for run in sample.chunk_by(|a, b| a == b) {
+                        if run.len() >= threshold {
+                            expected.push(run[0]);
+                            expected.extend(run[0].checked_add(1));
+                        }
+                    }
+                    let mut actual = Vec::new();
+                    add_frequent_values(&sample, threshold, &mut actual);
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn partition_matches_exhaustive_search() {

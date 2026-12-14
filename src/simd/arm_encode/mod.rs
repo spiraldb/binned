@@ -20,7 +20,7 @@ use core::arch::aarch64::vdupq_n_u32;
 use core::arch::aarch64::vdupq_n_u64;
 use core::arch::aarch64::vget_low_u32;
 use core::arch::aarch64::vgetq_lane_u64;
-use core::arch::aarch64::vld2q_u32;
+use core::arch::aarch64::vld1q_u32;
 use core::arch::aarch64::vmovl_high_u32;
 use core::arch::aarch64::vmovl_u32;
 use core::arch::aarch64::vmovn_u16;
@@ -34,15 +34,16 @@ use core::arch::aarch64::vshlq_u32;
 use core::arch::aarch64::vshlq_u64;
 use core::arch::aarch64::vst1_u8;
 use core::arch::aarch64::vsubq_u32;
+use core::arch::aarch64::vuzp1q_u32;
 
 /// Classifies four values known to fit in 29 bits, returning symbols,
 /// remainder widths, and remainders.
 #[inline(always)]
 unsafe fn classify(ptr: *const u64) -> (uint32x4_t, uint32x4_t, uint32x4_t) {
     // SAFETY: Caller guarantees four readable values, all less than 2^29.
-    // On little-endian targets, LD2 selects the low u32 from each u64.
+    // On little-endian targets, UZP1 selects the low u32 from each u64.
     unsafe {
-        let v = vld2q_u32(ptr.cast::<u32>()).0;
+        let v = vuzp1q_u32(vld1q_u32(ptr.cast()), vld1q_u32(ptr.add(2).cast()));
         let syms = vsubq_u32(vdupq_n_u32(32), vclzq_u32(v));
         let eb = vqsubq_u32(syms, vdupq_n_u32(1));
         let delta = vbicq_u32(v, vshlq_u32(vdupq_n_u32(1), vreinterpretq_s32_u32(eb)));
