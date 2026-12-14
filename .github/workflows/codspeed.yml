@@ -89,7 +89,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
-            -n codspeed-avx512 -n codspeed-neon -D "$RUNNER_TEMP/results"
+            -n codspeed-x86_v4 -n codspeed-x86_v3 -n codspeed-neon -D "$RUNNER_TEMP/results"
       - name: Compare base and PR
         id: report
         run: |
@@ -207,12 +207,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - features: avx512
+          - features: x86_v4
             family: c7i.metal-24xl
             image: ubuntu24-full-x64
-            rustflags: >-
-              -C target-feature=+avx512f,+avx512bw,+avx512cd,+avx512dq,+avx512vl,+avx512ifma,+avx512vbmi,+avx512vbmi2,+avx512vnni,+avx512bitalg,+avx512vpopcntdq,+avx512bf16,+avx512fp16
-              -C force-frame-pointers=yes
+            rustflags: "-C target-cpu=x86-64-v4 -C force-frame-pointers=yes"
+          - features: x86_v3
+            family: c7i.metal-24xl
+            image: ubuntu24-full-x64
+            rustflags: "-C target-cpu=x86-64-v3 -C force-frame-pointers=yes"
           - features: neon
             family: c7g.metal
             image: ubuntu24-full-arm64

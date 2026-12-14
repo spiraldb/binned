@@ -26,7 +26,7 @@ class ReportTests(unittest.TestCase):
     def test_matches_by_name_and_flags_only_regressions_over_five_percent(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for feature, time in [("avx512", 1050), ("neon", 1060)]:
+            for feature, time in [("x86_v4", 1050), ("x86_v3", 1060), ("neon", 900)]:
                 directory = root / f"codspeed-{feature}"
                 write_profile(
                     directory,

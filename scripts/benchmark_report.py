@@ -49,7 +49,7 @@ def comparison(base, pr):
 def report(root):
     pairs = []
     names = set()
-    for feature in ("avx512", "neon"):
+    for feature in ("x86_v4", "x86_v3", "neon"):
         directory = root / f"codspeed-{feature}"
         base, pr = medians(directory, feature)
         pairs.append((base, pr))
@@ -58,8 +58,8 @@ def report(root):
     lines = [
         "Median time in µs, base → PR. Lower is better. ⚠️ marks slowdowns over 5%.",
         "",
-        "| Benchmark | AVX-512 | Change | NEON | Change |",
-        "| --- | ---: | ---: | ---: | ---: |",
+        "| Benchmark | x86_v4 (AVX-512) | Change | x86_v3 (AVX2) | Change | neon | Change |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for name in sorted(names):
         cells = [comparison(base.get(name), pr.get(name)) for base, pr in pairs]
