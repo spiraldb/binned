@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 SpiralDB, Inc. and the Vortex contributors
 
-//! `x86_64` AVX-512F 4-way interleaved unpackers (2 quads = 8 `u64` lanes per `__m512i`).
+//! `x86_64` AVX-512F 4-way interleaved `f64` unpacker (2 quads = 8 `u64` lanes per `__m512i`).
 
 use core::arch::x86_64::__m512i;
 use core::arch::x86_64::_mm512_add_epi64;
@@ -175,93 +175,6 @@ unsafe fn decode_tail_u64(
             *bo0 += usize::from(*luts.eb.get_unchecked(s));
             write(i, u);
         }
-    }
-}
-
-/// AVX-512F 4-way unpack into `u64` (8 lanes/iter) for `1 <= max_ebits <= 57`.
-#[target_feature(enable = "avx512f")]
-pub(crate) unsafe fn unpack_block_4way_u64_avx512(
-    syms: &[u8],
-    lane_byte_offs: [usize; 4],
-    raw_bits: &[u8],
-    luts: &DecodeLuts,
-    dst: &mut [u64],
-) {
-    let blen = syms.len();
-    let octs = blen / 8;
-    let raw_ptr = raw_bits.as_ptr();
-    let dst_ptr = dst.as_mut_ptr();
-    let (mut bo0, mut bo1, mut bo2, mut bo3) = (
-        lane_byte_offs[0] * 8,
-        lane_byte_offs[1] * 8,
-        lane_byte_offs[2] * 8,
-        lane_byte_offs[3] * 8,
-    );
-
-    // SAFETY: Caller guarantees `dst.len() == blen` and `raw_bits` has >= 16B trailing slack.
-    unsafe {
-        for o in 0..octs {
-            let base = o * 8;
-            let u = decode_oct_avx512(
-                syms, base, raw_ptr, luts, &mut bo0, &mut bo1, &mut bo2, &mut bo3,
-            );
-            _mm512_storeu_si512(dst_ptr.add(base).cast(), u);
-        }
-        decode_tail_u64(
-            syms,
-            octs * 8,
-            raw_ptr,
-            luts,
-            &mut bo0,
-            &mut bo1,
-            &mut bo2,
-            &mut bo3,
-            |i, u| *dst.get_unchecked_mut(i) = u,
-        );
-    }
-}
-
-/// AVX-512F 4-way unpack directly into `i64` (8 lanes/iter) for `1 <= max_ebits <= 57`.
-#[target_feature(enable = "avx512f")]
-pub(crate) unsafe fn unpack_block_4way_i64_avx512(
-    syms: &[u8],
-    lane_byte_offs: [usize; 4],
-    raw_bits: &[u8],
-    luts: &DecodeLuts,
-    dst: &mut [i64],
-) {
-    let blen = syms.len();
-    let octs = blen / 8;
-    let raw_ptr = raw_bits.as_ptr();
-    let dst_ptr = dst.as_mut_ptr();
-    let sign = _mm512_set1_epi64(i64::MIN);
-    let (mut bo0, mut bo1, mut bo2, mut bo3) = (
-        lane_byte_offs[0] * 8,
-        lane_byte_offs[1] * 8,
-        lane_byte_offs[2] * 8,
-        lane_byte_offs[3] * 8,
-    );
-
-    // SAFETY: Caller guarantees `dst.len() == blen` and `raw_bits` has >= 16B trailing slack.
-    unsafe {
-        for o in 0..octs {
-            let base = o * 8;
-            let u = decode_oct_avx512(
-                syms, base, raw_ptr, luts, &mut bo0, &mut bo1, &mut bo2, &mut bo3,
-            );
-            _mm512_storeu_si512(dst_ptr.add(base).cast(), _mm512_xor_si512(u, sign));
-        }
-        decode_tail_u64(
-            syms,
-            octs * 8,
-            raw_ptr,
-            luts,
-            &mut bo0,
-            &mut bo1,
-            &mut bo2,
-            &mut bo3,
-            |i, u| *dst.get_unchecked_mut(i) = (u ^ (1u64 << 63)) as i64,
-        );
     }
 }
 
