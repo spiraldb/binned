@@ -20,6 +20,8 @@ mod arm_encode;
 mod avx2;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 mod avx512;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+mod bmi2;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
 mod neon;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -56,6 +58,19 @@ fn has_avx2() -> bool {
     #[cfg(all(not(target_feature = "avx2"), not(feature = "std")))]
     {
         false
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline]
+fn has_bmi2() -> bool {
+    #[cfg(feature = "std")]
+    {
+        std::arch::is_x86_feature_detected!("bmi2")
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        cfg!(target_feature = "bmi2")
     }
 }
 
@@ -137,6 +152,22 @@ pub(crate) unsafe fn try_unpack_4way_u64(
     max_ebits: u8,
     dst: &mut [u64],
 ) -> bool {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if max_ebits > 0 && has_bmi2() {
+        // SAFETY: BMI2 was checked and the caller upholds the block bounds.
+        unsafe {
+            bmi2::unpack(
+                syms,
+                lane_byte_offs,
+                raw_bits,
+                luts,
+                max_ebits,
+                dst,
+                u64::wrapping_add,
+            );
+        }
+        return true;
+    }
     #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
     {
         // SAFETY: Target has NEON and caller upholds unpack preconditions.
@@ -166,6 +197,22 @@ pub(crate) unsafe fn try_unpack_4way_i64(
     max_ebits: u8,
     dst: &mut [i64],
 ) -> bool {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if max_ebits > 0 && has_bmi2() {
+        // SAFETY: BMI2 was checked and the caller upholds the block bounds.
+        unsafe {
+            bmi2::unpack(
+                syms,
+                lane_byte_offs,
+                raw_bits,
+                luts,
+                max_ebits,
+                dst,
+                |base, extra| (base ^ (1u64 << 63)).wrapping_add(extra) as i64,
+            );
+        }
+        return true;
+    }
     #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
     {
         // SAFETY: Target has NEON and caller upholds unpack preconditions.
@@ -196,6 +243,22 @@ pub(crate) unsafe fn try_unpack_4way_f64(
     tz: u8,
     dst: &mut [f64],
 ) -> bool {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if max_ebits > 57 && tz == 0 && has_bmi2() {
+        // SAFETY: BMI2 was checked and the caller upholds the block bounds.
+        unsafe {
+            bmi2::unpack(
+                syms,
+                lane_byte_offs,
+                raw_bits,
+                luts,
+                max_ebits,
+                dst,
+                |base, extra| crate::float::ordered_to_f64_tz0(base.wrapping_add(extra)),
+            );
+        }
+        return true;
+    }
     #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
     {
         // SAFETY: Target has NEON and caller upholds unpack preconditions.
