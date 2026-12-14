@@ -92,9 +92,18 @@ jobs:
         env:
           RUSTFLAGS: "-C target-feature=+avx2,+popcnt -C force-frame-pointers=yes"
         run: cargo codspeed build --locked --profile bench
+      # The runner's libgit2 cannot read SHA-256 checkouts when preparing the upload.
+      # Keep the measured profiles in Actions until CodSpeed supports this Git format.
+      - &profile-destination
+        name: Select benchmark upload destination
+        run: |
+          if [[ $(git rev-parse --show-object-format) == sha256 ]]; then
+            echo "CODSPEED_SKIP_UPLOAD=true" >> "$GITHUB_ENV"
+          fi
       - name: Run benchmarks
         uses: CodSpeedHQ/action@af75f77f17a054769abefaa42fe8dc2975469b5f # v5.6.3
         env:
+          TMPDIR: ${{ runner.temp }}
           CODSPEED_PROCESS_ISOLATION: "false"
           MALLOC_TRIM_THRESHOLD_: "1073741824"
           MALLOC_TOP_PAD_: "67108864"
@@ -102,6 +111,14 @@ jobs:
           run: cargo codspeed run
           mode: "simulation"
           cache-instruments: "false"
+      - &save-profiles
+        name: Save benchmark profiles
+        if: env.CODSPEED_SKIP_UPLOAD == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: codspeed-${{ env.BENCH_FEATURES || 'simulation' }}
+          path: ${{ runner.temp }}/profile.*.out/
+          if-no-files-found: error
 
   bench-codspeed-walltime:
     needs: [changes]
@@ -127,6 +144,8 @@ jobs:
             image: ubuntu24-full-arm64
             rustflags: "-C target-feature=+neon -C force-frame-pointers=yes"
     name: "Benchmark with Codspeed (walltime: ${{ matrix.features }})"
+    env:
+      BENCH_FEATURES: ${{ matrix.features }}
     timeout-minutes: 45
     runs-on: >-
       runs-on=${{ github.run_id }}/family=${{ matrix.family }}/image=${{ matrix.image }}/spot=false/tag=bench-codspeed-${{ matrix.features }}
@@ -145,10 +164,13 @@ jobs:
           cargo codspeed build --locked -m walltime --profile bench
       - name: Setup benchmark environment
         run: sudo bash scripts/setup-benchmark.sh
+      - *profile-destination
       - name: Run benchmarks
         uses: CodSpeedHQ/action@af75f77f17a054769abefaa42fe8dc2975469b5f # v5.6.3
         env:
+          TMPDIR: ${{ runner.temp }}
           DIVAN_SAMPLE_COUNT: "1000"
         with:
           run: bash scripts/bench-taskset.sh cargo codspeed run
           mode: "walltime"
+      - *save-profiles
