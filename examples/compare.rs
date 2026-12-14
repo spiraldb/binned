@@ -12,6 +12,7 @@
 //! cargo run --release --features std --example compare
 //! ```
 //!
+//! Pass `--tsv` to emit unrounded measurements for the `bench/all` report.
 //! To include real columns, place raw little-endian `*.u64`, `*.i64`, or `*.f64` files under
 //! `.bench-data/ints/` and `.bench-data/floats/` (or point `BINNED_BENCH_DATA` at a directory).
 
@@ -49,6 +50,7 @@ use fastlanes::BitPacking;
 use fastlanes::FoR;
 use pco::ChunkConfig;
 use pco::DeltaSpec;
+use pco::data_types::Number;
 use pco::standalone::simple_compress;
 use pco::standalone::simple_decompress;
 use pivco::ByteOptions;
@@ -334,6 +336,56 @@ fn decode_binned_f64(enc: &EncodedBinned, syms_all: &[u8], luts: &DecodeLuts, ou
     }
 }
 
+fn bench_baselines<T: Number>(input: &[T], to_bytes: fn(T) -> [u8; 8]) -> [Metrics; 5] {
+    let bytes: Vec<_> = input.iter().copied().flat_map(to_bytes).collect();
+    let raw_bytes = bytes.len();
+    let pcodec = |config: ChunkConfig| {
+        let compressed = simple_compress(input, &config).unwrap();
+        let decoded = simple_decompress::<T>(&compressed).unwrap();
+        assert!(
+            decoded
+                .into_iter()
+                .flat_map(to_bytes)
+                .eq(bytes.iter().copied()),
+            "Pcodec roundtrip failed"
+        );
+        Metrics {
+            bpv: compressed.len() as f64 * 8.0 / input.len() as f64,
+            enc_gbs: to_gbs(
+                raw_bytes,
+                time_median(|| simple_compress(black_box(input), &config).unwrap()),
+            ),
+            dec_gbs: to_gbs(
+                raw_bytes,
+                time_median(|| simple_decompress::<T>(black_box(&compressed)).unwrap()),
+            ),
+        }
+    };
+    let zstd = |level| {
+        let compressed = zstd::bulk::compress(&bytes, level).unwrap();
+        let decoded = zstd::bulk::decompress(&compressed, raw_bytes).unwrap();
+        assert_eq!(decoded, bytes, "Zstd level {level} roundtrip failed");
+        Metrics {
+            bpv: compressed.len() as f64 * 8.0 / input.len() as f64,
+            enc_gbs: to_gbs(
+                raw_bytes,
+                time_median(|| zstd::bulk::compress(black_box(&bytes), level).unwrap()),
+            ),
+            dec_gbs: to_gbs(
+                raw_bytes,
+                time_median(|| zstd::bulk::decompress(black_box(&compressed), raw_bytes).unwrap()),
+            ),
+        }
+    };
+    [
+        pcodec(ChunkConfig::default().with_delta_spec(DeltaSpec::NoOp)),
+        pcodec(ChunkConfig::default()),
+        pcodec(ChunkConfig::default().with_compression_level(12)),
+        zstd(3),
+        zstd(9),
+    ]
+}
+
 // ---------------------------------------------------------------------------
 // Integer column benchmark (`u64`)
 // ---------------------------------------------------------------------------
@@ -344,9 +396,11 @@ const INT_CODECS: &[&str] = &[
     "binned+op",
     "binned+fl",
     "fl(for+bp)",
-    "pco(o0)",
-    "pco",
-    "zstd(3)",
+    "pcodec(o0)",
+    "pcodec",
+    "pcodec-12",
+    "zstd-3",
+    "zstd-9",
 ];
 
 fn bench_u64_column(name: &str, is_real: bool, input: &[u64], use_pow2: bool) -> ColumnResult {
@@ -474,61 +528,12 @@ fn bench_u64_column(name: &str, is_real: bool, input: &[u64], use_pow2: bool) ->
         ),
     };
 
-    // 6. pco order-0 (DeltaSpec::NoOp)
-    let pco_o0_cfg = ChunkConfig::default().with_delta_spec(DeltaSpec::NoOp);
-    let pco_o0_bytes = simple_compress(input, &pco_o0_cfg).unwrap();
-    let pco_o0_dec: Vec<u64> = simple_decompress(&pco_o0_bytes).unwrap();
-    assert_eq!(pco_o0_dec, input, "pco(o0) roundtrip failed on {name}");
-    let m_pco0 = Metrics {
-        bpv: pco_o0_bytes.len() as f64 * 8.0 / n as f64,
-        enc_gbs: to_gbs(
-            raw_bytes,
-            time_median(|| simple_compress(black_box(input), &pco_o0_cfg).unwrap()),
-        ),
-        dec_gbs: to_gbs(
-            raw_bytes,
-            time_median(|| simple_decompress::<u64>(black_box(&pco_o0_bytes)).unwrap()),
-        ),
-    };
-
-    // 7. pco default
-    let pco_cfg = ChunkConfig::default();
-    let pco_bytes = simple_compress(input, &pco_cfg).unwrap();
-    let pco_dec: Vec<u64> = simple_decompress(&pco_bytes).unwrap();
-    assert_eq!(pco_dec, input, "pco roundtrip failed on {name}");
-    let m_pco = Metrics {
-        bpv: pco_bytes.len() as f64 * 8.0 / n as f64,
-        enc_gbs: to_gbs(
-            raw_bytes,
-            time_median(|| simple_compress(black_box(input), &pco_cfg).unwrap()),
-        ),
-        dec_gbs: to_gbs(
-            raw_bytes,
-            time_median(|| simple_decompress::<u64>(black_box(&pco_bytes)).unwrap()),
-        ),
-    };
-
-    // 8. zstd level 3
-    let input_bytes: Vec<u8> = input.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let zstd_bytes = zstd::bulk::compress(&input_bytes, 3).unwrap();
-    let zstd_dec = zstd::bulk::decompress(&zstd_bytes, raw_bytes).unwrap();
-    assert_eq!(zstd_dec, input_bytes, "zstd(3) roundtrip failed on {name}");
-    let m_zstd = Metrics {
-        bpv: zstd_bytes.len() as f64 * 8.0 / n as f64,
-        enc_gbs: to_gbs(
-            raw_bytes,
-            time_median(|| zstd::bulk::compress(black_box(&input_bytes), 3).unwrap()),
-        ),
-        dec_gbs: to_gbs(
-            raw_bytes,
-            time_median(|| zstd::bulk::decompress(black_box(&zstd_bytes), raw_bytes).unwrap()),
-        ),
-    };
-
+    let mut metrics = vec![m_raw, m_pha, m_op, m_bfl, m_fl];
+    metrics.extend(bench_baselines(input, u64::to_le_bytes));
     ColumnResult {
         name: name.to_owned(),
         is_real,
-        metrics: vec![m_raw, m_pha, m_op, m_bfl, m_fl, m_pco0, m_pco, m_zstd],
+        metrics,
     }
 }
 
@@ -657,55 +662,12 @@ fn bench_i64_column(name: &str, is_real: bool, input: &[i64]) -> ColumnResult {
         ),
     };
 
-    // 6. pco order-0
-    let pco_o0_cfg = ChunkConfig::default().with_delta_spec(DeltaSpec::NoOp);
-    let pco_o0_bytes = simple_compress(input, &pco_o0_cfg).unwrap();
-    let m_pco0 = Metrics {
-        bpv: pco_o0_bytes.len() as f64 * 8.0 / n as f64,
-        enc_gbs: to_gbs(
-            raw_bytes,
-            time_median(|| simple_compress(black_box(input), &pco_o0_cfg).unwrap()),
-        ),
-        dec_gbs: to_gbs(
-            raw_bytes,
-            time_median(|| simple_decompress::<i64>(black_box(&pco_o0_bytes)).unwrap()),
-        ),
-    };
-
-    // 7. pco default
-    let pco_cfg = ChunkConfig::default();
-    let pco_bytes = simple_compress(input, &pco_cfg).unwrap();
-    let m_pco = Metrics {
-        bpv: pco_bytes.len() as f64 * 8.0 / n as f64,
-        enc_gbs: to_gbs(
-            raw_bytes,
-            time_median(|| simple_compress(black_box(input), &pco_cfg).unwrap()),
-        ),
-        dec_gbs: to_gbs(
-            raw_bytes,
-            time_median(|| simple_decompress::<i64>(black_box(&pco_bytes)).unwrap()),
-        ),
-    };
-
-    // 8. zstd level 3
-    let input_bytes: Vec<u8> = input.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let zstd_bytes = zstd::bulk::compress(&input_bytes, 3).unwrap();
-    let m_zstd = Metrics {
-        bpv: zstd_bytes.len() as f64 * 8.0 / n as f64,
-        enc_gbs: to_gbs(
-            raw_bytes,
-            time_median(|| zstd::bulk::compress(black_box(&input_bytes), 3).unwrap()),
-        ),
-        dec_gbs: to_gbs(
-            raw_bytes,
-            time_median(|| zstd::bulk::decompress(black_box(&zstd_bytes), raw_bytes).unwrap()),
-        ),
-    };
-
+    let mut metrics = vec![m_raw, m_pha, m_op, m_bfl, m_fl];
+    metrics.extend(bench_baselines(input, i64::to_le_bytes));
     ColumnResult {
         name: name.to_owned(),
         is_real,
-        metrics: vec![m_raw, m_pha, m_op, m_bfl, m_fl, m_pco0, m_pco, m_zstd],
+        metrics,
     }
 }
 
@@ -720,9 +682,11 @@ const FLOAT_CODECS: &[&str] = &[
     "binned+fl",
     "alp+fl",
     "alp+bin+piv",
-    "pco(o0)",
-    "pco",
-    "zstd(3)",
+    "pcodec(o0)",
+    "pcodec",
+    "pcodec-12",
+    "zstd-3",
+    "zstd-9",
 ];
 
 struct AlpEncoded {
@@ -950,57 +914,12 @@ fn bench_f64_column(name: &str, is_real: bool, input: &[f64]) -> ColumnResult {
         ),
     };
 
-    // 6. pco order-0
-    let pco_o0_cfg = ChunkConfig::default().with_delta_spec(DeltaSpec::NoOp);
-    let pco_o0_bytes = simple_compress(input, &pco_o0_cfg).unwrap();
-    let m_pco0 = Metrics {
-        bpv: pco_o0_bytes.len() as f64 * 8.0 / n as f64,
-        enc_gbs: to_gbs(
-            raw_bytes,
-            time_median(|| simple_compress(black_box(input), &pco_o0_cfg).unwrap()),
-        ),
-        dec_gbs: to_gbs(
-            raw_bytes,
-            time_median(|| simple_decompress::<f64>(black_box(&pco_o0_bytes)).unwrap()),
-        ),
-    };
-
-    // 7. pco default
-    let pco_cfg = ChunkConfig::default();
-    let pco_bytes = simple_compress(input, &pco_cfg).unwrap();
-    let m_pco = Metrics {
-        bpv: pco_bytes.len() as f64 * 8.0 / n as f64,
-        enc_gbs: to_gbs(
-            raw_bytes,
-            time_median(|| simple_compress(black_box(input), &pco_cfg).unwrap()),
-        ),
-        dec_gbs: to_gbs(
-            raw_bytes,
-            time_median(|| simple_decompress::<f64>(black_box(&pco_bytes)).unwrap()),
-        ),
-    };
-
-    // 8. zstd level 3
-    let input_bytes: Vec<u8> = input.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let zstd_bytes = zstd::bulk::compress(&input_bytes, 3).unwrap();
-    let m_zstd = Metrics {
-        bpv: zstd_bytes.len() as f64 * 8.0 / n as f64,
-        enc_gbs: to_gbs(
-            raw_bytes,
-            time_median(|| zstd::bulk::compress(black_box(&input_bytes), 3).unwrap()),
-        ),
-        dec_gbs: to_gbs(
-            raw_bytes,
-            time_median(|| zstd::bulk::decompress(black_box(&zstd_bytes), raw_bytes).unwrap()),
-        ),
-    };
-
+    let mut metrics = vec![m_raw, m_pha, m_op, m_bfl, m_alp, m_alp_bp];
+    metrics.extend(bench_baselines(input, f64::to_le_bytes));
     ColumnResult {
         name: name.to_owned(),
         is_real,
-        metrics: vec![
-            m_raw, m_pha, m_op, m_bfl, m_alp, m_alp_bp, m_pco0, m_pco, m_zstd,
-        ],
+        metrics,
     }
 }
 
@@ -1186,6 +1105,43 @@ fn print_metric_table(
     }
 }
 
+fn print_suite(title: &str, codecs: &[&str], results: &[ColumnResult], tsv: bool) {
+    if tsv {
+        for row in results {
+            for (codec, m) in codecs.iter().zip(&row.metrics) {
+                println!(
+                    "{title}\t{}\t{codec}\t{}\t{}\t{}",
+                    row.name, m.bpv, m.enc_gbs, m.dec_gbs
+                );
+            }
+        }
+        return;
+    }
+
+    println!("## {title} Columns (262,144 rows)");
+    print_metric_table(
+        "Size (bits/value, lower is better)",
+        codecs,
+        results,
+        |m| m.bpv,
+        2,
+    );
+    print_metric_table(
+        "Encode (GB/s, higher is better)",
+        codecs,
+        results,
+        |m| m.enc_gbs,
+        2,
+    );
+    print_metric_table(
+        "Decode (GB/s, higher is better)",
+        codecs,
+        results,
+        |m| m.dec_gbs,
+        2,
+    );
+}
+
 fn main() {
     let data_root = std::env::var("BINNED_BENCH_DATA")
         .map_or_else(|_| PathBuf::from(".bench-data"), PathBuf::from);
@@ -1211,28 +1167,11 @@ fn main() {
         }
     }
 
-    println!("## Integer Columns (262,144 rows)");
-    print_metric_table(
-        "Size (bits/value, lower is better)",
-        INT_CODECS,
-        &int_results,
-        |m| m.bpv,
-        2,
-    );
-    print_metric_table(
-        "Encode (GB/s, higher is better)",
-        INT_CODECS,
-        &int_results,
-        |m| m.enc_gbs,
-        2,
-    );
-    print_metric_table(
-        "Decode (GB/s, higher is better)",
-        INT_CODECS,
-        &int_results,
-        |m| m.dec_gbs,
-        2,
-    );
+    let tsv = std::env::args().any(|arg| arg == "--tsv");
+    if tsv {
+        println!("suite\tinput\tcodec\tbits\tencode\tdecode");
+    }
+    print_suite("Integer", INT_CODECS, &int_results, tsv);
 
     // ---- Floats ----
     let mut float_results = vec![
@@ -1249,26 +1188,8 @@ fn main() {
         }
     }
 
-    println!("\n## Float Columns (262,144 rows)");
-    print_metric_table(
-        "Size (bits/value, lower is better)",
-        FLOAT_CODECS,
-        &float_results,
-        |m| m.bpv,
-        2,
-    );
-    print_metric_table(
-        "Encode (GB/s, higher is better)",
-        FLOAT_CODECS,
-        &float_results,
-        |m| m.enc_gbs,
-        2,
-    );
-    print_metric_table(
-        "Decode (GB/s, higher is better)",
-        FLOAT_CODECS,
-        &float_results,
-        |m| m.dec_gbs,
-        2,
-    );
+    if !tsv {
+        println!();
+    }
+    print_suite("Float", FLOAT_CODECS, &float_results, tsv);
 }

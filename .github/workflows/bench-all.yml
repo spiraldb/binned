@@ -1,0 +1,153 @@
+name: Benchmark all codecs
+
+# Follow spiraldb/pivco's bench/all labels and host selection.
+concurrency:
+  group: >-
+    ${{ github.workflow }}-${{ github.event.action == 'labeled' && github.event.label.name != 'bench/all'
+        && format('label-{0}', github.run_id)
+        || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+on:
+  pull_request:
+    types: [labeled, synchronize, reopened]
+  workflow_dispatch: { }
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  bench-all:
+    if: >-
+      github.repository == 'spiraldb/binned'
+      && (github.event_name == 'workflow_dispatch'
+          || (github.event.pull_request.head.repo.full_name == github.repository
+              && contains(github.event.pull_request.labels.*.name, 'bench/all')
+              && (github.event.action != 'labeled' || github.event.label.name == 'bench/all')))
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - features: x86_v4
+            label: "x86_v4 (avx512)"
+            family: c7i.2xlarge
+            image: ubuntu24-full-x64
+            rustflags: "-C target-cpu=x86-64-v4"
+          - features: x86_v3
+            label: "x86_v3 (avx2)"
+            family: c6a.2xlarge
+            image: ubuntu24-full-x64
+            rustflags: "-C target-cpu=x86-64-v3"
+          - features: neon
+            label: "neon"
+            family: c7g.2xlarge
+            image: ubuntu24-full-arm64
+            rustflags: "-C target-feature=+neon"
+    name: "bench/all — ${{ matrix.label }}"
+    runs-on: >-
+      runs-on=${{ github.run_id }}/family=${{ matrix.family }}/image=${{ matrix.image }}/spot=false/tag=bench-all-${{ matrix.features }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+      BINNED_BENCH_DATA: ${{ github.workspace }}/.bench-data
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      BENCH_MAX_CPUS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+      - uses: ./.github/actions/system-info
+      - name: Cache benchmark inputs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: inputs
+        with:
+          path: .bench-data
+          key: binned-data-${{ hashFiles('scripts/fetch_bench_data.py') }}
+      - name: Fetch benchmark inputs
+        if: steps.inputs.outputs.cache-hit != 'true'
+        run: |
+          python3 -m pip install --quiet --target "$RUNNER_TEMP/packages" numpy==2.3.5 pyarrow==22.0.0
+          PYTHONPATH="$RUNNER_TEMP/packages" python3 scripts/fetch_bench_data.py
+      - name: Build benchmark
+        run: cargo build --locked --release --example compare
+      - name: Build the same benchmark against the PR base
+        if: github.event_name == 'pull_request'
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/base" "$BASE_SHA"
+          cp examples/compare.rs "$RUNNER_TEMP/base/examples/compare.rs"
+          cd "$RUNNER_TEMP/base"
+          cargo build --locked --release --example compare
+      - name: Setup benchmark environment
+        run: sudo bash scripts/setup-benchmark.sh
+      - name: Measure codecs
+        run: |
+          set -o pipefail
+          bash scripts/bench-taskset.sh target/release/examples/compare --tsv | tee head.tsv
+          if [[ -n "$BASE_SHA" ]]; then
+            bash scripts/bench-taskset.sh "$RUNNER_TEMP/base/target/release/examples/compare" --tsv | tee base.tsv
+          fi
+      - name: Report
+        env:
+          LABEL: ${{ matrix.label }}
+          FAMILY: ${{ matrix.family }}
+        run: |
+          args=(head.tsv)
+          if [[ -n "$BASE_SHA" ]]; then args+=(base.tsv); fi
+          echo "### $LABEL · $FAMILY" > report.md
+          echo >> report.md
+          python3 scripts/bench_all_report.py "${args[@]}" >> report.md
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+          python3 scripts/bench_all_report.py "${args[@]}" --details >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-all-report-${{ matrix.features }}
+          path: |
+            report.md
+            *.tsv
+          retention-days: 7
+
+  comment:
+    needs: bench-all
+    if: >-
+      always() && !cancelled() && github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && (needs.bench-all.result == 'success' || needs.bench-all.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: bench-all-report-*
+          path: reports
+      - name: Combine reports
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          {
+            echo "## Binned bench/all"
+            echo
+            echo "Base \`${BASE_SHA:0:7}\` → PR \`${HEAD_SHA:0:7}\` (merge build) · [Per-input results]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
+            for cpu in x86_v4 x86_v3 neon; do
+              echo
+              file="reports/bench-all-report-$cpu/report.md"
+              if [[ -s "$file" ]]; then cat "$file"; else echo "⚠️ No report for $cpu."; fi
+            done
+          } > comment.md
+      - name: Update benchmark comment
+        uses: thollander/actions-comment-pull-request@24bffb9b452ba05a4f3f77933840a6a841d1b32b # v3.0.1
+        with:
+          file-path: comment.md
+          comment-tag: binned-bench-all
+          mode: upsert
