@@ -262,7 +262,7 @@ unsafe fn unpack_quad_u128<const SHIFT: u32, S: QuadStore>(
 /// Unpacks 16 elements (4 quads) given preloaded `s16` and `eb16`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn unpack_chunk16<const CHECK_WIDE: bool, S: QuadStore>(
+unsafe fn unpack_chunk16<const CHECK_WIDE: bool, const ZERO_CHUNKS: bool, S: QuadStore>(
     s16: uint8x16_t,
     eb16: uint8x16_t,
     raw_ptr: *const u8,
@@ -281,6 +281,23 @@ unsafe fn unpack_chunk16<const CHECK_WIDE: bool, S: QuadStore>(
         let s_hi = vgetq_lane_u64::<1>(vreinterpretq_u64_u8(s16));
         let eb_lo = vgetq_lane_u64::<0>(vreinterpretq_u64_u8(eb16));
         let eb_hi = vgetq_lane_u64::<1>(vreinterpretq_u64_u8(eb16));
+
+        // No lane consumes bits when all 16 symbols are singleton bins.
+        if ZERO_CHUNKS && vmaxvq_u8(eb16) == 0 {
+            for (word, base) in [(s_lo, 0usize), (s_hi, 8)] {
+                let a = *lo_ptr.add((word & 255) as usize);
+                let b = *lo_ptr.add(((word >> 8) & 255) as usize);
+                let c = *lo_ptr.add(((word >> 16) & 255) as usize);
+                let d = *lo_ptr.add(((word >> 24) & 255) as usize);
+                store.store_quad(dst_ptr.add(base), a, b, c, d);
+                let a = *lo_ptr.add(((word >> 32) & 255) as usize);
+                let b = *lo_ptr.add(((word >> 40) & 255) as usize);
+                let c = *lo_ptr.add(((word >> 48) & 255) as usize);
+                let d = *lo_ptr.add(((word >> 56) & 255) as usize);
+                store.store_quad(dst_ptr.add(base + 4), a, b, c, d);
+            }
+            return;
+        }
 
         if !CHECK_WIDE || vmaxvq_u8(eb16) <= 57 {
             unpack_quad_u64::<0, _>(
@@ -373,7 +390,91 @@ unsafe fn unpack_chunk16<const CHECK_WIDE: bool, S: QuadStore>(
 /// and `QuadStore`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn unpack_block_core<const CHECK_WIDE: bool, S: QuadStore>(
+unsafe fn unpack_block_integer<const CHECK_WIDE: bool, S: QuadStore>(
+    syms: &[u8],
+    lane_byte_offs: [usize; 4],
+    raw_bits: &[u8],
+    lo_ptr: *const u64,
+    luts: &DecodeLuts,
+    max_ebits: u8,
+    dst_ptr: *mut u64,
+    store: &S,
+) {
+    // Probe a few aligned chunks before choosing the loop. Dense blocks retain the
+    // original loop without an extra branch per chunk. This is only a performance
+    // hint: the sparse loop still checks every chunk before skipping remainder reads.
+    let sparse = syms.len() >= 128 && {
+        let last = syms.len() - 16;
+        [0, (last / 3) & !15, (2 * last / 3) & !15, last & !15]
+            .iter()
+            .filter(|&&at| {
+                syms[at..at + 16]
+                    .iter()
+                    .all(|&s| luts.eb[usize::from(s)] == 0)
+            })
+            .count()
+            >= 2
+    };
+    // SAFETY: Both variants use the same caller-provided buffers and lookup tables.
+    unsafe {
+        if sparse {
+            unpack_integer_loop::<CHECK_WIDE, true, _>(
+                syms,
+                lane_byte_offs,
+                raw_bits,
+                lo_ptr,
+                luts,
+                max_ebits,
+                dst_ptr,
+                store,
+            );
+        } else {
+            unpack_integer_loop::<CHECK_WIDE, false, _>(
+                syms,
+                lane_byte_offs,
+                raw_bits,
+                lo_ptr,
+                luts,
+                max_ebits,
+                dst_ptr,
+                store,
+            );
+        }
+    }
+}
+
+// Keep the two integer loops separate to preserve dense-loop code generation.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn unpack_integer_loop<const CHECK_WIDE: bool, const ZERO_CHUNKS: bool, S: QuadStore>(
+    syms: &[u8],
+    lane_byte_offs: [usize; 4],
+    raw_bits: &[u8],
+    lo_ptr: *const u64,
+    luts: &DecodeLuts,
+    max_ebits: u8,
+    dst_ptr: *mut u64,
+    store: &S,
+) {
+    // SAFETY: The caller upholds the same unpack preconditions.
+    unsafe {
+        unpack_block_core::<CHECK_WIDE, ZERO_CHUNKS, _>(
+            syms,
+            lane_byte_offs,
+            raw_bits,
+            lo_ptr,
+            luts,
+            max_ebits,
+            dst_ptr,
+            store,
+        );
+    }
+}
+
+/// Block loop specialized for wide remainders and runs of singleton bins.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn unpack_block_core<const CHECK_WIDE: bool, const ZERO_CHUNKS: bool, S: QuadStore>(
     syms: &[u8],
     lane_byte_offs: [usize; 4],
     raw_bits: &[u8],
@@ -405,7 +506,7 @@ unsafe fn unpack_block_core<const CHECK_WIDE: bool, S: QuadStore>(
                 for _ in 0..chunks16 {
                     let s16 = vld1q_u8(syms_ptr.add(base));
                     let eb16 = vqtbl4q_u8(eb_tbl, s16);
-                    unpack_chunk16::<CHECK_WIDE, _>(
+                    unpack_chunk16::<CHECK_WIDE, ZERO_CHUNKS, _>(
                         s16,
                         eb16,
                         raw_ptr,
@@ -438,7 +539,7 @@ unsafe fn unpack_block_core<const CHECK_WIDE: bool, S: QuadStore>(
                             vqtbl4q_u8(t3, vsubq_u8(s16, c192)),
                         ),
                     );
-                    unpack_chunk16::<CHECK_WIDE, _>(
+                    unpack_chunk16::<CHECK_WIDE, ZERO_CHUNKS, _>(
                         s16,
                         eb16,
                         raw_ptr,
@@ -575,7 +676,7 @@ pub(crate) unsafe fn unpack_block_4way_u64_neon(
         if max_ebits == 0 {
             unpack_zero_ebits(syms, luts.lo.as_ptr(), dst.as_mut_ptr(), &store);
         } else if max_ebits <= 57 {
-            unpack_block_core::<false, _>(
+            unpack_block_integer::<false, _>(
                 syms,
                 lane_byte_offs,
                 raw_bits,
@@ -586,7 +687,7 @@ pub(crate) unsafe fn unpack_block_4way_u64_neon(
                 &store,
             );
         } else {
-            unpack_block_core::<true, _>(
+            unpack_block_integer::<true, _>(
                 syms,
                 lane_byte_offs,
                 raw_bits,
@@ -641,7 +742,7 @@ pub(crate) unsafe fn unpack_block_4way_i64_neon(
         if max_ebits == 0 {
             unpack_zero_ebits(syms, lo_xored.as_ptr(), dst_ptr, &store);
         } else if max_ebits <= 57 {
-            unpack_block_core::<false, _>(
+            unpack_block_integer::<false, _>(
                 syms,
                 lane_byte_offs,
                 raw_bits,
@@ -652,7 +753,7 @@ pub(crate) unsafe fn unpack_block_4way_i64_neon(
                 &store,
             );
         } else {
-            unpack_block_core::<true, _>(
+            unpack_block_integer::<true, _>(
                 syms,
                 lane_byte_offs,
                 raw_bits,
@@ -685,7 +786,7 @@ pub(crate) unsafe fn unpack_block_4way_f64_neon(
             if max_ebits == 0 {
                 unpack_zero_ebits(syms, luts.lo.as_ptr(), dst_ptr, &store);
             } else if max_ebits <= 57 {
-                unpack_block_core::<false, _>(
+                unpack_block_core::<false, false, _>(
                     syms,
                     lane_byte_offs,
                     raw_bits,
@@ -696,7 +797,7 @@ pub(crate) unsafe fn unpack_block_4way_f64_neon(
                     &store,
                 );
             } else {
-                unpack_block_core::<true, _>(
+                unpack_block_core::<true, false, _>(
                     syms,
                     lane_byte_offs,
                     raw_bits,
@@ -721,7 +822,7 @@ pub(crate) unsafe fn unpack_block_4way_f64_neon(
             if max_ebits == 0 {
                 unpack_zero_ebits(syms, luts.lo.as_ptr(), dst_ptr, &store);
             } else if max_ebits <= 57 {
-                unpack_block_core::<false, _>(
+                unpack_block_core::<false, false, _>(
                     syms,
                     lane_byte_offs,
                     raw_bits,
@@ -732,7 +833,7 @@ pub(crate) unsafe fn unpack_block_4way_f64_neon(
                     &store,
                 );
             } else {
-                unpack_block_core::<true, _>(
+                unpack_block_core::<true, false, _>(
                     syms,
                     lane_byte_offs,
                     raw_bits,
@@ -743,6 +844,103 @@ pub(crate) unsafe fn unpack_block_4way_f64_neon(
                     &store,
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    use super::*;
+    use crate::pack::pack_4way_from_ordered;
+    use crate::pack::read_lane_offsets;
+
+    #[test]
+    fn singleton_chunks_preserve_lanes_and_output_transforms() {
+        for tz in [0, 7, 32, 63] {
+            for bits in [1, 8, 28, 57, 58, 63, 64] {
+                if bits > 64 - tz {
+                    continue;
+                }
+                for len in [0, 15, 127, 128, 129, 8192, 8203] {
+                    for pattern in 0..6 {
+                        let singleton = u64::MAX >> tz;
+                        let mask = u64::MAX >> (64 - bits);
+                        let values: Vec<_> = (0..len)
+                            .map(|i| {
+                                // The last two patterns deliberately make the four probes
+                                // unrepresentative of the rest of an 8192-value block.
+                                let probe = [0, 170, 340, 511].contains(&(i / 16));
+                                let zero = match pattern {
+                                    0 => true,
+                                    1 => i % 64 < 48,
+                                    2 => i < len / 2,
+                                    3 => i % 16 != 15,
+                                    4 => probe,
+                                    _ => !probe,
+                                };
+                                if zero {
+                                    singleton
+                                } else {
+                                    ((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) & mask)
+                                        .min(singleton - 1)
+                                }
+                            })
+                            .collect();
+                        for high_ids in [false, true] {
+                            check_singleton_chunks(&values, bits, tz, high_ids);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_singleton_chunks(values: &[u64], bits: u8, tz: u8, high_ids: bool) {
+        const CANARY: u64 = 0x1234_5678_9abc_def0;
+        let len = values.len();
+        let singleton = u64::MAX >> tz;
+        let (mut syms, offsets, raw) =
+            pack_4way_from_ordered(values, &[0, singleton], &[bits, 0], len.max(1));
+        let offs = if len == 0 {
+            [0; 4]
+        } else {
+            read_lane_offsets(&offsets, 0)
+        };
+        let mut luts = DecodeLuts::from_slices(&[0, singleton], &[bits, 0]);
+        if high_ids {
+            // Exercise the four-table lookup as well as its low-symbol shortcut.
+            luts.eb[200] = bits;
+            luts.mask[200] = luts.mask[0];
+            luts.eb[0] = 0;
+            luts.lo[17] = singleton;
+            for s in &mut syms {
+                *s = if *s == 0 { 200 } else { 17 };
+            }
+        }
+        let mut out = vec![CANARY; len + 2];
+        let mut signed = vec![CANARY as i64; len + 2];
+        let mut floats = vec![f64::from_bits(CANARY); len + 2];
+        // SAFETY: The packer supplies valid symbols, lane offsets, and padded raw
+        // storage; each destination has exactly the symbol count. NEON is baseline
+        // on the aarch64 targets that compile this module.
+        unsafe {
+            unpack_block_4way_u64_neon(&syms, offs, &raw, &luts, bits, &mut out[1..=len]);
+            unpack_block_4way_i64_neon(&syms, offs, &raw, &luts, bits, &mut signed[1..=len]);
+            unpack_block_4way_f64_neon(&syms, offs, &raw, &luts, bits, tz, &mut floats[1..=len]);
+        }
+        assert_eq!(&out[1..=len], values);
+        for (i, &value) in values.iter().enumerate() {
+            assert_eq!(signed[i + 1], (value ^ (1 << 63)) as i64);
+            let expected = ordered_quant_to_f64(value, tz, singleton, 1 << (63 - tz));
+            assert_eq!(floats[i + 1].to_bits(), expected.to_bits());
+        }
+        for i in [0, len + 1] {
+            assert_eq!(out[i], CANARY);
+            assert_eq!(signed[i] as u64, CANARY);
+            assert_eq!(floats[i].to_bits(), CANARY);
         }
     }
 }
