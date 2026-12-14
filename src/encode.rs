@@ -17,24 +17,31 @@ use crate::pack::pack_4way_from_ordered;
 use crate::pack::pack_4way_streaming;
 use crate::pow2::encode_pow2_u64;
 
-fn encode_learned(
-    ordered: impl ExactSizeIterator<Item = u64> + Clone,
+fn encode_learned<T: Copy>(
+    vals: &[T],
     tz: u8,
+    ordered: impl Fn(T) -> u64,
     pack: impl FnOnce(&[u64], &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>),
 ) -> EncodedBinned {
-    let n = ordered.len();
+    let n = vals.len();
     let (lowers, ebits) = if n == 0 {
         (vec![0], vec![0])
     } else {
         let mut min = u64::MAX;
         let mut max = 0;
-        for q in ordered.clone() {
+        for &value in vals {
+            let q = ordered(value);
             min = min.min(q);
             max = max.max(q);
         }
-        // This is a target, not a hard cap. Rounding the stride up changes the bins.
+        // Keep the floor stride, since rounding up changes the learned bins.
         let stride = (n / 16_384).max(1);
-        let mut sample: Vec<_> = ordered.step_by(stride).collect();
+        let mut sample = Vec::with_capacity(n.div_ceil(stride));
+        let mut i = 0;
+        while i < n {
+            sample.push(ordered(vals[i]));
+            i += stride;
+        }
         learn_bins_dp(&mut sample, n, min, max)
     };
     let max_ebits = ebits.iter().copied().max().unwrap_or(0);
@@ -57,9 +64,10 @@ fn encode_streamed<T: Copy>(
     tz: u8,
     ordered: impl Fn(T) -> u64 + Copy,
 ) -> EncodedBinned {
-    encode_learned(vals.iter().copied().map(ordered), tz, |lowers, ebits| {
+    encode_learned(vals, tz, ordered, |lowers, ebits| {
         pack_4way_streaming(vals.len(), lowers, ebits, block_size, |start, dst| {
-            for (d, &x) in dst.iter_mut().zip(&vals[start..]) {
+            let block = &vals[start..start + dst.len()];
+            for (d, &x) in dst.iter_mut().zip(block) {
                 *d = ordered(x);
             }
         })
@@ -94,7 +102,7 @@ pub fn encode_f32_learned(vals: &[f32], block_size: usize) -> EncodedBinned {
 /// Encodes `u64` values via DP-learned explicit bins + 4-way packing.
 #[must_use]
 pub fn encode_u64_learned(vals: &[u64], block_size: usize) -> EncodedBinned {
-    encode_learned(vals.iter().copied(), 0, |lowers, ebits| {
+    encode_learned(vals, 0, core::convert::identity, |lowers, ebits| {
         pack_4way_from_ordered(vals, lowers, ebits, block_size)
     })
 }
