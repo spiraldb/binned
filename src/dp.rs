@@ -5,10 +5,12 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
-use core::mem;
 
 /// Maximum DP-learned bins before contiguous gap insertion (`<= 256` total bins after gaps).
 const MAX_DP_BINS: usize = 120;
+const MAX_SPLITTERS: usize = 220;
+// One more interval than splitters, plus the empty prefix.
+const MAX_PREFIXES: usize = MAX_SPLITTERS + 2;
 const QUANTILE_SPLITS: usize = 160;
 const BIN_META_BITS: f64 = 80.0;
 
@@ -171,13 +173,6 @@ pub fn find_bin_256(lowers: &[u64; 256], last_bin: usize, u: u64) -> usize {
     idx.min(last_bin)
 }
 
-#[derive(Clone, Copy)]
-struct ElemInterval {
-    min: u64,
-    max: u64,
-    count: u64,
-}
-
 /// Learns `<= 256` sorted, contiguous bins `(lowers, ebits)` covering `[global_min, global_max]`
 /// with zero patches from a strided `sample`.
 #[must_use]
@@ -220,168 +215,195 @@ pub fn learn_bins_dp(
     }
     splitters.sort_unstable();
     splitters.dedup();
-    if splitters.len() > 220 {
-        let stride_s = splitters.len() as f64 / 220.0;
-        splitters = (0..220)
-            .map(|k| splitters[(f64::from(k) * stride_s) as usize])
+    if splitters.len() > MAX_SPLITTERS {
+        let stride_s = splitters.len() as f64 / MAX_SPLITTERS as f64;
+        splitters = (0..MAX_SPLITTERS)
+            .map(|k| splitters[(k as f64 * stride_s) as usize])
             .collect();
         splitters.dedup();
     }
 
-    let mut intervals: Vec<ElemInterval> = Vec::with_capacity(splitters.len() + 1);
-    let mut s_idx = 0usize;
-    let mut split_cursor = 0usize;
-    while s_idx < sn {
-        while split_cursor < splitters.len() && splitters[split_cursor] <= sample[s_idx] {
-            split_cursor += 1;
+    let mut offsets = [0; MAX_PREFIXES];
+    let mut m = 0;
+    let mut end = 0;
+    for limit in splitters {
+        let start = end;
+        end += sample[start..].partition_point(|&v| v < limit);
+        if end > start {
+            m += 1;
+            offsets[m] = end;
         }
-        let limit = if split_cursor < splitters.len() {
-            splitters[split_cursor]
-        } else {
-            u64::MAX
-        };
-        let start = s_idx;
-        let lo = sample[start];
-        while s_idx < sn && (split_cursor == splitters.len() || sample[s_idx] < limit) {
-            s_idx += 1;
-        }
-        intervals.push(ElemInterval {
-            min: lo,
-            max: sample[s_idx - 1],
-            count: (s_idx - start) as u64,
-        });
+    }
+    if end < sn {
+        m += 1;
+        offsets[m] = sn;
     }
 
-    let m = intervals.len();
-    let k_max = MAX_DP_BINS.min(m);
-    let scale = (total_valid.max(1) as f64) / (sn as f64);
-    let mut prefix_counts = vec![0u64; m + 1];
-    for i in 0..m {
-        prefix_counts[i + 1] = prefix_counts[i] + intervals[i].count;
-    }
+    let scale = total_valid.max(1) as f64 / sn as f64;
     let log2_sn = log2_f64(sn as f64);
-
-    let bin_cost = |l: usize, r: usize| -> f64 {
-        let c = prefix_counts[r] - prefix_counts[l];
-        let span = intervals[r - 1].max - intervals[l].min;
-        let ebits = if span == 0 {
-            0u32
-        } else {
-            64 - span.leading_zeros()
-        };
-        let c_f = c as f64;
-        (c_f * scale) * (log2_sn - log2_f64(c_f) + f64::from(ebits)) + BIN_META_BITS
+    let bin_cost = |l: usize, r: usize| {
+        let count = (offsets[r] - offsets[l]) as f64;
+        let span = sample[offsets[r] - 1] - sample[offsets[l]];
+        let width = u64::BITS - span.leading_zeros();
+        (count * scale) * (log2_sn - log2_f64(count) + f64::from(width)) + BIN_META_BITS
     };
 
-    // Fast path: unconstrained 1D shortest-path DP in O(M^2). Because `BIN_META_BITS` is an
-    // additive per-bin cost, whenever the unconstrained optimum uses `<= k_max` bins it is
-    // identical to the global optimum over `1..=k_max` bins without the `O(K)` outer loop.
-    let mut dp = vec![f64::INFINITY; m + 1];
-    let mut prev_idx = vec![0u16; m + 1];
-    dp[0] = 0.0;
+    let mut parent = [0; MAX_PREFIXES];
+    let bin_count = partition::<MAX_DP_BINS>(m, bin_cost, &mut parent);
+    let mut lowers = Vec::with_capacity(2 * bin_count + 1);
+    let mut ebits = Vec::with_capacity(2 * bin_count + 1);
+    let mut push = |lo: u64, hi: u64| {
+        lowers.push(lo);
+        ebits.push((u64::BITS - (hi - lo).leading_zeros()) as u8);
+    };
+    // Walk the partition backwards, filling gaps between sampled ranges.
+    let mut j = m;
+    if sample[sn - 1] < global_max {
+        push(sample[sn - 1] + 1, global_max);
+    }
+    while j > 0 {
+        let l = parent[j];
+        let lo = sample[offsets[l]];
+        push(lo, sample[offsets[j] - 1]);
+        let gap_lo = if l == 0 {
+            global_min
+        } else {
+            sample[offsets[l] - 1] + 1
+        };
+        if gap_lo < lo {
+            push(gap_lo, lo - 1);
+        }
+        j = l;
+    }
+    lowers.reverse();
+    ebits.reverse();
+    (lowers, ebits)
+}
+
+/// Set `parent[j]` to the start of each bin on the cheapest path to `m`.
+fn partition<const K: usize>(
+    m: usize,
+    bin_cost: impl Fn(usize, usize) -> f64,
+    parent: &mut [usize],
+) -> usize {
+    // The per-bin penalty is additive, so the unrestricted optimum suffices if it fits.
+    let mut costs = [0.0; MAX_PREFIXES];
     for j in 1..=m {
-        let mut best = f64::INFINITY;
-        let mut best_l = 0usize;
-        for l in 0..j {
-            let c = dp[l] + bin_cost(l, j);
-            if c < best {
-                best = c;
+        let mut best = bin_cost(0, j);
+        let mut best_l = 0;
+        for l in 1..j {
+            let cost = costs[l] + bin_cost(l, j);
+            if cost < best {
+                best = cost;
                 best_l = l;
             }
         }
-        dp[j] = best;
-        prev_idx[j] = best_l as u16;
+        costs[j] = best;
+        parent[j] = best_l;
     }
 
-    let mut dp_ranges = Vec::with_capacity(k_max);
+    let mut bin_count = 0;
     let mut j = m;
     while j > 0 {
-        let l = usize::from(prev_idx[j]);
-        dp_ranges.push((intervals[l].min, intervals[j - 1].max));
-        j = l;
+        bin_count += 1;
+        j = parent[j];
     }
+    if bin_count <= K {
+        return bin_count;
+    }
+    bounded_partition::<K>(m, bin_cost, parent)
+}
 
-    // Rare fallback: unconstrained optimum exceeded `k_max`; solve k-bounded DP with a
-    // precomputed `O(M^2)` cost table so `log2` is never recomputed inside the `k` loop.
-    if dp_ranges.len() > k_max {
-        let stride = m + 1;
-        let mut costs = vec![f64::INFINITY; m * stride];
-        for l in 0..m {
-            let row = &mut costs[l * stride..(l + 1) * stride];
-            for r in (l + 1)..=m {
-                row[r] = bin_cost(l, r);
+fn bounded_partition<const K: usize>(
+    m: usize,
+    bin_cost: impl Fn(usize, usize) -> f64,
+    parent: &mut [usize],
+) -> usize {
+    // costs[j][k] covers j intervals with k + 1 bins. Update all bin counts for one edge at a time.
+    let mut costs = vec![[f64::INFINITY; K]; m + 1];
+    for j in 1..=m {
+        let (prefixes, rest) = costs.split_at_mut(j);
+        let best = &mut rest[0];
+        best[0] = bin_cost(0, j);
+        for l in 1..j {
+            let edge = bin_cost(l, j);
+            let prefix = &prefixes[l];
+            for k in 0..l.min(K - 1) {
+                let cost = prefix[k] + edge;
+                best[k + 1] = best[k + 1].min(cost);
             }
         }
-        let mut prev = vec![f64::INFINITY; m + 1];
-        let mut curr = vec![f64::INFINITY; m + 1];
-        let mut parent = vec![vec![0u16; m + 1]; k_max + 1];
-        prev[1..=m].copy_from_slice(&costs[1..=m]);
-        let mut best_k = 1usize;
-        let mut best_cost = prev[m];
-        for k in 2..=k_max {
-            curr.fill(f64::INFINITY);
-            for j in k..=m {
-                let mut best = f64::INFINITY;
-                let mut best_i = k - 1;
-                for l in (k - 1)..j {
-                    let c = prev[l] + costs[l * stride + j];
-                    if c < best {
-                        best = c;
-                        best_i = l;
-                    }
+    }
+
+    let mut best = 0;
+    for k in 1..K {
+        if costs[m][k] < costs[m][best] {
+            best = k;
+        }
+    }
+    // Recompute just the winning path instead of maintaining a second table of parents.
+    let mut j = m;
+    for k in (1..=best).rev() {
+        let mut min_cost = f64::INFINITY;
+        for l in k..j {
+            let cost = costs[l][k - 1] + bin_cost(l, j);
+            if cost < min_cost {
+                min_cost = cost;
+                parent[j] = l;
+            }
+        }
+        j = parent[j];
+    }
+    parent[j] = 0;
+    best + 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partition_matches_exhaustive_search() {
+        const N: usize = 8;
+        const LIMIT: usize = 3;
+        // Vary the penalty so the optimum falls on both sides of the limit.
+        for penalty in [0, 2, 6, 12, 40] {
+            let cost = |l: usize, r: usize| (r - l).pow(2) + penalty;
+            let mut expected = cost(0, N);
+            for i in 1..N {
+                expected = expected.min(cost(0, i) + cost(i, N));
+                for j in i + 1..N {
+                    expected = expected.min(cost(0, i) + cost(i, j) + cost(j, N));
                 }
-                curr[j] = best;
-                parent[k][j] = best_i as u16;
             }
-            if curr[m] < best_cost {
-                best_cost = curr[m];
-                best_k = k;
-            }
-            mem::swap(&mut prev, &mut curr);
-            if k >= best_k + 4 {
-                break;
-            }
-        }
-        dp_ranges.clear();
-        let mut cur = m;
-        for k in (1..=best_k).rev() {
-            let l = usize::from(parent[k][cur]);
-            dp_ranges.push((intervals[l].min, intervals[cur - 1].max));
-            cur = l;
-        }
-    }
-    dp_ranges.reverse();
 
-    let mut lowers = Vec::with_capacity(dp_ranges.len() * 2 + 2);
-    let mut ebits = Vec::with_capacity(dp_ranges.len() * 2 + 2);
-    let mut push = |lo: u64, hi: u64| {
-        let span = hi - lo;
-        let eb = if span == 0 {
-            0
-        } else {
-            (64 - span.leading_zeros()) as u8
-        };
-        lowers.push(lo);
-        ebits.push(eb);
-    };
-    if global_min < dp_ranges[0].0 {
-        push(global_min, dp_ranges[0].0 - 1);
+            let mut parent = [0; N + 1];
+            let count = partition::<LIMIT>(N, |l, r| cost(l, r) as f64, &mut parent);
+            assert!(count <= LIMIT);
+            let mut actual = 0;
+            let mut j = N;
+            for _ in 0..count {
+                assert!(parent[j] < j);
+                actual += cost(parent[j], j);
+                j = parent[j];
+            }
+            assert_eq!(j, 0);
+            assert_eq!(actual, expected);
+        }
     }
-    for (idx, &(lo, hi)) in dp_ranges.iter().enumerate() {
-        push(lo, hi);
-        if idx + 1 < dp_ranges.len() {
-            let next_lo = dp_ranges[idx + 1].0;
-            if let Some(gap_lo) = hi.checked_add(1)
-                && gap_lo < next_lo
-            {
-                push(gap_lo, next_lo - 1);
+
+    #[test]
+    fn sparse_sample_respects_bin_limit_and_fills_gaps() {
+        for n in [MAX_DP_BINS, MAX_DP_BINS + 1] {
+            let mut sample: Vec<_> = (1..=n as u64).map(|v| v << 32).collect();
+            let (lowers, widths) = learn_bins_dp(&mut sample, 65_536, 0, u64::MAX);
+            assert_eq!(lowers.len(), 2 * MAX_DP_BINS + 1);
+            assert_eq!(lowers[0], 0);
+            assert_eq!(lowers.len(), widths.len());
+            for (i, (&lo, &width)) in lowers.iter().zip(&widths).enumerate() {
+                let hi = lowers.get(i + 1).map_or(u64::MAX, |&next| next - 1);
+                assert_eq!(u32::from(width), u64::BITS - (hi - lo).leading_zeros());
             }
         }
     }
-    if let Some(&(_, last_hi)) = dp_ranges.last()
-        && last_hi < global_max
-    {
-        push(last_hi + 1, global_max);
-    }
-    (lowers, ebits)
 }
