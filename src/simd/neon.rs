@@ -56,6 +56,27 @@ trait QuadStore {
 /// Direct `u64` store (also used for `i64` with pre-XORed `lo` table).
 struct StoreIdentity;
 
+/// Unbias signed values directly when a block cannot amortize a transformed LUT.
+struct StoreI64;
+
+impl QuadStore for StoreI64 {
+    #[inline(always)]
+    unsafe fn store_quad(&self, dst: *mut u64, u0: u64, u1: u64, u2: u64, u3: u64) {
+        // SAFETY: Caller guarantees four writable elements.
+        unsafe {
+            *dst = self.transform_scalar(u0);
+            *dst.add(1) = self.transform_scalar(u1);
+            *dst.add(2) = self.transform_scalar(u2);
+            *dst.add(3) = self.transform_scalar(u3);
+        }
+    }
+
+    #[inline(always)]
+    fn transform_scalar(&self, u: u64) -> u64 {
+        u ^ (1 << 63)
+    }
+}
+
 impl QuadStore for StoreIdentity {
     #[inline(always)]
     unsafe fn store_quad(&self, dst: *mut u64, u0: u64, u1: u64, u2: u64, u3: u64) {
@@ -603,8 +624,9 @@ pub(crate) unsafe fn unpack_block_4way_u64_neon(
 /// NEON-accelerated 4-way unpack directly into `i64` (unbiasing `^ (1 << 63)`) for all `max_ebits`.
 ///
 /// Exploits the modular identity `(lo + r) ^ (1 << 63) == (lo ^ (1 << 63)) + r` (since flipping
-/// bit 63 is addition by `2^63` mod `2^64`) to pre-XOR `luts.lo` once per block in NEON and
-/// eliminate all per-element XORs from the hot loop.
+/// bit 63 is addition by `2^63` mod `2^64`) to pre-XOR `luts.lo` once per large block in NEON.
+/// Zero-width bins and blocks of at most 256 values unbias each result directly, avoiding
+/// conversion of the entire 256-entry table when its setup cost cannot be amortized.
 #[target_feature(enable = "neon")]
 pub(crate) unsafe fn unpack_block_4way_i64_neon(
     syms: &[u8],
@@ -614,6 +636,42 @@ pub(crate) unsafe fn unpack_block_4way_i64_neon(
     max_ebits: u8,
     dst: &mut [i64],
 ) {
+    if max_ebits == 0 {
+        // SAFETY: Caller supplies one output per symbol; the remainder stream is unused.
+        unsafe {
+            unpack_zero_ebits(syms, luts.lo.as_ptr(), dst.as_mut_ptr().cast(), &StoreI64);
+        }
+        return;
+    }
+    if syms.len() <= 256 {
+        // SAFETY: Caller upholds the decode bounds; signed output has the same layout.
+        unsafe {
+            if max_ebits <= 57 {
+                unpack_block_core::<false, _>(
+                    syms,
+                    lane_byte_offs,
+                    raw_bits,
+                    luts.lo.as_ptr(),
+                    luts,
+                    max_ebits,
+                    dst.as_mut_ptr().cast(),
+                    &StoreI64,
+                );
+            } else {
+                unpack_block_core::<true, _>(
+                    syms,
+                    lane_byte_offs,
+                    raw_bits,
+                    luts.lo.as_ptr(),
+                    luts,
+                    max_ebits,
+                    dst.as_mut_ptr().cast(),
+                    &StoreI64,
+                );
+            }
+        }
+        return;
+    }
     let mut lo_xored = [0u64; 256];
     // SAFETY: `luts.lo` and `lo_xored` both have 256 `u64` elements.
     unsafe {
@@ -638,9 +696,7 @@ pub(crate) unsafe fn unpack_block_4way_i64_neon(
     let store = StoreIdentity;
     // SAFETY: Caller upholds `unpack_block_4way_i64` preconditions; `i64` and `u64` have identical layout.
     unsafe {
-        if max_ebits == 0 {
-            unpack_zero_ebits(syms, lo_xored.as_ptr(), dst_ptr, &store);
-        } else if max_ebits <= 57 {
+        if max_ebits <= 57 {
             unpack_block_core::<false, _>(
                 syms,
                 lane_byte_offs,
@@ -742,6 +798,73 @@ pub(crate) unsafe fn unpack_block_4way_f64_neon(
                     dst_ptr,
                     &store,
                 );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    use crate::pack::{DecodeLuts, pack_4way_from_ordered, read_lane_offsets};
+
+    #[test]
+    fn signed_zero_width_uses_no_remainder_buffer() {
+        let lo: Vec<u64> = (0u64..256)
+            .map(|i| i.wrapping_mul(0x1122_3344_5566_7788))
+            .collect();
+        let luts = DecodeLuts::from_slices(&lo, &[0; 256]);
+        for n in [0, 1, 7, 8, 15, 16, 63, 64, 65, 255, 256, 257, 8192] {
+            let syms: Vec<u8> = (0..n).map(|i| (i * 37) as u8).collect();
+            let mut out = vec![42i64; n + 2];
+            // SAFETY: The LUT covers every byte and all bins have zero remainder
+            // bits. The destination has exactly one writable value per symbol.
+            unsafe {
+                super::unpack_block_4way_i64_neon(&syms, [0; 4], &[], &luts, 0, &mut out[1..=n]);
+            }
+            assert_eq!(out[0], 42);
+            assert_eq!(out[n + 1], 42);
+            for (i, &sym) in syms.iter().enumerate() {
+                assert_eq!(out[i + 1] as u64, lo[usize::from(sym)] ^ (1 << 63));
+            }
+        }
+    }
+
+    #[test]
+    fn signed_short_blocks_cover_wide_bits_and_sign_crossings() {
+        for bits in [1, 8, 28, 56, 57, 58, 63, 64] {
+            let mask = u64::MAX >> (64 - bits);
+            let lo = if bits == 64 {
+                0
+            } else {
+                (1u64 << 63) - mask / 2
+            };
+            let luts = DecodeLuts::from_slices(&[lo], &[bits]);
+            for n in [1, 3, 4, 7, 8, 15, 16, 63, 64, 65, 255, 256, 257] {
+                let vals: Vec<u64> = (0..n)
+                    .map(|i| lo + ((i as u64).wrapping_mul(0x9876_5432_1234_5678) & mask))
+                    .collect();
+                let (syms, offsets, raw) = pack_4way_from_ordered(&vals, &[lo], &[bits], n);
+                let mut out = vec![42i64; n + 2];
+                // SAFETY: The encoder supplies valid lane offsets and trailing
+                // slack, and the output slice has one value per source symbol.
+                unsafe {
+                    super::unpack_block_4way_i64_neon(
+                        &syms,
+                        read_lane_offsets(&offsets, 0),
+                        &raw,
+                        &luts,
+                        bits,
+                        &mut out[1..=n],
+                    );
+                }
+                assert_eq!(out[0], 42);
+                assert_eq!(out[n + 1], 42);
+                for (i, &value) in vals.iter().enumerate() {
+                    assert_eq!(out[i + 1] as u64, value ^ (1 << 63));
+                }
             }
         }
     }
