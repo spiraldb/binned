@@ -12,10 +12,10 @@
 
 extern crate alloc;
 
-use alloc::vec;
 use alloc::vec::Vec;
 
 pub mod dp;
+mod encode;
 pub mod float;
 pub mod pack;
 pub mod pow2;
@@ -23,6 +23,11 @@ mod simd;
 
 pub use dp::find_bin_256;
 pub use dp::learn_bins_dp;
+pub use encode::encode_f32_learned;
+pub use encode::encode_f64_learned;
+pub use encode::encode_i64_learned;
+pub use encode::encode_u64_learned;
+pub use encode::encode_u64_pow2;
 pub use float::MAX_TZ_F16;
 pub use float::MAX_TZ_F32;
 pub use float::MAX_TZ_F64;
@@ -82,249 +87,6 @@ pub enum BinnedIntStrategy {
     Explicit,
 }
 
-/// Encodes `f64` values with `FloatQuant` trailing-zero shift + DP-learned bins + 4-way packing.
-#[must_use]
-pub fn encode_f64_learned(vals: &[f64], block_size: usize) -> EncodedBinned {
-    let n = vals.len();
-    if n == 0 {
-        return EncodedBinned {
-            bin_ids: Vec::new(),
-            raw_lane_offsets: Vec::new(),
-            raw_bits: Vec::new(),
-            tz: 0,
-            lowers: vec![0],
-            ebits: vec![0],
-            max_ebits: 0,
-            pow2_table: false,
-        };
-    }
-    let tz = detect_f64_tz(vals);
-    let width_mask = u64::MAX >> tz;
-    let top_bit = 1u64 << (63 - tz);
-    let mut global_min = u64::MAX;
-    let mut global_max = 0u64;
-    if tz == 0 {
-        for &x in vals {
-            let q = f64_to_ordered_tz0(x);
-            global_min = global_min.min(q);
-            global_max = global_max.max(q);
-        }
-    } else {
-        for &x in vals {
-            let q = f64_to_ordered_quant(x, tz, width_mask, top_bit);
-            global_min = global_min.min(q);
-            global_max = global_max.max(q);
-        }
-    }
-    let sample_cap = 16_384usize.min(n);
-    let step = (n / sample_cap).max(1);
-    let mut sample = Vec::with_capacity(sample_cap + 1);
-    let mut i = 0;
-    while i < n {
-        let q = if tz == 0 {
-            f64_to_ordered_tz0(vals[i])
-        } else {
-            f64_to_ordered_quant(vals[i], tz, width_mask, top_bit)
-        };
-        sample.push(q);
-        i += step;
-    }
-    let (lowers, ebits) = learn_bins_dp(&mut sample, n, global_min, global_max);
-    let max_ebits = ebits.iter().copied().max().unwrap_or(0);
-    let (bin_ids, raw_lane_offsets, raw_bits) =
-        pack_4way_streaming(n, &lowers, &ebits, block_size, |start, dst| {
-            let blen = dst.len();
-            if tz == 0 {
-                for (d, &x) in dst.iter_mut().zip(&vals[start..start + blen]) {
-                    *d = f64_to_ordered_tz0(x);
-                }
-            } else {
-                for (d, &x) in dst.iter_mut().zip(&vals[start..start + blen]) {
-                    *d = f64_to_ordered_quant(x, tz, width_mask, top_bit);
-                }
-            }
-        });
-    EncodedBinned {
-        bin_ids,
-        raw_lane_offsets,
-        raw_bits,
-        tz,
-        lowers,
-        ebits,
-        max_ebits,
-        pow2_table: false,
-    }
-}
-
-/// Encodes `f32` values with `FloatQuant` trailing-zero shift + DP-learned bins + 4-way packing.
-#[must_use]
-pub fn encode_f32_learned(vals: &[f32], block_size: usize) -> EncodedBinned {
-    let n = vals.len();
-    if n == 0 {
-        return EncodedBinned {
-            bin_ids: Vec::new(),
-            raw_lane_offsets: Vec::new(),
-            raw_bits: Vec::new(),
-            tz: 0,
-            lowers: vec![0],
-            ebits: vec![0],
-            max_ebits: 0,
-            pow2_table: false,
-        };
-    }
-    let tz = detect_f32_tz(vals);
-    let width_mask = u32::MAX >> tz;
-    let top_bit = 1u32 << (31 - tz);
-    let mut global_min = u64::MAX;
-    let mut global_max = 0u64;
-    for &x in vals {
-        let q = f32_to_ordered_quant(x, tz, width_mask, top_bit);
-        global_min = global_min.min(q);
-        global_max = global_max.max(q);
-    }
-    let sample_cap = 16_384usize.min(n);
-    let step = (n / sample_cap).max(1);
-    let mut sample = Vec::with_capacity(sample_cap + 1);
-    let mut i = 0;
-    while i < n {
-        sample.push(f32_to_ordered_quant(vals[i], tz, width_mask, top_bit));
-        i += step;
-    }
-    let (lowers, ebits) = learn_bins_dp(&mut sample, n, global_min, global_max);
-    let max_ebits = ebits.iter().copied().max().unwrap_or(0);
-    let (bin_ids, raw_lane_offsets, raw_bits) =
-        pack_4way_streaming(n, &lowers, &ebits, block_size, |start, dst| {
-            let blen = dst.len();
-            for (d, &x) in dst.iter_mut().zip(&vals[start..start + blen]) {
-                *d = f32_to_ordered_quant(x, tz, width_mask, top_bit);
-            }
-        });
-    EncodedBinned {
-        bin_ids,
-        raw_lane_offsets,
-        raw_bits,
-        tz,
-        lowers,
-        ebits,
-        max_ebits,
-        pow2_table: false,
-    }
-}
-
-/// Encodes `u64` values via DP-learned explicit bins + 4-way packing.
-#[must_use]
-pub fn encode_u64_learned(vals: &[u64], block_size: usize) -> EncodedBinned {
-    let n = vals.len();
-    if n == 0 {
-        return EncodedBinned {
-            bin_ids: Vec::new(),
-            raw_lane_offsets: Vec::new(),
-            raw_bits: Vec::new(),
-            tz: 0,
-            lowers: vec![0],
-            ebits: vec![0],
-            max_ebits: 0,
-            pow2_table: false,
-        };
-    }
-    let mut global_min = u64::MAX;
-    let mut global_max = 0u64;
-    for &q in vals {
-        global_min = global_min.min(q);
-        global_max = global_max.max(q);
-    }
-    let sample_cap = 16_384usize.min(n);
-    let step = (n / sample_cap).max(1);
-    let mut sample = Vec::with_capacity(sample_cap + 1);
-    let mut i = 0;
-    while i < n {
-        sample.push(vals[i]);
-        i += step;
-    }
-    let (lowers, ebits) = learn_bins_dp(&mut sample, n, global_min, global_max);
-    let max_ebits = ebits.iter().copied().max().unwrap_or(0);
-    let (bin_ids, raw_lane_offsets, raw_bits) =
-        pack_4way_from_ordered(vals, &lowers, &ebits, block_size);
-    EncodedBinned {
-        bin_ids,
-        raw_lane_offsets,
-        raw_bits,
-        tz: 0,
-        lowers,
-        ebits,
-        max_ebits,
-        pow2_table: false,
-    }
-}
-
-/// Encodes `i64` values via order-preserving `x ^ (1 << 63)` + DP-learned bins + 4-way packing.
-#[must_use]
-pub fn encode_i64_learned(vals: &[i64], block_size: usize) -> EncodedBinned {
-    let n = vals.len();
-    if n == 0 {
-        return EncodedBinned {
-            bin_ids: Vec::new(),
-            raw_lane_offsets: Vec::new(),
-            raw_bits: Vec::new(),
-            tz: 0,
-            lowers: vec![0],
-            ebits: vec![0],
-            max_ebits: 0,
-            pow2_table: false,
-        };
-    }
-    let mut global_min = u64::MAX;
-    let mut global_max = 0u64;
-    for &x in vals {
-        let q = (x as u64) ^ (1u64 << 63);
-        global_min = global_min.min(q);
-        global_max = global_max.max(q);
-    }
-    let sample_cap = 16_384usize.min(n);
-    let step = (n / sample_cap).max(1);
-    let mut sample = Vec::with_capacity(sample_cap + 1);
-    let mut i = 0;
-    while i < n {
-        sample.push((vals[i] as u64) ^ (1u64 << 63));
-        i += step;
-    }
-    let (lowers, ebits) = learn_bins_dp(&mut sample, n, global_min, global_max);
-    let max_ebits = ebits.iter().copied().max().unwrap_or(0);
-    let (bin_ids, raw_lane_offsets, raw_bits) =
-        pack_4way_streaming(n, &lowers, &ebits, block_size, |start, dst| {
-            let blen = dst.len();
-            for (d, &x) in dst.iter_mut().zip(&vals[start..start + blen]) {
-                *d = (x as u64) ^ (1u64 << 63);
-            }
-        });
-    EncodedBinned {
-        bin_ids,
-        raw_lane_offsets,
-        raw_bits,
-        tz: 0,
-        lowers,
-        ebits,
-        max_ebits,
-        pow2_table: false,
-    }
-}
-
-/// Encodes non-negative `u64` values via the implicit `Pow2` bin table (`0, 1, 2..3, 4..7, ...`).
-#[must_use]
-pub fn encode_u64_pow2(vals: &[u64], block_size: usize) -> EncodedBinned {
-    let (bin_ids, raw_lane_offsets, raw_bits, max_ebits) = encode_pow2_u64(vals, block_size);
-    EncodedBinned {
-        bin_ids,
-        raw_lane_offsets,
-        raw_bits,
-        tz: 0,
-        lowers: Vec::new(),
-        ebits: Vec::new(),
-        max_ebits,
-        pow2_table: true,
-    }
-}
-
 /// Computes the Shannon entropy of a 256-symbol histogram in total bits across `sample_len` symbols.
 #[must_use]
 pub fn shannon_entropy_bits(counts: &[u64; 256], sample_len: usize) -> f64 {
@@ -345,7 +107,40 @@ pub fn shannon_entropy_bits(counts: &[u64; 256], sample_len: usize) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+
     use super::*;
+
+    #[test]
+    fn learned_columns_preserve_empty_metadata() {
+        for enc in [
+            encode_u64_learned(&[], 0),
+            encode_i64_learned(&[], 0),
+            encode_f32_learned(&[], 0),
+            encode_f64_learned(&[], 0),
+        ] {
+            assert!(
+                enc.bin_ids.is_empty()
+                    && enc.raw_bits.is_empty()
+                    && enc.raw_lane_offsets.is_empty()
+            );
+            assert_eq!(enc.lowers, [0]);
+            assert_eq!(enc.ebits, [0]);
+            assert_eq!((enc.max_ebits, enc.tz, enc.pow2_table), (0, 0, false));
+        }
+    }
+
+    #[test]
+    fn learned_sampling_keeps_the_floor_stride() {
+        // A stride of one includes the odd rows, even just above the sample target.
+        let mut values: Vec<_> = (0..16_385u64)
+            .map(|i| if i % 2 == 0 { 0 } else { 17 })
+            .collect();
+        let enc = encode_u64_learned(&values, 127);
+        let n = values.len();
+        let bins = learn_bins_dp(&mut values, n, 0, 17);
+        assert_eq!((enc.lowers, enc.ebits), bins);
+    }
 
     fn decode_all_u64(enc: &EncodedBinned, block_size: usize) -> Vec<u64> {
         let luts = if enc.pow2_table {
