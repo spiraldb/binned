@@ -86,7 +86,7 @@ unsafe fn pack_pair(
     }
 }
 
-/// Caller upholds `try_pack_pow2_narrow`'s safety contract.
+/// Caller upholds `try_pack_pow2`'s safety contract.
 #[inline(always)]
 unsafe fn pack_pow2_narrow(vals: &[u64], syms: &mut [u8], lanes: [*mut u8; 4]) -> [usize; 4] {
     // SAFETY: Every vector load covers eight values in the current block;

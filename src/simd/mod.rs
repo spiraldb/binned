@@ -59,8 +59,9 @@ fn has_avx2() -> bool {
 ///
 /// # Safety
 ///
-/// `max_ebits` bounds every value's remainder width. Each lane needs capacity for
-/// `ceil(vals.len() / 4) * max_ebits` bits plus 16 bytes of trailing slack.
+/// `max_ebits` bounds every remainder width and `syms.len() == vals.len()`.
+/// Each lane has space for `vals.len() / 4 + vals.len() % 4` remainders at that
+/// width, plus 16 bytes of trailing slack.
 #[inline]
 pub(crate) unsafe fn try_pack_pow2(
     vals: &[u64],
@@ -68,8 +69,11 @@ pub(crate) unsafe fn try_pack_pow2(
     max_ebits: u8,
     lanes: [&mut [u8]; 4],
 ) -> Option<[usize; 4]> {
+    if max_ebits > 28 {
+        return None;
+    }
     #[cfg(all(target_arch = "x86_64", not(miri)))]
-    if max_ebits <= 28 && vals.len() >= 8 && has_avx2() {
+    if vals.len() >= 8 && has_avx2() {
         #[cfg(target_feature = "avx512cd")]
         let has_cd = true;
         #[cfg(all(not(target_feature = "avx512cd"), feature = "std"))]
@@ -84,7 +88,34 @@ pub(crate) unsafe fn try_pack_pow2(
         // SAFETY: AVX2 was checked. Caller guarantees lane capacity.
         return Some(unsafe { pow2::pack_avx2(vals, syms, lanes) });
     }
-    let _ = (vals, syms, max_ebits, lanes);
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little",
+        not(miri)
+    ))]
+    if vals.len() >= 64 {
+        let lanes = lanes.map(<[u8]>::as_mut_ptr);
+        let has_sve = {
+            #[cfg(feature = "std")]
+            {
+                std::arch::is_aarch64_feature_detected!("sve")
+            }
+            #[cfg(not(feature = "std"))]
+            {
+                cfg!(target_feature = "sve")
+            }
+        };
+        // SAFETY: Feature checks passed and the caller upholds the buffer bounds.
+        return Some(unsafe {
+            if has_sve {
+                arm_encode::pack_sve(vals, syms, lanes)
+            } else {
+                arm_encode::pack_neon(vals, syms, lanes)
+            }
+        });
+    }
+    let _ = (vals, syms, lanes);
     None
 }
 
@@ -248,46 +279,27 @@ pub(crate) unsafe fn try_unpack_4way_f64(
     }
 }
 
-/// Packs narrow `Pow2` blocks with ARM SIMD when available.
-///
-/// # Safety
-/// Every value is less than 2^29. `syms` has room for all values and the four
-/// disjoint lanes each have room for their packed bits plus 16 bytes of slack.
-#[inline]
-pub(crate) unsafe fn try_pack_pow2_narrow(
-    vals: &[u64],
-    syms: &mut [u8],
-    lanes: [*mut u8; 4],
-) -> Option<[usize; 4]> {
-    #[cfg(all(
-        target_arch = "aarch64",
-        target_feature = "neon",
-        target_endian = "little",
-        not(miri)
-    ))]
-    {
-        let has_sve = {
-            #[cfg(feature = "std")]
-            {
-                std::arch::is_aarch64_feature_detected!("sve")
-            }
-            #[cfg(not(feature = "std"))]
-            {
-                cfg!(target_feature = "sve")
-            }
-        };
-        // SAFETY: Feature checks passed and the caller upholds the buffer bounds.
-        return Some(unsafe {
-            if has_sve {
-                arm_encode::pack_sve(vals, syms, lanes)
-            } else {
-                arm_encode::pack_neon(vals, syms, lanes)
-            }
-        });
-    }
-    #[allow(unreachable_code)]
-    {
-        let _ = (vals, syms, lanes);
-        None
+#[cfg(test)]
+mod tests {
+    use super::try_pack_pow2;
+
+    #[test]
+    fn scalar_fallback_leaves_buffers_untouched() {
+        for (len, width) in [(7, 28), (64, 29)] {
+            let mut ids = [0xff; 64];
+            let mut lanes = [[0xaa; 80]; 4];
+            // SAFETY: All values have zero width and the buffers also fit the given bound.
+            let packed = unsafe {
+                try_pack_pow2(
+                    &[0; 64][..len],
+                    &mut ids[..len],
+                    width,
+                    lanes.each_mut().map(<[u8; 80]>::as_mut_slice),
+                )
+            };
+            assert_eq!(packed, None);
+            assert_eq!(ids, [0xff; 64]);
+            assert_eq!(lanes, [[0xaa; 80]; 4]);
+        }
     }
 }

@@ -44,33 +44,6 @@ pub const fn pow2_sym(v: u64) -> u8 {
 /// Returns `(bin_ids, raw_lane_offsets, raw_bits, max_ebits)`.
 #[must_use]
 pub fn encode_pow2_u64(vals: &[u64], block_size: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>, u8) {
-    if cfg!(all(
-        target_arch = "aarch64",
-        target_feature = "neon",
-        target_endian = "little",
-        not(miri)
-    )) && block_size >= 64
-    {
-        encode_pow2_impl::<true>(vals, block_size)
-    } else {
-        encode_pow2_impl::<false>(vals, block_size)
-    }
-}
-
-// Select once per column so small blocks do not pay for SIMD dispatch.
-// Keep the original encoder inlined on non-ARM targets.
-#[cfg_attr(not(target_arch = "aarch64"), inline(always))]
-#[cfg_attr(
-    not(target_arch = "aarch64"),
-    expect(
-        clippy::inline_always,
-        reason = "preserve non-ARM encoder code generation"
-    )
-)]
-fn encode_pow2_impl<const ARM_SIMD: bool>(
-    vals: &[u64],
-    block_size: usize,
-) -> (Vec<u8>, Vec<u8>, Vec<u8>, u8) {
     let n = vals.len();
     if n == 0 {
         return (Vec::new(), Vec::new(), Vec::new(), 0);
@@ -99,7 +72,7 @@ fn encode_pow2_impl<const ARM_SIMD: bool>(
         let (mut bo0, mut bo1, mut bo2, mut bo3) = (0usize, 0usize, 0usize, 0usize);
         let quads = blen / 4;
         // SAFETY: The global OR bounds every remainder width; scratch lanes include 16B slack.
-        let simd_bits = unsafe {
+        let packed = unsafe {
             crate::simd::try_pack_pow2(block_vals, block_syms, max_ebits, [l0, l1, l2, l3])
         };
         let (p0, p1, p2, p3) = (
@@ -109,13 +82,6 @@ fn encode_pow2_impl<const ARM_SIMD: bool>(
             l3.as_mut_ptr(),
         );
 
-        let packed = if ARM_SIMD && max_ebits <= 28 && blen >= 64 {
-            // SAFETY: Values fit in 29 bits, symbols cover the block, and each
-            // lane scratch buffer has room for its packed bits plus 16B slack.
-            unsafe { crate::simd::try_pack_pow2_narrow(block_vals, block_syms, [p0, p1, p2, p3]) }
-        } else {
-            simd_bits
-        };
         if let Some(offsets) = packed {
             [bo0, bo1, bo2, bo3] = offsets;
         } else if max_ebits <= 28 {
