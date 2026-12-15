@@ -3,7 +3,7 @@
 
 //! 4-way interleaved branchless `raw_bits` packing and unpacking.
 
-mod decode;
+pub(crate) mod decode;
 mod scalar;
 mod writer;
 

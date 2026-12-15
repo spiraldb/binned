@@ -3,8 +3,6 @@
 
 //! Lookup tables, lane offsets and typed block decoders.
 
-use alloc::vec;
-
 use crate::float::ordered_quant_to_f64;
 use crate::float::ordered_to_f64_tz0;
 
@@ -44,40 +42,102 @@ impl DecodeLuts {
 #[must_use]
 pub fn read_lane_offsets(raw_lane_offsets: &[u8], block_idx: usize) -> [usize; 4] {
     let base = block_idx * 16;
-    [
-        u32::from_le_bytes([
-            raw_lane_offsets[base],
-            raw_lane_offsets[base + 1],
-            raw_lane_offsets[base + 2],
-            raw_lane_offsets[base + 3],
-        ]) as usize,
-        u32::from_le_bytes([
-            raw_lane_offsets[base + 4],
-            raw_lane_offsets[base + 5],
-            raw_lane_offsets[base + 6],
-            raw_lane_offsets[base + 7],
-        ]) as usize,
-        u32::from_le_bytes([
-            raw_lane_offsets[base + 8],
-            raw_lane_offsets[base + 9],
-            raw_lane_offsets[base + 10],
-            raw_lane_offsets[base + 11],
-        ]) as usize,
-        u32::from_le_bytes([
-            raw_lane_offsets[base + 12],
-            raw_lane_offsets[base + 13],
-            raw_lane_offsets[base + 14],
-            raw_lane_offsets[base + 15],
-        ]) as usize,
-    ]
+    let offsets = &raw_lane_offsets[base..base + 16];
+    core::array::from_fn(|lane| {
+        let i = lane * 4;
+        u32::from_le_bytes([offsets[i], offsets[i + 1], offsets[i + 2], offsets[i + 3]]) as usize
+    })
+}
+
+// An unaligned field can start seven bits into the first byte.
+pub(crate) const MAX_SINGLE_WORD_BITS: u8 = 64 - 7;
+
+/// Read the four interleaved lanes, leaving mask selection and conversion to the caller.
+///
+/// # Safety
+///
+/// Same buffer and width requirements as [`unpack_block_4way_u64`], with nonzero `max_ebits`.
+#[inline(always)]
+#[expect(
+    clippy::inline_always,
+    reason = "specialize the loop for the caller's CPU features"
+)]
+pub(crate) unsafe fn unpack_lanes<T>(
+    syms: &[u8],
+    lane_byte_offs: [usize; 4],
+    raw_bits: &[u8],
+    widths: &[u8; 256],
+    max_ebits: u8,
+    dst: &mut [T],
+    decode: impl Fn(usize, u64) -> T,
+) {
+    let mut bits = lane_byte_offs.map(|offset| offset * 8);
+    let mut read = |s: u8, lane: usize| {
+        let i = usize::from(s);
+        let bit = bits[lane];
+        bits[lane] += usize::from(widths[i]);
+        // SAFETY: The caller guarantees valid cursors and 16 bytes of padding.
+        let word = unsafe {
+            let ptr = raw_bits.as_ptr().add(bit >> 3);
+            if max_ebits <= MAX_SINGLE_WORD_BITS {
+                ptr.cast::<u64>().read_unaligned() >> (bit & 7)
+            } else {
+                (ptr.cast::<u128>().read_unaligned() >> (bit & 7)) as u64
+            }
+        };
+        decode(i, word)
+    };
+    let (quads, tail) = syms.as_chunks::<4>();
+    let (out, rest) = dst.as_chunks_mut::<4>();
+    for (symbols, values) in quads.iter().zip(out) {
+        for lane in 0..4 {
+            values[lane] = read(symbols[lane], lane);
+        }
+    }
+    // The packer appends the last one to three rows to lane zero.
+    for (&s, value) in tail.iter().zip(rest) {
+        *value = read(s, 0);
+    }
+}
+
+#[inline]
+unsafe fn unpack_scalar<T>(
+    syms: &[u8],
+    lane_byte_offs: [usize; 4],
+    raw_bits: &[u8],
+    luts: &DecodeLuts,
+    max_ebits: u8,
+    dst: &mut [T],
+    convert: impl Fn(u64) -> T,
+) {
+    if max_ebits == 0 {
+        for (value, &s) in dst.iter_mut().zip(syms) {
+            *value = convert(luts.lo[usize::from(s)]);
+        }
+        return;
+    }
+    // SAFETY: The public unpacker guarantees the lane bounds and padding.
+    unsafe {
+        unpack_lanes(
+            syms,
+            lane_byte_offs,
+            raw_bits,
+            &luts.eb,
+            max_ebits,
+            dst,
+            |i, word| convert(luts.lo[i].wrapping_add(word & luts.mask[i])),
+        );
+    }
 }
 
 /// Unpacks one 4-way interleaved block of `syms` into `dst_ordered` (`u64` ordered values).
 ///
 /// # Safety
 ///
-/// When `max_ebits > 0`, `raw_bits` must have at least 16 bytes of trailing slack past the end of
-/// all 4 lanes for this block, and `dst_ordered.len() == syms.len()`.
+/// The destination must have one element per symbol. Each symbol's bit width must
+/// be at most `max_ebits <= 64`. For nonzero `max_ebits`, the offsets must address
+/// the four encoded lanes in `raw_bits`, with 16 readable bytes after the last
+/// lane. The bit positions, including the starting offsets, must fit in `usize`.
 pub unsafe fn unpack_block_4way_u64(
     syms: &[u8],
     lane_byte_offs: [usize; 4],
@@ -86,8 +146,7 @@ pub unsafe fn unpack_block_4way_u64(
     max_ebits: u8,
     dst_ordered: &mut [u64],
 ) {
-    let blen = syms.len();
-    debug_assert_eq!(dst_ordered.len(), blen);
+    debug_assert_eq!(dst_ordered.len(), syms.len());
     // SAFETY: Caller upholds `unpack_block_4way_u64` preconditions.
     if unsafe {
         crate::simd::try_unpack_4way_u64(
@@ -101,112 +160,21 @@ pub unsafe fn unpack_block_4way_u64(
     } {
         return;
     }
-    if max_ebits == 0 {
-        for (dst, &s) in dst_ordered.iter_mut().zip(syms.iter()) {
-            *dst = luts.lo[usize::from(s)];
-        }
-        return;
-    }
-    let raw_ptr = raw_bits.as_ptr();
-    let (mut bo0, mut bo1, mut bo2, mut bo3) = (
-        lane_byte_offs[0] * 8,
-        lane_byte_offs[1] * 8,
-        lane_byte_offs[2] * 8,
-        lane_byte_offs[3] * 8,
-    );
-    let quads = blen / 4;
-    if max_ebits <= 57 {
-        // SAFETY: Caller guarantees `raw_bits` has >= 16 bytes trailing slack and `dst_ordered.len() == blen`.
-        unsafe {
-            for q in 0..quads {
-                let base = q * 4;
-                let s0 = usize::from(*syms.get_unchecked(base));
-                let s1 = usize::from(*syms.get_unchecked(base + 1));
-                let s2 = usize::from(*syms.get_unchecked(base + 2));
-                let s3 = usize::from(*syms.get_unchecked(base + 3));
-                let w0 = raw_ptr.add(bo0 >> 3).cast::<u64>().read_unaligned();
-                let w1 = raw_ptr.add(bo1 >> 3).cast::<u64>().read_unaligned();
-                let w2 = raw_ptr.add(bo2 >> 3).cast::<u64>().read_unaligned();
-                let w3 = raw_ptr.add(bo3 >> 3).cast::<u64>().read_unaligned();
-                *dst_ordered.get_unchecked_mut(base) = luts
-                    .lo
-                    .get_unchecked(s0)
-                    .wrapping_add((w0 >> (bo0 & 7)) & *luts.mask.get_unchecked(s0));
-                *dst_ordered.get_unchecked_mut(base + 1) = luts
-                    .lo
-                    .get_unchecked(s1)
-                    .wrapping_add((w1 >> (bo1 & 7)) & *luts.mask.get_unchecked(s1));
-                *dst_ordered.get_unchecked_mut(base + 2) = luts
-                    .lo
-                    .get_unchecked(s2)
-                    .wrapping_add((w2 >> (bo2 & 7)) & *luts.mask.get_unchecked(s2));
-                *dst_ordered.get_unchecked_mut(base + 3) = luts
-                    .lo
-                    .get_unchecked(s3)
-                    .wrapping_add((w3 >> (bo3 & 7)) & *luts.mask.get_unchecked(s3));
-                bo0 += usize::from(*luts.eb.get_unchecked(s0));
-                bo1 += usize::from(*luts.eb.get_unchecked(s1));
-                bo2 += usize::from(*luts.eb.get_unchecked(s2));
-                bo3 += usize::from(*luts.eb.get_unchecked(s3));
-            }
-            for i in (quads * 4)..blen {
-                let s = usize::from(*syms.get_unchecked(i));
-                let w = raw_ptr.add(bo0 >> 3).cast::<u64>().read_unaligned();
-                *dst_ordered.get_unchecked_mut(i) = luts
-                    .lo
-                    .get_unchecked(s)
-                    .wrapping_add((w >> (bo0 & 7)) & *luts.mask.get_unchecked(s));
-                bo0 += usize::from(*luts.eb.get_unchecked(s));
-            }
-        }
-    } else {
-        // SAFETY: Caller guarantees `raw_bits` has >= 16 bytes trailing slack for u128 unaligned reads.
-        unsafe {
-            for q in 0..quads {
-                let base = q * 4;
-                let s0 = usize::from(*syms.get_unchecked(base));
-                let s1 = usize::from(*syms.get_unchecked(base + 1));
-                let s2 = usize::from(*syms.get_unchecked(base + 2));
-                let s3 = usize::from(*syms.get_unchecked(base + 3));
-                let w0 = raw_ptr.add(bo0 >> 3).cast::<u128>().read_unaligned();
-                let w1 = raw_ptr.add(bo1 >> 3).cast::<u128>().read_unaligned();
-                let w2 = raw_ptr.add(bo2 >> 3).cast::<u128>().read_unaligned();
-                let w3 = raw_ptr.add(bo3 >> 3).cast::<u128>().read_unaligned();
-                *dst_ordered.get_unchecked_mut(base) = luts
-                    .lo
-                    .get_unchecked(s0)
-                    .wrapping_add(((w0 >> (bo0 & 7)) as u64) & *luts.mask.get_unchecked(s0));
-                *dst_ordered.get_unchecked_mut(base + 1) = luts
-                    .lo
-                    .get_unchecked(s1)
-                    .wrapping_add(((w1 >> (bo1 & 7)) as u64) & *luts.mask.get_unchecked(s1));
-                *dst_ordered.get_unchecked_mut(base + 2) = luts
-                    .lo
-                    .get_unchecked(s2)
-                    .wrapping_add(((w2 >> (bo2 & 7)) as u64) & *luts.mask.get_unchecked(s2));
-                *dst_ordered.get_unchecked_mut(base + 3) = luts
-                    .lo
-                    .get_unchecked(s3)
-                    .wrapping_add(((w3 >> (bo3 & 7)) as u64) & *luts.mask.get_unchecked(s3));
-                bo0 += usize::from(*luts.eb.get_unchecked(s0));
-                bo1 += usize::from(*luts.eb.get_unchecked(s1));
-                bo2 += usize::from(*luts.eb.get_unchecked(s2));
-                bo3 += usize::from(*luts.eb.get_unchecked(s3));
-            }
-            for i in (quads * 4)..blen {
-                let s = usize::from(*syms.get_unchecked(i));
-                let w = raw_ptr.add(bo0 >> 3).cast::<u128>().read_unaligned();
-                *dst_ordered.get_unchecked_mut(i) = luts
-                    .lo
-                    .get_unchecked(s)
-                    .wrapping_add(((w >> (bo0 & 7)) as u64) & *luts.mask.get_unchecked(s));
-                bo0 += usize::from(*luts.eb.get_unchecked(s));
-            }
-        }
+    // SAFETY: The same lane and output bounds apply to the scalar fallback.
+    unsafe {
+        unpack_scalar(
+            syms,
+            lane_byte_offs,
+            raw_bits,
+            luts,
+            max_ebits,
+            dst_ordered,
+            core::convert::identity,
+        );
     }
 }
 
-/// Fused 4-way branchless block unpack directly into `f64`.
+/// Decode a four-lane block directly into `f64` values.
 ///
 /// # Safety
 ///
@@ -220,157 +188,36 @@ pub unsafe fn unpack_block_4way_f64(
     tz: u8,
     dst: &mut [f64],
 ) {
-    let blen = syms.len();
-    debug_assert_eq!(dst.len(), blen);
+    debug_assert_eq!(dst.len(), syms.len());
     // SAFETY: Caller upholds `unpack_block_4way_f64` preconditions.
     if unsafe {
         crate::simd::try_unpack_4way_f64(syms, lane_byte_offs, raw_bits, luts, max_ebits, tz, dst)
     } {
         return;
     }
-    let width_mask = u64::MAX >> tz;
-    let top_bit = 1u64 << (63 - tz);
-    if max_ebits == 0 {
+    // SAFETY: The same lane and output bounds apply to the scalar fallback.
+    unsafe {
         if tz == 0 {
-            for (d, &s) in dst.iter_mut().zip(syms.iter()) {
-                *d = ordered_to_f64_tz0(luts.lo[usize::from(s)]);
-            }
-        } else {
-            for (d, &s) in dst.iter_mut().zip(syms.iter()) {
-                *d = ordered_quant_to_f64(luts.lo[usize::from(s)], tz, width_mask, top_bit);
-            }
-        }
-        return;
-    }
-    let raw_ptr = raw_bits.as_ptr();
-    let (mut bo0, mut bo1, mut bo2, mut bo3) = (
-        lane_byte_offs[0] * 8,
-        lane_byte_offs[1] * 8,
-        lane_byte_offs[2] * 8,
-        lane_byte_offs[3] * 8,
-    );
-    let quads = blen / 4;
-    if tz == 0 && max_ebits <= 57 {
-        // SAFETY: Caller guarantees `raw_bits` has >= 16 bytes trailing slack.
-        unsafe {
-            for q in 0..quads {
-                let base = q * 4;
-                let s0 = usize::from(*syms.get_unchecked(base));
-                let s1 = usize::from(*syms.get_unchecked(base + 1));
-                let s2 = usize::from(*syms.get_unchecked(base + 2));
-                let s3 = usize::from(*syms.get_unchecked(base + 3));
-                let w0 = raw_ptr.add(bo0 >> 3).cast::<u64>().read_unaligned();
-                let w1 = raw_ptr.add(bo1 >> 3).cast::<u64>().read_unaligned();
-                let w2 = raw_ptr.add(bo2 >> 3).cast::<u64>().read_unaligned();
-                let w3 = raw_ptr.add(bo3 >> 3).cast::<u64>().read_unaligned();
-                let u0 = luts
-                    .lo
-                    .get_unchecked(s0)
-                    .wrapping_add((w0 >> (bo0 & 7)) & *luts.mask.get_unchecked(s0));
-                let u1 = luts
-                    .lo
-                    .get_unchecked(s1)
-                    .wrapping_add((w1 >> (bo1 & 7)) & *luts.mask.get_unchecked(s1));
-                let u2 = luts
-                    .lo
-                    .get_unchecked(s2)
-                    .wrapping_add((w2 >> (bo2 & 7)) & *luts.mask.get_unchecked(s2));
-                let u3 = luts
-                    .lo
-                    .get_unchecked(s3)
-                    .wrapping_add((w3 >> (bo3 & 7)) & *luts.mask.get_unchecked(s3));
-                bo0 += usize::from(*luts.eb.get_unchecked(s0));
-                bo1 += usize::from(*luts.eb.get_unchecked(s1));
-                bo2 += usize::from(*luts.eb.get_unchecked(s2));
-                bo3 += usize::from(*luts.eb.get_unchecked(s3));
-                *dst.get_unchecked_mut(base) = ordered_to_f64_tz0(u0);
-                *dst.get_unchecked_mut(base + 1) = ordered_to_f64_tz0(u1);
-                *dst.get_unchecked_mut(base + 2) = ordered_to_f64_tz0(u2);
-                *dst.get_unchecked_mut(base + 3) = ordered_to_f64_tz0(u3);
-            }
-            for i in (quads * 4)..blen {
-                let s = usize::from(*syms.get_unchecked(i));
-                let w = raw_ptr.add(bo0 >> 3).cast::<u64>().read_unaligned();
-                let u = luts
-                    .lo
-                    .get_unchecked(s)
-                    .wrapping_add((w >> (bo0 & 7)) & *luts.mask.get_unchecked(s));
-                bo0 += usize::from(*luts.eb.get_unchecked(s));
-                *dst.get_unchecked_mut(i) = ordered_to_f64_tz0(u);
-            }
-        }
-    } else if max_ebits <= 57 {
-        // SAFETY: Caller guarantees `raw_bits` has >= 16 bytes trailing slack.
-        unsafe {
-            for q in 0..quads {
-                let base = q * 4;
-                let s0 = usize::from(*syms.get_unchecked(base));
-                let s1 = usize::from(*syms.get_unchecked(base + 1));
-                let s2 = usize::from(*syms.get_unchecked(base + 2));
-                let s3 = usize::from(*syms.get_unchecked(base + 3));
-                let w0 = raw_ptr.add(bo0 >> 3).cast::<u64>().read_unaligned();
-                let w1 = raw_ptr.add(bo1 >> 3).cast::<u64>().read_unaligned();
-                let w2 = raw_ptr.add(bo2 >> 3).cast::<u64>().read_unaligned();
-                let w3 = raw_ptr.add(bo3 >> 3).cast::<u64>().read_unaligned();
-                let u0 = luts
-                    .lo
-                    .get_unchecked(s0)
-                    .wrapping_add((w0 >> (bo0 & 7)) & *luts.mask.get_unchecked(s0));
-                let u1 = luts
-                    .lo
-                    .get_unchecked(s1)
-                    .wrapping_add((w1 >> (bo1 & 7)) & *luts.mask.get_unchecked(s1));
-                let u2 = luts
-                    .lo
-                    .get_unchecked(s2)
-                    .wrapping_add((w2 >> (bo2 & 7)) & *luts.mask.get_unchecked(s2));
-                let u3 = luts
-                    .lo
-                    .get_unchecked(s3)
-                    .wrapping_add((w3 >> (bo3 & 7)) & *luts.mask.get_unchecked(s3));
-                bo0 += usize::from(*luts.eb.get_unchecked(s0));
-                bo1 += usize::from(*luts.eb.get_unchecked(s1));
-                bo2 += usize::from(*luts.eb.get_unchecked(s2));
-                bo3 += usize::from(*luts.eb.get_unchecked(s3));
-                *dst.get_unchecked_mut(base) = ordered_quant_to_f64(u0, tz, width_mask, top_bit);
-                *dst.get_unchecked_mut(base + 1) =
-                    ordered_quant_to_f64(u1, tz, width_mask, top_bit);
-                *dst.get_unchecked_mut(base + 2) =
-                    ordered_quant_to_f64(u2, tz, width_mask, top_bit);
-                *dst.get_unchecked_mut(base + 3) =
-                    ordered_quant_to_f64(u3, tz, width_mask, top_bit);
-            }
-            for i in (quads * 4)..blen {
-                let s = usize::from(*syms.get_unchecked(i));
-                let w = raw_ptr.add(bo0 >> 3).cast::<u64>().read_unaligned();
-                let u = luts
-                    .lo
-                    .get_unchecked(s)
-                    .wrapping_add((w >> (bo0 & 7)) & *luts.mask.get_unchecked(s));
-                bo0 += usize::from(*luts.eb.get_unchecked(s));
-                *dst.get_unchecked_mut(i) = ordered_quant_to_f64(u, tz, width_mask, top_bit);
-            }
-        }
-    } else {
-        let mut scratch = vec![0u64; blen];
-        // SAFETY: Same preconditions as caller.
-        unsafe {
-            unpack_block_4way_u64(
+            unpack_scalar(
                 syms,
                 lane_byte_offs,
                 raw_bits,
                 luts,
                 max_ebits,
-                &mut scratch,
+                dst,
+                ordered_to_f64_tz0,
             );
-        }
-        for (d, &q) in dst.iter_mut().zip(&scratch) {
-            *d = ordered_quant_to_f64(q, tz, width_mask, top_bit);
+        } else {
+            let width_mask = u64::MAX >> tz;
+            let top_bit = 1u64 << (63 - tz);
+            unpack_scalar(syms, lane_byte_offs, raw_bits, luts, max_ebits, dst, |q| {
+                ordered_quant_to_f64(q, tz, width_mask, top_bit)
+            });
         }
     }
 }
 
-/// Fused 4-way branchless block unpack directly into `i64` (unbiasing `^ (1 << 63)` in registers).
+/// Decode a four-lane block directly into `i64` values, undoing the sign-bit bias.
 ///
 /// # Safety
 ///
@@ -383,102 +230,63 @@ pub unsafe fn unpack_block_4way_i64(
     max_ebits: u8,
     dst: &mut [i64],
 ) {
-    let blen = syms.len();
-    debug_assert_eq!(dst.len(), blen);
+    debug_assert_eq!(dst.len(), syms.len());
     // SAFETY: Caller upholds `unpack_block_4way_i64` preconditions.
     if unsafe {
         crate::simd::try_unpack_4way_i64(syms, lane_byte_offs, raw_bits, luts, max_ebits, dst)
     } {
         return;
     }
-    if max_ebits == 0 {
-        for (d, &s) in dst.iter_mut().zip(syms.iter()) {
-            *d = (luts.lo[usize::from(s)] ^ (1u64 << 63)) as i64;
-        }
-        return;
-    }
-    let raw_ptr = raw_bits.as_ptr();
-    let (mut bo0, mut bo1, mut bo2, mut bo3) = (
-        lane_byte_offs[0] * 8,
-        lane_byte_offs[1] * 8,
-        lane_byte_offs[2] * 8,
-        lane_byte_offs[3] * 8,
-    );
-    let quads = blen / 4;
-    if max_ebits <= 57 {
-        // SAFETY: Caller guarantees `raw_bits` has >= 16 bytes trailing slack.
-        unsafe {
-            for q in 0..quads {
-                let base = q * 4;
-                let s0 = usize::from(*syms.get_unchecked(base));
-                let s1 = usize::from(*syms.get_unchecked(base + 1));
-                let s2 = usize::from(*syms.get_unchecked(base + 2));
-                let s3 = usize::from(*syms.get_unchecked(base + 3));
-                let w0 = raw_ptr.add(bo0 >> 3).cast::<u64>().read_unaligned();
-                let w1 = raw_ptr.add(bo1 >> 3).cast::<u64>().read_unaligned();
-                let w2 = raw_ptr.add(bo2 >> 3).cast::<u64>().read_unaligned();
-                let w3 = raw_ptr.add(bo3 >> 3).cast::<u64>().read_unaligned();
-                let u0 = luts
-                    .lo
-                    .get_unchecked(s0)
-                    .wrapping_add((w0 >> (bo0 & 7)) & *luts.mask.get_unchecked(s0));
-                let u1 = luts
-                    .lo
-                    .get_unchecked(s1)
-                    .wrapping_add((w1 >> (bo1 & 7)) & *luts.mask.get_unchecked(s1));
-                let u2 = luts
-                    .lo
-                    .get_unchecked(s2)
-                    .wrapping_add((w2 >> (bo2 & 7)) & *luts.mask.get_unchecked(s2));
-                let u3 = luts
-                    .lo
-                    .get_unchecked(s3)
-                    .wrapping_add((w3 >> (bo3 & 7)) & *luts.mask.get_unchecked(s3));
-                bo0 += usize::from(*luts.eb.get_unchecked(s0));
-                bo1 += usize::from(*luts.eb.get_unchecked(s1));
-                bo2 += usize::from(*luts.eb.get_unchecked(s2));
-                bo3 += usize::from(*luts.eb.get_unchecked(s3));
-                *dst.get_unchecked_mut(base) = (u0 ^ (1u64 << 63)) as i64;
-                *dst.get_unchecked_mut(base + 1) = (u1 ^ (1u64 << 63)) as i64;
-                *dst.get_unchecked_mut(base + 2) = (u2 ^ (1u64 << 63)) as i64;
-                *dst.get_unchecked_mut(base + 3) = (u3 ^ (1u64 << 63)) as i64;
-            }
-            for i in (quads * 4)..blen {
-                let s = usize::from(*syms.get_unchecked(i));
-                let w = raw_ptr.add(bo0 >> 3).cast::<u64>().read_unaligned();
-                let u = luts
-                    .lo
-                    .get_unchecked(s)
-                    .wrapping_add((w >> (bo0 & 7)) & *luts.mask.get_unchecked(s));
-                bo0 += usize::from(*luts.eb.get_unchecked(s));
-                *dst.get_unchecked_mut(i) = (u ^ (1u64 << 63)) as i64;
-            }
-        }
-    } else {
-        let mut scratch = vec![0u64; blen];
-        // SAFETY: Same preconditions as caller.
-        unsafe {
-            unpack_block_4way_u64(
-                syms,
-                lane_byte_offs,
-                raw_bits,
-                luts,
-                max_ebits,
-                &mut scratch,
-            );
-        }
-        for (d, &u) in dst.iter_mut().zip(&scratch) {
-            *d = (u ^ (1u64 << 63)) as i64;
-        }
+    // SAFETY: The same lane and output bounds apply to the scalar fallback.
+    unsafe {
+        unpack_scalar(syms, lane_byte_offs, raw_bits, luts, max_ebits, dst, |u| {
+            (u ^ (1 << 63)) as i64
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
     use alloc::vec::Vec;
 
     use super::*;
     use crate::pack::pack_4way_from_ordered;
+
+    #[test]
+    fn shifted_floats_match_scalar_at_the_word_boundary() {
+        for width in [57, 58, 63] {
+            let tz = 64 - width;
+            let mask = u64::MAX >> tz;
+            let top = 1 << (width - 1);
+            let values = [0, mask, top, 1, mask - 1, top - 1, 17, 42, mask, top, 0];
+            let luts = DecodeLuts::from_slices(&[0], &[width]);
+            let (ids, offsets, raw) = pack_4way_from_ordered(&values, &[0], &[width], values.len());
+            let starts = read_lane_offsets(&offsets, 0);
+            let mut floats = vec![0.0; values.len()];
+            let mut scalar = vec![0; values.len()];
+            // SAFETY: The packer supplied valid, padded lanes. Both outputs have one slot per ID.
+            unsafe {
+                unpack_scalar(
+                    &ids,
+                    starts,
+                    &raw,
+                    &luts,
+                    width,
+                    &mut scalar,
+                    core::convert::identity,
+                );
+                unpack_block_4way_f64(&ids, starts, &raw, &luts, width, tz, &mut floats);
+            }
+            assert_eq!(scalar, values);
+            for (q, decoded) in values.into_iter().zip(floats) {
+                assert_eq!(
+                    decoded.to_bits(),
+                    ordered_quant_to_f64(q, tz, mask, top).to_bits()
+                );
+            }
+        }
+    }
 
     #[test]
     fn typed_decode_across_word_boundaries() {
