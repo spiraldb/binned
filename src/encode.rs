@@ -36,12 +36,7 @@ fn encode_learned<T: Copy>(
         }
         // Keep the floor stride, since rounding up changes the learned bins.
         let stride = (n / 16_384).max(1);
-        let mut sample = Vec::with_capacity(n.div_ceil(stride));
-        let mut i = 0;
-        while i < n {
-            sample.push(ordered(vals[i]));
-            i += stride;
-        }
+        let mut sample: Vec<_> = vals.iter().step_by(stride).copied().map(ordered).collect();
         learn_bins_dp(&mut sample, n, min, max)
     };
     let max_ebits = ebits.iter().copied().max().unwrap_or(0);
