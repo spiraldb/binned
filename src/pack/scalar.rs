@@ -63,25 +63,26 @@ fn classify(
         }
         return;
     }
-    // Interleave independent searches. Byte indices fit a batch in 128
-    // bits and keep every probe in bounds, including for a full table.
+    // Keep the 16 search cursors at native width until the final byte store.
+    // At most eight levels contribute bits. Masking the index makes the
+    // 256-entry bound visible to the compiler without a check per probe.
     let levels = usize::BITS - last_bin.leading_zeros();
     let (batches, tail) = values.as_chunks::<16>();
     let (out, rest) = ids.as_chunks_mut::<16>();
     for (batch, dst) in batches.iter().zip(out) {
-        let mut idx = [0u8; 16];
+        let mut idx = [0usize; 16];
         for level in (0..levels).rev() {
-            let step = 1u8 << level;
+            let step = 1usize << level;
             for k in 0..16 {
                 let next = idx[k] | step;
-                if lowers[usize::from(next)] <= batch[k] {
+                if lowers[next & 255] <= batch[k] {
                     idx[k] = next;
                 }
             }
         }
         for k in 0..16 {
             // u64::MAX can match the padding too.
-            dst[k] = idx[k].min(last_bin as u8);
+            dst[k] = idx[k].min(last_bin) as u8;
         }
     }
     for (&value, id) in tail.iter().zip(rest) {
