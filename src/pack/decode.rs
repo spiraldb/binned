@@ -328,7 +328,7 @@ mod tests {
                     _ => i.wrapping_mul(0x9e37_79b9_7f4a_7c15) & mask,
                 })
                 .collect();
-            for size in [1, 3, 4, 7, 16, 19, 32, 63, 8192] {
+            for size in [1, 3, 4, 7, 16, 19, 32, 63, 64, 127, 128, 129, 8192] {
                 let (ids, offsets, raw) = pack_4way_from_ordered(&values, &lowers, &widths, size);
                 for (b, (block, syms)) in values.chunks(size).zip(ids.chunks(size)).enumerate() {
                     let starts = read_lane_offsets(&offsets, b);

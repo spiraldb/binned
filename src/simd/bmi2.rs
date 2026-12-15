@@ -8,6 +8,32 @@ use core::arch::x86_64::_bzhi_u64;
 use crate::pack::DecodeLuts;
 use crate::pack::decode::unpack_lanes;
 
+/// Keep the wide float loop separate from the AVX paths to reduce register spills.
+/// Caller must check BMI2 and supply an unshifted block with valid padded lanes.
+#[inline(never)]
+#[target_feature(enable = "bmi2")]
+pub(super) unsafe fn unpack_wide_f64(
+    syms: &[u8],
+    lane_byte_offs: [usize; 4],
+    raw_bits: &[u8],
+    luts: &DecodeLuts,
+    dst: &mut [f64],
+) {
+    // SAFETY: The caller guarantees the lane bounds. The 64-bit upper bound
+    // selects wide loads for all remainders, including those spanning two words.
+    unsafe {
+        unpack(
+            syms,
+            lane_byte_offs,
+            raw_bits,
+            luts,
+            64,
+            dst,
+            |base, extra| crate::float::ordered_to_f64_tz0(base.wrapping_add(extra)),
+        );
+    }
+}
+
 /// Caller must check BMI2 and uphold the block unpacking preconditions.
 #[target_feature(enable = "bmi2")]
 pub(super) unsafe fn unpack<T>(

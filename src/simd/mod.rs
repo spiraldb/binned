@@ -217,6 +217,11 @@ pub(crate) unsafe fn try_unpack_4way_i64(
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
     {
+        // For short signed blocks the scalar reader can flip the sign bit
+        // per result more cheaply than NEON can bias all 256 table entries.
+        if syms.len() <= 128 {
+            return false;
+        }
         // SAFETY: Target has NEON and caller upholds unpack preconditions.
         unsafe {
             neon::unpack_block_4way_i64_neon(syms, lane_byte_offs, raw_bits, luts, max_ebits, dst);
@@ -249,15 +254,7 @@ pub(crate) unsafe fn try_unpack_4way_f64(
     if max_ebits > MAX_SINGLE_WORD_BITS && tz == 0 && has_bmi2() {
         // SAFETY: BMI2 was checked and the caller upholds the block bounds.
         unsafe {
-            bmi2::unpack(
-                syms,
-                lane_byte_offs,
-                raw_bits,
-                luts,
-                max_ebits,
-                dst,
-                |base, extra| crate::float::ordered_to_f64_tz0(base.wrapping_add(extra)),
-            );
+            bmi2::unpack_wide_f64(syms, lane_byte_offs, raw_bits, luts, dst);
         }
         return true;
     }
