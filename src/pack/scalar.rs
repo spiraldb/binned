@@ -63,26 +63,25 @@ fn classify(
         }
         return;
     }
-    // Keep the 16 search cursors at native width until the final byte store.
-    // At most eight levels contribute bits. Masking the index makes the
-    // 256-entry bound visible to the compiler without a check per probe.
+    // Interleave independent searches. Byte indices fit a batch in 128
+    // bits and keep every probe in bounds, including for a full table.
     let levels = usize::BITS - last_bin.leading_zeros();
     let (batches, tail) = values.as_chunks::<16>();
     let (out, rest) = ids.as_chunks_mut::<16>();
     for (batch, dst) in batches.iter().zip(out) {
-        let mut idx = [0usize; 16];
+        let mut idx = [0u8; 16];
         for level in (0..levels).rev() {
-            let step = 1usize << level;
+            let step = 1u8 << level;
             for k in 0..16 {
                 let next = idx[k] | step;
-                if lowers[next & 255] <= batch[k] {
+                if lowers[usize::from(next)] <= batch[k] {
                     idx[k] = next;
                 }
             }
         }
         for k in 0..16 {
             // u64::MAX can match the padding too.
-            dst[k] = idx[k].min(last_bin) as u8;
+            dst[k] = idx[k].min(last_bin as u8);
         }
     }
     for (&value, id) in tail.iter().zip(rest) {
@@ -170,6 +169,33 @@ impl PackTable {
     }
 
     fn pack(&self, vals: &[u64], syms: &mut [u8], writer: &mut LaneWriter) {
+        // On ARM, interleave the wide stores with four independent searches.
+        // This avoids a second pass over the block for wide float residuals.
+        if cfg!(target_arch = "aarch64") && self.max_ebits > 56 && self.direct.is_none() {
+            let lanes = writer.lanes().map(<[u8]>::as_mut_ptr);
+            let mut bits = [0; 4];
+            let mut write = |v: u64, id: &mut u8, lane: usize| {
+                let bin = find_bin_256(&self.lowers, self.len - 1, v);
+                *id = bin as u8;
+                let delta = v.wrapping_sub(self.lowers[bin]);
+                // SAFETY: LaneWriter reserves max_ebits per value plus 16 bytes
+                // of slack per lane, including the entire tail in lane zero.
+                unsafe { write_bits_u128(lanes[lane], bits[lane], delta) };
+                bits[lane] += usize::from(self.ebits[bin]);
+            };
+            let (quads, tail) = vals.as_chunks::<4>();
+            let (out, rest) = syms.as_chunks_mut::<4>();
+            for (values, ids) in quads.iter().zip(out) {
+                for i in 0..4 {
+                    write(values[i], &mut ids[i], i);
+                }
+            }
+            for (&v, id) in tail.iter().zip(rest) {
+                write(v, id, 0);
+            }
+            writer.append(bits);
+            return;
+        }
         self.symbols(vals, syms);
         // A constant block may have no remainders even if other blocks do.
         let first = syms[0];
@@ -283,11 +309,17 @@ mod tests {
 
     #[test]
     fn learned_lane_bytes_across_word_boundaries() {
+        // Exercise both sides of the direct lookup threshold.
+        check_learned_lane_bytes(127);
+        check_learned_lane_bytes(259);
+    }
+
+    fn check_learned_lane_bytes(len: u64) {
         for width in [1, 7, 28, 56, 57, 58, 63, 64] {
             let mask = u64::MAX >> (64 - width);
             let lowers = [0, 1];
             let widths = [0, width];
-            let values: Vec<_> = (0..259u64)
+            let values: Vec<_> = (0..len)
                 .map(|i| match i % 9 {
                     0..=2 => 0,
                     3 => mask,
