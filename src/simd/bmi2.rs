@@ -42,7 +42,8 @@ pub(super) unsafe fn unpack_wide_f64(
         for (ids, values) in chunks.iter().zip(out) {
             let mut needs_wide = false;
             for &id in ids {
-                needs_wide |= (id == first) | (id == second);
+                needs_wide |= id == first;
+                needs_wide |= id == second;
             }
             if needs_wide {
                 unpack_float_chunk::<true>(ids, &mut bits, raw_bits, luts, values);
@@ -54,7 +55,10 @@ pub(super) unsafe fn unpack_wide_f64(
     }
 }
 
-#[inline(never)]
+// Inlining on AVX-512 avoids a second gather for the lane loads. On AVX2
+// the separate loop keeps the symbol scan out of the decoder's registers.
+#[cfg_attr(target_feature = "avx512f", inline)]
+#[cfg_attr(not(target_feature = "avx512f"), inline(never))]
 #[target_feature(enable = "bmi2")]
 unsafe fn unpack_float_chunk<const WIDE: bool>(
     syms: &[u8],
