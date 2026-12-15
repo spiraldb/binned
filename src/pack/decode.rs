@@ -71,6 +71,31 @@ pub(crate) unsafe fn unpack_lanes<T>(
     dst: &mut [T],
     decode: impl Fn(usize, u64) -> T,
 ) {
+    // Specialize before entering the loop so the four bit cursors can stay in registers.
+    // SAFETY: The caller guarantees the lane bounds and padding. The narrow
+    // load covers up to 57 bits even at the last bit of a byte.
+    unsafe {
+        if max_ebits <= MAX_SINGLE_WORD_BITS {
+            unpack_fixed::<false, _>(syms, lane_byte_offs, raw_bits, widths, dst, decode);
+        } else {
+            unpack_fixed::<true, _>(syms, lane_byte_offs, raw_bits, widths, dst, decode);
+        }
+    }
+}
+
+#[inline(always)]
+#[expect(
+    clippy::inline_always,
+    reason = "keep BMI2 extraction in the target-feature caller"
+)]
+unsafe fn unpack_fixed<const WIDE: bool, T>(
+    syms: &[u8],
+    lane_byte_offs: [usize; 4],
+    raw_bits: &[u8],
+    widths: &[u8; 256],
+    dst: &mut [T],
+    decode: impl Fn(usize, u64) -> T,
+) {
     let mut bits = lane_byte_offs.map(|offset| offset * 8);
     let mut read = |s: u8, lane: usize| {
         let i = usize::from(s);
@@ -79,10 +104,10 @@ pub(crate) unsafe fn unpack_lanes<T>(
         // SAFETY: The caller guarantees valid cursors and 16 bytes of padding.
         let word = unsafe {
             let ptr = raw_bits.as_ptr().add(bit >> 3);
-            if max_ebits <= MAX_SINGLE_WORD_BITS {
-                ptr.cast::<u64>().read_unaligned() >> (bit & 7)
-            } else {
+            if WIDE {
                 (ptr.cast::<u128>().read_unaligned() >> (bit & 7)) as u64
+            } else {
+                ptr.cast::<u64>().read_unaligned() >> (bit & 7)
             }
         };
         decode(i, word)
