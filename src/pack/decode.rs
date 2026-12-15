@@ -472,3 +472,49 @@ pub unsafe fn unpack_block_4way_i64(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+
+    use super::*;
+    use crate::pack::pack_4way_from_ordered;
+
+    #[test]
+    fn typed_decode_across_word_boundaries() {
+        for width in [1, 7, 28, 56, 57, 58, 63, 64] {
+            let mask = u64::MAX >> (64 - width);
+            let lowers = [0, 1];
+            let widths = [0, width];
+            let luts = DecodeLuts::from_slices(&lowers, &widths);
+            let values: Vec<_> = (0..259u64)
+                .map(|i| match i % 9 {
+                    0..=2 => 0,
+                    3 => mask,
+                    4 => mask.saturating_add(1),
+                    _ => i.wrapping_mul(0x9e37_79b9_7f4a_7c15) & mask,
+                })
+                .collect();
+            for size in [1, 3, 4, 7, 16, 19, 32, 63, 8192] {
+                let (ids, offsets, raw) = pack_4way_from_ordered(&values, &lowers, &widths, size);
+                for (b, (block, syms)) in values.chunks(size).zip(ids.chunks(size)).enumerate() {
+                    let starts = read_lane_offsets(&offsets, b);
+                    let mut u = vec![0; block.len()];
+                    let mut s = vec![0; block.len()];
+                    let mut f = vec![0.0; block.len()];
+                    // SAFETY: The encoder supplied offsets, IDs, and 16 bytes of slack.
+                    unsafe {
+                        unpack_block_4way_u64(syms, starts, &raw, &luts, width, &mut u);
+                        unpack_block_4way_i64(syms, starts, &raw, &luts, width, &mut s);
+                        unpack_block_4way_f64(syms, starts, &raw, &luts, width, 0, &mut f);
+                    }
+                    assert_eq!(u, block);
+                    for (i, &v) in block.iter().enumerate() {
+                        assert_eq!(s[i], (v ^ (1u64 << 63)) as i64);
+                        assert_eq!(f[i].to_bits(), ordered_to_f64_tz0(v).to_bits());
+                    }
+                }
+            }
+        }
+    }
+}
