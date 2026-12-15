@@ -3,11 +3,13 @@
 
 //! ISA-specific SIMD kernels for 4-way interleaved packing and unpacking.
 //!
-//! On x86-64, the scalar four-way integer decoder avoids moving each lane into
-//! a vector register for just a shift and a mask. Float decoding also vectorizes
-//! the conversion from ordered bits, so it still uses AVX2 or AVX-512.
+//! On x86-64, BMI2 extracts integer remainders and wide unshifted float
+//! remainders. AVX2 and AVX-512 also vectorize the float conversion when
+//! each remainder fits in a single unaligned word.
 
 use crate::pack::DecodeLuts;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+use crate::pack::decode::MAX_SINGLE_WORD_BITS;
 
 #[cfg(all(
     target_arch = "aarch64",
@@ -215,6 +217,11 @@ pub(crate) unsafe fn try_unpack_4way_i64(
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
     {
+        // For short signed blocks the scalar reader can flip the sign bit
+        // per result more cheaply than NEON can bias all 256 table entries.
+        if syms.len() <= 128 {
+            return false;
+        }
         // SAFETY: Target has NEON and caller upholds unpack preconditions.
         unsafe {
             neon::unpack_block_4way_i64_neon(syms, lane_byte_offs, raw_bits, luts, max_ebits, dst);
@@ -244,18 +251,10 @@ pub(crate) unsafe fn try_unpack_4way_f64(
     dst: &mut [f64],
 ) -> bool {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
-    if max_ebits > 57 && tz == 0 && has_bmi2() {
+    if max_ebits > MAX_SINGLE_WORD_BITS && tz == 0 && has_bmi2() {
         // SAFETY: BMI2 was checked and the caller upholds the block bounds.
         unsafe {
-            bmi2::unpack(
-                syms,
-                lane_byte_offs,
-                raw_bits,
-                luts,
-                max_ebits,
-                dst,
-                |base, extra| crate::float::ordered_to_f64_tz0(base.wrapping_add(extra)),
-            );
+            bmi2::unpack_wide_f64(syms, lane_byte_offs, raw_bits, luts, dst);
         }
         return true;
     }
@@ -277,7 +276,7 @@ pub(crate) unsafe fn try_unpack_4way_f64(
     }
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
-        if (1..=57).contains(&max_ebits) {
+        if (1..=MAX_SINGLE_WORD_BITS).contains(&max_ebits) {
             if has_avx512f() {
                 // SAFETY: Runtime/compile-time AVX-512F check passed; caller upholds unpack preconditions.
                 unsafe {

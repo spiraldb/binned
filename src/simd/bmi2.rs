@@ -6,6 +6,75 @@
 use core::arch::x86_64::_bzhi_u64;
 
 use crate::pack::DecodeLuts;
+use crate::pack::decode::MAX_SINGLE_WORD_BITS;
+use crate::pack::decode::unpack_fixed;
+use crate::pack::decode::unpack_lanes;
+
+/// Keep the wide float loop separate from the AVX paths to reduce register spills.
+/// Caller must check BMI2 and supply an unshifted block with valid padded lanes.
+#[inline(never)]
+#[target_feature(enable = "bmi2")]
+pub(super) unsafe fn unpack_wide_f64(
+    syms: &[u8],
+    lane_byte_offs: [usize; 4],
+    raw_bits: &[u8],
+    luts: &DecodeLuts,
+    dst: &mut [f64],
+) {
+    let mut bits = lane_byte_offs.map(|offset| offset * 8);
+    let mut wide = luts
+        .eb
+        .iter()
+        .enumerate()
+        .filter_map(|(id, &width)| (width > MAX_SINGLE_WORD_BITS).then_some(id as u8));
+    // A pair of comparisons can check both wide IDs in one vector pass.
+    let first = wide.next().unwrap_or(0);
+    let second = wide.next().unwrap_or(first);
+    // SAFETY: The caller supplies valid, padded lanes. The narrow loop runs
+    // only when none of the wide IDs occur, and each chunk has whole quads.
+    unsafe {
+        if wide.next().is_some() {
+            unpack_float_chunk::<true>(syms, &mut bits, raw_bits, luts, dst);
+            return;
+        }
+        let (chunks, tail) = syms.as_chunks::<256>();
+        let (out, rest) = dst.as_chunks_mut::<256>();
+        for (ids, values) in chunks.iter().zip(out) {
+            let mut needs_wide = false;
+            for &id in ids {
+                needs_wide |= id == first;
+                needs_wide |= id == second;
+            }
+            if needs_wide {
+                unpack_float_chunk::<true>(ids, &mut bits, raw_bits, luts, values);
+            } else {
+                unpack_float_chunk::<false>(ids, &mut bits, raw_bits, luts, values);
+            }
+        }
+        unpack_float_chunk::<true>(tail, &mut bits, raw_bits, luts, rest);
+    }
+}
+
+// Inlining on AVX-512 avoids a second gather for the lane loads. On AVX2
+// the separate loop keeps the symbol scan out of the decoder's registers.
+#[cfg_attr(target_feature = "avx512f", inline)]
+#[cfg_attr(not(target_feature = "avx512f"), inline(never))]
+#[target_feature(enable = "bmi2")]
+unsafe fn unpack_float_chunk<const WIDE: bool>(
+    syms: &[u8],
+    bits: &mut [usize; 4],
+    raw_bits: &[u8],
+    luts: &DecodeLuts,
+    dst: &mut [f64],
+) {
+    // SAFETY: The caller has checked the chunk widths and lane bounds.
+    unsafe {
+        unpack_fixed::<WIDE, _>(syms, bits, raw_bits, &luts.eb, dst, |i, word| {
+            let extra = _bzhi_u64(word, u32::from(luts.eb[i]));
+            crate::float::ordered_to_f64_tz0(luts.lo[i].wrapping_add(extra))
+        });
+    }
+}
 
 /// Caller must check BMI2 and uphold the block unpacking preconditions.
 #[target_feature(enable = "bmi2")]
@@ -18,55 +87,19 @@ pub(super) unsafe fn unpack<T>(
     dst: &mut [T],
     convert: impl Fn(u64, u64) -> T,
 ) {
-    // At most seven carry bits precede the remainder. Wider fields can
-    // straddle the end of an unaligned 64-bit load.
-    // SAFETY: The caller guarantees the lane offsets and 16 bytes of slack.
+    // SAFETY: The caller guarantees valid cursors and 16 bytes of padding.
     unsafe {
-        if max_ebits <= 57 {
-            unpack_block::<false, _>(syms, lane_byte_offs, raw_bits, luts, dst, convert);
-        } else {
-            unpack_block::<true, _>(syms, lane_byte_offs, raw_bits, luts, dst, convert);
-        }
-    }
-}
-
-#[inline]
-#[target_feature(enable = "bmi2")]
-unsafe fn unpack_block<const WIDE: bool, T>(
-    syms: &[u8],
-    lane_byte_offs: [usize; 4],
-    raw_bits: &[u8],
-    luts: &DecodeLuts,
-    dst: &mut [T],
-    convert: impl Fn(u64, u64) -> T,
-) {
-    let mut bits = lane_byte_offs.map(|offset| offset * 8);
-    let mut read = |s: u8, lane: usize| {
-        let i = usize::from(s);
-        let bit = bits[lane];
-        let width = luts.eb[i];
-        bits[lane] += usize::from(width);
-        // SAFETY: Each lane ends at or before the 16 bytes of trailing slack.
-        let word = unsafe {
-            let ptr = raw_bits.as_ptr().add(bit >> 3);
-            if WIDE {
-                (ptr.cast::<u128>().read_unaligned() >> (bit & 7)) as u64
-            } else {
-                ptr.cast::<u64>().read_unaligned() >> (bit & 7)
-            }
-        };
-        // BZHI uses the width we already loaded for advancing this lane.
-        // Width 0 clears the word and width 64 keeps it intact.
-        convert(luts.lo[i], _bzhi_u64(word, u32::from(width)))
-    };
-    let (quads, tail) = syms.as_chunks::<4>();
-    let (out, rest) = dst.as_chunks_mut::<4>();
-    for (symbols, values) in quads.iter().zip(out) {
-        for lane in 0..4 {
-            values[lane] = read(symbols[lane], lane);
-        }
-    }
-    for (&s, value) in tail.iter().zip(rest) {
-        *value = read(s, 0);
+        unpack_lanes(
+            syms,
+            lane_byte_offs,
+            raw_bits,
+            &luts.eb,
+            max_ebits,
+            dst,
+            |i, word| {
+                // BZHI reuses the cursor increment. Width 0 clears the word and 64 keeps it intact.
+                convert(luts.lo[i], _bzhi_u64(word, u32::from(luts.eb[i])))
+            },
+        );
     }
 }
