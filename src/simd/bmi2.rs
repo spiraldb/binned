@@ -21,41 +21,54 @@ pub(super) unsafe fn unpack_wide_f64(
     luts: &DecodeLuts,
     dst: &mut [f64],
 ) {
-    // A few rarely used bins can force wide loads across an entire column.
-    // Limit the pre-scan to two symbol searches per chunk.
-    let mut wide = [0u8; 2];
-    let mut count = 0;
-    for (id, &width) in luts.eb.iter().enumerate() {
-        if width > MAX_SINGLE_WORD_BITS {
-            if count == wide.len() {
-                count += 1;
-                break;
-            }
-            wide[count] = id as u8;
-            count += 1;
-        }
-    }
     let mut bits = lane_byte_offs.map(|offset| offset * 8);
-    let decode = |i: usize, word: u64| {
-        let extra = _bzhi_u64(word, u32::from(luts.eb[i]));
-        crate::float::ordered_to_f64_tz0(luts.lo[i].wrapping_add(extra))
-    };
-    // Chunk boundaries must be whole quads so only the final tail uses lane zero.
-    let chunk_size = if count > wide.len() {
-        syms.len().max(1)
-    } else {
-        256
-    };
-    for (ids, out) in syms.chunks(chunk_size).zip(dst.chunks_mut(chunk_size)) {
-        // SAFETY: The caller supplies valid lanes and padding. The narrow
-        // reader runs only when every bin in this chunk fits one word.
-        unsafe {
-            if count > wide.len() || wide[..count].iter().any(|id| ids.contains(id)) {
-                unpack_fixed::<true, _>(ids, &mut bits, raw_bits, &luts.eb, out, decode);
+    let mut wide = luts
+        .eb
+        .iter()
+        .enumerate()
+        .filter_map(|(id, &width)| (width > MAX_SINGLE_WORD_BITS).then_some(id as u8));
+    // A pair of comparisons can check both wide IDs in one vector pass.
+    let first = wide.next().unwrap_or(0);
+    let second = wide.next().unwrap_or(first);
+    // SAFETY: The caller supplies valid, padded lanes. The narrow loop runs
+    // only when none of the wide IDs occur, and each chunk has whole quads.
+    unsafe {
+        if wide.next().is_some() {
+            unpack_float_chunk::<true>(syms, &mut bits, raw_bits, luts, dst);
+            return;
+        }
+        let (chunks, tail) = syms.as_chunks::<256>();
+        let (out, rest) = dst.as_chunks_mut::<256>();
+        for (ids, values) in chunks.iter().zip(out) {
+            let mut needs_wide = false;
+            for &id in ids {
+                needs_wide |= (id == first) | (id == second);
+            }
+            if needs_wide {
+                unpack_float_chunk::<true>(ids, &mut bits, raw_bits, luts, values);
             } else {
-                unpack_fixed::<false, _>(ids, &mut bits, raw_bits, &luts.eb, out, decode);
+                unpack_float_chunk::<false>(ids, &mut bits, raw_bits, luts, values);
             }
         }
+        unpack_float_chunk::<true>(tail, &mut bits, raw_bits, luts, rest);
+    }
+}
+
+#[inline(never)]
+#[target_feature(enable = "bmi2")]
+unsafe fn unpack_float_chunk<const WIDE: bool>(
+    syms: &[u8],
+    bits: &mut [usize; 4],
+    raw_bits: &[u8],
+    luts: &DecodeLuts,
+    dst: &mut [f64],
+) {
+    // SAFETY: The caller has checked the chunk widths and lane bounds.
+    unsafe {
+        unpack_fixed::<WIDE, _>(syms, bits, raw_bits, &luts.eb, dst, |i, word| {
+            let extra = _bzhi_u64(word, u32::from(luts.eb[i]));
+            crate::float::ordered_to_f64_tz0(luts.lo[i].wrapping_add(extra))
+        });
     }
 }
 
