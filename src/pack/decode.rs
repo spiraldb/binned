@@ -76,27 +76,46 @@ pub(crate) unsafe fn unpack_lanes<T>(
     // load covers up to 57 bits even at the last bit of a byte.
     unsafe {
         if max_ebits <= MAX_SINGLE_WORD_BITS {
-            unpack_fixed::<false, _>(syms, lane_byte_offs, raw_bits, widths, dst, decode);
+            unpack_fixed::<false, _>(
+                syms,
+                &mut lane_byte_offs.map(|offset| offset * 8),
+                raw_bits,
+                widths,
+                dst,
+                decode,
+            );
         } else {
-            unpack_fixed::<true, _>(syms, lane_byte_offs, raw_bits, widths, dst, decode);
+            unpack_fixed::<true, _>(
+                syms,
+                &mut lane_byte_offs.map(|offset| offset * 8),
+                raw_bits,
+                widths,
+                dst,
+                decode,
+            );
         }
     }
 }
 
+/// Advance the four bit cursors. Only the last chunk may end with a partial quad.
+///
+/// # Safety
+///
+/// The cursors must address valid lanes with 16 bytes of trailing padding.
+/// Every symbol's width must fit in 64 bits, or 57 when `WIDE` is false.
 #[inline(always)]
 #[expect(
     clippy::inline_always,
     reason = "keep BMI2 extraction in the target-feature caller"
 )]
-unsafe fn unpack_fixed<const WIDE: bool, T>(
+pub(crate) unsafe fn unpack_fixed<const WIDE: bool, T>(
     syms: &[u8],
-    lane_byte_offs: [usize; 4],
+    bits: &mut [usize; 4],
     raw_bits: &[u8],
     widths: &[u8; 256],
     dst: &mut [T],
     decode: impl Fn(usize, u64) -> T,
 ) {
-    let mut bits = lane_byte_offs.map(|offset| offset * 8);
     let mut read = |s: u8, lane: usize| {
         let i = usize::from(s);
         let bit = bits[lane];
@@ -277,6 +296,49 @@ mod tests {
 
     use super::*;
     use crate::pack::pack_4way_from_ordered;
+
+    #[test]
+    fn float_chunks_keep_bit_offsets_across_width_changes() {
+        // Place an occasional wide value in an otherwise narrow stream. None
+        // of the lanes is byte aligned when the first chunk ends.
+        for wide_bins in 1..=3 {
+            let mut widths = [3, 4, 0, 0, 0];
+            widths[2..2 + wide_bins].fill(63);
+            let lowers = [0, 8, 24, 1 << 63, u64::MAX];
+            let mut luts = DecodeLuts::from_slices(&lowers, &widths);
+            let mut values: Vec<u64> = (0..1027).map(|i| i % 8).collect();
+            values[..12].fill(9);
+            values[257] = (1 << 62) + 24;
+            values[1026] = (1 << 62) + 25;
+            let (mut ids, offsets, raw) =
+                pack_4way_from_ordered(&values, &lowers, &widths, values.len());
+            // A high symbol ID must also trigger the wide reader.
+            luts.lo.swap(2, 255);
+            luts.eb.swap(2, 255);
+            luts.mask.swap(2, 255);
+            for id in &mut ids {
+                if *id == 2 {
+                    *id = 255;
+                }
+            }
+            let mut out = vec![0.0; values.len()];
+            // SAFETY: The encoder supplied the offsets and padded lanes.
+            unsafe {
+                unpack_block_4way_f64(
+                    &ids,
+                    read_lane_offsets(&offsets, 0),
+                    &raw,
+                    &luts,
+                    63,
+                    0,
+                    &mut out,
+                );
+            }
+            for (value, got) in values.iter().zip(out) {
+                assert_eq!(got.to_bits(), ordered_to_f64_tz0(*value).to_bits());
+            }
+        }
+    }
 
     #[test]
     fn shifted_floats_match_scalar_at_the_word_boundary() {
