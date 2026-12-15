@@ -29,7 +29,14 @@ pub(super) unsafe fn unpack_wide_f64(
             luts,
             64,
             dst,
-            |base, extra| crate::float::ordered_to_f64_tz0(base.wrapping_add(extra)),
+            |base, extra| {
+                // Flipping bit 63 commutes with wrapping addition. This lets the
+                // CPU unbias the base while extracting the remainder. Negative
+                // floats also need their exponent and mantissa inverted.
+                let bits = (base ^ (1 << 63)).wrapping_add(extra);
+                let sign_mask = ((bits as i64) >> 63) as u64;
+                f64::from_bits(bits ^ (sign_mask & (u64::MAX >> 1)))
+            },
         );
     }
 }
