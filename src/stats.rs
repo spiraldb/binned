@@ -3,7 +3,14 @@
 
 //! Count symbols and residual bits without materializing the encoded streams.
 
+use alloc::vec::Vec;
+
 use crate::POW2_EBITS;
+use crate::dp::BIN_META_BITS;
+use crate::dp::MAX_DP_BINS;
+use crate::dp::MAX_PREFIXES;
+use crate::dp::candidate_offsets;
+use crate::dp::log2_f64;
 use crate::learn_bins_dp;
 use crate::pow2_sym;
 
@@ -80,6 +87,70 @@ impl BinStats {
             explicit_bins: lowers.len(),
         })
     }
+
+    /// Estimate the learned histogram without running the full partition search.
+    /// Start at the encoder's candidate boundaries, then merge adjacent ranges.
+    ///
+    /// Sorts the ordered values in place. Uses the column length `total_values`
+    /// to price table entries, retaining frequent values as candidates even
+    /// when there are many distinct values. Returns `None` for an empty sample.
+    /// Use [`Self::learned`] to score a table trained by the encoder instead.
+    #[must_use]
+    pub fn estimate_learned(sample: &mut [u64], total_values: usize) -> Option<Self> {
+        if sample.is_empty() {
+            return None;
+        }
+        sample.sort_unstable();
+        let mut offsets = [0; MAX_PREFIXES];
+        let m = candidate_offsets(sample, &mut offsets);
+        let mut edges = offsets[..=m].to_vec();
+        let width = |l: usize, r: usize| u64::BITS - (sample[r - 1] - sample[l]).leading_zeros();
+
+        // Compare costs in sample bits. The common log2(sample.len()) term cancels.
+        let overhead = BIN_META_BITS * sample.len() as f64 / total_values.max(1) as f64;
+        let cost = |l: usize, r: usize| {
+            let count = (r - l) as f64;
+            count * (f64::from(width(l, r)) - log2_f64(count)) + overhead
+        };
+        let merge_cost = |w: &[usize]| cost(w[0], w[2]) - cost(w[0], w[1]) - cost(w[1], w[2]);
+        let mut costs: Vec<_> = edges.windows(3).map(merge_cost).collect();
+        while !costs.is_empty() {
+            let best = costs.iter().copied().fold(f64::INFINITY, f64::min);
+            if edges.len() <= MAX_DP_BINS + 1 && best >= 0.0 {
+                break;
+            }
+            let i = costs.iter().position(|&c| c <= best)?;
+            edges.remove(i + 1);
+            costs.remove(i);
+            // Only the costs of the two neighbouring boundaries changed.
+            if i > 0 {
+                costs[i - 1] = merge_cost(&edges[i - 1..]);
+            }
+            if i < costs.len() {
+                costs[i] = merge_cost(&edges[i..]);
+            }
+        }
+
+        let mut counts = [0; 256];
+        let mut residual_bits = 0;
+        let mut explicit_bins = 0;
+        for pair in edges.windows(2) {
+            let (l, r) = (pair[0], pair[1]);
+            // Reserve an ID for an unobserved gap, as the encoder does.
+            if l > 0 && sample[l] - sample[l - 1] > 1 {
+                explicit_bins += 1;
+            }
+            let count = (r - l) as u64;
+            counts[explicit_bins] = count;
+            residual_bits += count * u64::from(width(l, r));
+            explicit_bins += 1;
+        }
+        Some(Self {
+            counts,
+            residual_bits,
+            explicit_bins,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -124,5 +195,42 @@ mod tests {
         assert_eq!(stats.counts[0], 3);
         assert_eq!(stats.residual_bits, 0);
         assert_eq!(stats.explicit_bins, 1);
+    }
+
+    #[test]
+    fn estimate_keeps_repeated_values_and_their_gaps() {
+        assert!(BinStats::estimate_learned(&mut [], 0).is_none());
+        let constant = BinStats::estimate_learned(&mut [7; 64], 64).expect("constant");
+        assert_eq!(constant.counts[0], 64);
+        assert_eq!(constant.explicit_bins, 1);
+        assert_eq!(constant.residual_bits, 0);
+
+        let mut values: Vec<_> = (0..96u64)
+            .rev()
+            .map(|v| v << 48)
+            .cycle()
+            .take(96 * 64)
+            .collect();
+        let n = values.len();
+        let stats = BinStats::estimate_learned(&mut values, n).expect("sample");
+        assert_eq!(stats.explicit_bins, 191);
+        assert_eq!(stats.residual_bits, 0);
+        for (i, &count) in stats.counts[..191].iter().enumerate() {
+            assert_eq!(count, if i % 2 == 0 { 64 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn estimate_bounds_the_table_even_with_many_sparse_values() {
+        let mut values: Vec<_> = (0..256u64)
+            .map(|v| v * (u64::MAX / 255))
+            .cycle()
+            .take(8192)
+            .collect();
+        let stats = BinStats::estimate_learned(&mut values, 8192).expect("sample");
+        assert_eq!(stats.counts.iter().sum::<u64>(), 8192);
+        assert!(stats.explicit_bins < 2 * MAX_DP_BINS);
+        assert!(stats.counts[stats.explicit_bins..].iter().all(|&n| n == 0));
+        assert!(stats.residual_bits > 0);
     }
 }
