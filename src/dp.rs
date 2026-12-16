@@ -347,10 +347,10 @@ fn isolated(sample: &[u64], start: usize, end: usize) -> bool {
         && sample[end] - sample[start] > u64::from(u32::MAX)
 }
 
-/// When isolated values can fill half the bin budget, many intervals
-/// compete for singleton bins. Avoid the second DP over every bin count.
+/// Preserving both ends of repeated runs can make even the first DP
+/// expensive. Prefer local merges once isolated runs fill half the budget.
 fn prefer_merges(sample: &[u64], offsets: &[usize]) -> bool {
-    if offsets.len() <= MAX_DP_BINS + 1 {
+    if offsets.len() <= MAX_DP_BINS / 2 + 1 {
         return false;
     }
     offsets
@@ -531,13 +531,20 @@ mod tests {
     }
 
     #[test]
-    fn merge_selection_requires_both_pressure_and_isolated_repeats() {
+    fn merge_selection_counts_only_isolated_interior_runs() {
         let offsets: Vec<_> = (0..=MAX_DP_BINS + 1).map(|i| 2 * i).collect();
         let sample: Vec<_> = (0..=MAX_DP_BINS)
             .flat_map(|i| [(i as u64) << 40; 2])
             .collect();
         assert!(prefer_merges(&sample, &offsets));
-        assert!(!prefer_merges(&sample, &offsets[..=MAX_DP_BINS]));
+        // The first and last runs have only one neighbour each.
+        for interior in [MAX_DP_BINS / 2 - 1, MAX_DP_BINS / 2] {
+            let end = interior + 2;
+            assert_eq!(
+                prefer_merges(&sample[..offsets[end]], &offsets[..=end]),
+                interior >= MAX_DP_BINS / 2
+            );
+        }
         let dense: Vec<_> = sample.iter().map(|v| v >> 40).collect();
         assert!(!prefer_merges(&dense, &offsets));
     }
