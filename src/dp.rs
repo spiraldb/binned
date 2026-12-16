@@ -99,9 +99,18 @@ pub fn learn_bins_dp(
 
     let scale = total_valid.max(1) as f64 / sn as f64;
     let log2_sn = log2_f64(sn as f64);
+    // A candidate endpoint participates in many cost comparisons. Keep
+    // the first and last values together in the working set instead of
+    // looking them up through offsets in the sorted sample each time.
+    let mut first = [0; MAX_PREFIXES];
+    let mut last = [0; MAX_PREFIXES];
+    for i in 0..m {
+        first[i] = sample[offsets[i]];
+        last[i + 1] = sample[offsets[i + 1] - 1];
+    }
     let bin_cost = |l: usize, r: usize| {
         let count = (offsets[r] - offsets[l]) as f64;
-        let span = sample[offsets[r] - 1] - sample[offsets[l]];
+        let span = last[r] - first[l];
         let width = u64::BITS - span.leading_zeros();
         let penalty = if wide_gap && span >= WORD_SPAN {
             WIDE_PENALTY_BITS
