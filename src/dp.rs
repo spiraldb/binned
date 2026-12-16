@@ -7,12 +7,12 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 /// Maximum DP-learned bins before contiguous gap insertion (`<= 256` total bins after gaps).
-const MAX_DP_BINS: usize = 120;
+pub(crate) const MAX_DP_BINS: usize = 120;
 const MAX_SPLITTERS: usize = 220;
 // One more interval than splitters, plus the empty prefix.
-const MAX_PREFIXES: usize = MAX_SPLITTERS + 2;
+pub(crate) const MAX_PREFIXES: usize = MAX_SPLITTERS + 2;
 const QUANTILE_SPLITS: usize = 160;
-const BIN_META_BITS: f64 = 80.0;
+pub(crate) const BIN_META_BITS: f64 = 80.0;
 
 /// Fast `log2(x)` for positive `f64` values, usable in `no_std` builds without `libm`.
 #[inline]
@@ -173,6 +173,43 @@ pub fn find_bin_256(lowers: &[u64; 256], last_bin: usize, u: u64) -> usize {
     idx.min(last_bin)
 }
 
+/// Populate consecutive nonempty ranges of a sorted, nonempty sample.
+/// Return the number of ranges, excluding the initial zero offset.
+pub(crate) fn candidate_offsets(sample: &[u64], offsets: &mut [usize; MAX_PREFIXES]) -> usize {
+    let sn = sample.len();
+    offsets[0] = 0;
+    let mut splitters: Vec<u64> = Vec::with_capacity(256);
+    for k in 1..QUANTILE_SPLITS {
+        splitters.push(sample[k * sn / QUANTILE_SPLITS]);
+    }
+    add_frequent_values(sample, (sn / 300).max(2), &mut splitters);
+    splitters.sort_unstable();
+    splitters.dedup();
+    if splitters.len() > MAX_SPLITTERS {
+        let stride_s = splitters.len() as f64 / MAX_SPLITTERS as f64;
+        splitters = (0..MAX_SPLITTERS)
+            .map(|k| splitters[(k as f64 * stride_s) as usize])
+            .collect();
+        splitters.dedup();
+    }
+
+    let mut m = 0;
+    let mut end = 0;
+    for limit in splitters {
+        let start = end;
+        end += sample[start..].partition_point(|&v| v < limit);
+        if end > start {
+            m += 1;
+            offsets[m] = end;
+        }
+    }
+    if end < sn {
+        m += 1;
+        offsets[m] = sn;
+    }
+    m
+}
+
 /// Learns `<= 256` sorted, contiguous bins `(lowers, ebits)` covering `[global_min, global_max]`
 /// with zero patches from a strided `sample`.
 #[must_use]
@@ -193,37 +230,8 @@ pub fn learn_bins_dp(
     sample.sort_unstable();
     let sn = sample.len();
 
-    let mut splitters: Vec<u64> = Vec::with_capacity(256);
-    for k in 1..QUANTILE_SPLITS {
-        splitters.push(sample[k * sn / QUANTILE_SPLITS]);
-    }
-    add_frequent_values(sample, (sn / 300).max(2), &mut splitters);
-    splitters.sort_unstable();
-    splitters.dedup();
-    if splitters.len() > MAX_SPLITTERS {
-        let stride_s = splitters.len() as f64 / MAX_SPLITTERS as f64;
-        splitters = (0..MAX_SPLITTERS)
-            .map(|k| splitters[(k as f64 * stride_s) as usize])
-            .collect();
-        splitters.dedup();
-    }
-
     let mut offsets = [0; MAX_PREFIXES];
-    let mut m = 0;
-    let mut end = 0;
-    for limit in splitters {
-        let start = end;
-        end += sample[start..].partition_point(|&v| v < limit);
-        if end > start {
-            m += 1;
-            offsets[m] = end;
-        }
-    }
-    if end < sn {
-        m += 1;
-        offsets[m] = sn;
-    }
-
+    let m = candidate_offsets(sample, &mut offsets);
     let scale = total_valid.max(1) as f64 / sn as f64;
     let log2_sn = log2_f64(sn as f64);
     let bin_cost = |l: usize, r: usize| {

@@ -20,6 +20,7 @@ pub mod float;
 pub mod pack;
 pub mod pow2;
 mod simd;
+mod stats;
 
 pub use dp::find_bin_256;
 pub use dp::learn_bins_dp;
@@ -53,6 +54,7 @@ pub use pow2::POW2_EBITS;
 pub use pow2::POW2_LOWERS;
 pub use pow2::encode_pow2_u64;
 pub use pow2::pow2_sym;
+pub use stats::BinStats;
 
 /// Default rows per independently decodable block (`8,192`).
 pub const DEFAULT_BLOCK_SIZE: usize = 8192;
@@ -79,7 +81,7 @@ pub struct EncodedBinned {
 }
 
 /// Strategy selected for encoding an integer column.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinnedIntStrategy {
     /// Implicit power-of-2 bins anchored at `0` (0 table bytes in metadata; non-negative values).
     Pow2,
