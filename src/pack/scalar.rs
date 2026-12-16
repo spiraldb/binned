@@ -322,12 +322,14 @@ mod tests {
         let values = [8, 8, 8, 8, 8, 3, 8, 8, 5, 5, 5, 5, 8];
         let packed = pack_4way_from_ordered(&values, &[0, 8], &[3, 0], 4);
         assert_eq!(packed.0, [1, 1, 1, 1, 1, 0, 1, 1, 0, 0, 0, 0, 1]);
-        let offsets: Vec<_> = packed
-            .1
-            .chunks_exact(4)
-            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-            .collect();
-        assert_eq!(offsets, [0, 0, 0, 0, 0, 0, 1, 1, 1, 2, 3, 4, 5, 5, 5, 5, 5]);
+        let offsets = [0, 0, 0, 0, 0, 0, 1, 1, 1, 2, 3, 4, 5, 5, 5, 5, 5];
+        assert_eq!(
+            packed.1,
+            offsets
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>()
+        );
         assert_eq!(&packed.2[..5], &[3, 5, 5, 5, 5]);
         let streamed = pack_4way_streaming(values.len(), &[0, 8], &[3, 0], 4, |i, dst| {
             dst.copy_from_slice(&values[i..i + dst.len()]);
