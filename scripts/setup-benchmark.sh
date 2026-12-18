@@ -123,7 +123,7 @@ fi
 # movable kernel threads). Plain affinity is a default rather than a ceiling (unlike
 # cpusets), so bench-taskset.sh can still move the benchmark onto BENCH_CPUS.
 mkdir -p /etc/systemd/system.conf.d
-cat > /etc/systemd/system.conf.d/99-pivco-benchmark.conf <<EOF
+cat > /etc/systemd/system.conf.d/99-binned-benchmark.conf <<EOF
 [Manager]
 CPUAffinity=$HOUSEKEEPING_CPUS
 EOF
@@ -136,8 +136,8 @@ done
 set -x
 
 # Persist CPU affinity ranges for non-root benchmark steps in CI.
-cat > /tmp/pivco-benchmark.env <<EOF
+cat > /tmp/binned-benchmark.env <<EOF
 HOUSEKEEPING_CPUS=$HOUSEKEEPING_CPUS
 BENCH_CPUS=$BENCH_CPUS
 EOF
-chmod 0644 /tmp/pivco-benchmark.env
+chmod 0644 /tmp/binned-benchmark.env

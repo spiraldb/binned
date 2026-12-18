@@ -1,9 +1,5 @@
 name: Codspeed Benchmarking
 
-# Modelled on spiraldb/pivco's `.github/workflows/codspeed.yml`: one simulation job, and walltime
-# jobs on metal hosts for each CPU feature set, on RunsOn runners. Each runner is pinned to one
-# instance type and is never spot, because CodSpeed results depend on the CPU and a reclaimed host
-# would lose the run.
 concurrency:
   group: >-
     ${{ github.workflow }}-${{ github.event.action == 'labeled' && github.event.label.name != 'bench/codspeed'
@@ -206,7 +202,7 @@ jobs:
     if: >-
       github.repository == 'spiraldb/binned'
       && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-      && needs.changes.outputs.run-codspeed == 'true'
+      && needs.changes.outputs.run-codspeed-walltime == 'true'
     permissions:
       contents: read
       id-token: write
@@ -254,6 +250,8 @@ jobs:
           export CARGO_ENCODED_RUSTFLAGS="${RUSTFLAGS// /$'\x1f'}"
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             git worktree add --detach "$RUNNER_TEMP/base" HEAD^1
+            # Compare the same Binned cases even when the harness changes.
+            cp benches/binned.rs "$RUNNER_TEMP/base/benches/binned.rs"
             (
               cd "$RUNNER_TEMP/base"
               BINNED_BENCH_SUFFIX="_base" cargo codspeed build --locked -m walltime --profile bench
@@ -266,12 +264,6 @@ jobs:
           RUSTFLAGS: ${{ matrix.rustflags }}
           BINNED_BENCH_SUFFIX: ""
         run: |
-          # Use identical benchmark names on both sides. Keep the separate
-          # CodSpeed builds above for tracking added and removed benchmarks.
-          if ! cmp -s benches/binned.rs "$RUNNER_TEMP/base/benches/binned.rs"; then
-            echo "Benchmark source changed. Reporting the individual CodSpeed profiles only."
-            exit 0
-          fi
           build_bench() {
             cargo bench --locked --bench binned --no-run --message-format=json-render-diagnostics \
               | jq -r 'select(.target.name == "binned" and .executable != null) | .executable'
@@ -299,8 +291,6 @@ jobs:
         env:
           BENCH_MAX_CPUS: "1"
         run: |
-          if [[ -f "$RUNNER_TEMP/base-bin" ]]; then
-            bash scripts/bench-taskset.sh python3 scripts/paired_bench.py \
-              "$(cat "$RUNNER_TEMP/base-bin")" "$(cat "$RUNNER_TEMP/pr-bin")" > "$RUNNER_TEMP/paired.json"
-          fi
+          bash scripts/bench-taskset.sh python3 scripts/paired_bench.py \
+            "$(cat "$RUNNER_TEMP/base-bin")" "$(cat "$RUNNER_TEMP/pr-bin")" > "$RUNNER_TEMP/paired.json"
       - *save-profiles

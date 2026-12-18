@@ -6,7 +6,7 @@
 //!
 //! `binned` is `no_std` + `alloc` compatible (enable the `std` feature for `f64::log2` in the DP
 //! cost function). It decomposes numeric columns into per-row `u8` bin IDs (ready for any byte
-//! entropy coder such as `pivco`, rANS, or Zstd) plus 4-way interleaved per-block remainder bits.
+//! entropy coder such as rANS or Zstd) plus 4-way interleaved per-block remainder bits.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 

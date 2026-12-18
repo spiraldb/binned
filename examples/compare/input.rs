@@ -9,7 +9,7 @@ use rand::Rng;
 use rand::SeedableRng as _;
 use rand::rngs::StdRng;
 
-/// Default rows per synthetic column (262,144 × 8B = 2 MiB, matching `pivco/.bench-data`).
+/// Default rows per synthetic column (262,144 × 8B = 2 MiB).
 const SYNTH_ROWS: usize = 262_144;
 /// Maximum rows loaded from each real column file (keeps runs fast and sizes comparable).
 const MAX_REAL_ROWS: usize = 262_144;

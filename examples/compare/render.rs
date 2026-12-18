@@ -69,6 +69,7 @@ fn print_metric_table(
 }
 
 pub(super) fn print_suite(title: &str, codecs: &[&str], results: &[ColumnResult], tsv: bool) {
+    assert!(results.iter().all(|row| row.metrics.len() == codecs.len()));
     if tsv {
         for row in results {
             for (codec, m) in codecs.iter().zip(&row.metrics) {
