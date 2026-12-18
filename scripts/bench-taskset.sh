@@ -10,9 +10,9 @@ if [[ $# -eq 0 ]]; then
     exit 1
 fi
 
-if [[ -f /tmp/pivco-benchmark.env ]]; then
+if [[ -f /tmp/binned-benchmark.env ]]; then
     # shellcheck disable=SC1091
-    source /tmp/pivco-benchmark.env
+    source /tmp/binned-benchmark.env
 fi
 
 if [[ -z "${BENCH_CPUS:-}" ]]; then

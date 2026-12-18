@@ -36,16 +36,16 @@ def medians(directory, feature):
 
 def comparison(base, pr):
     if base is None and pr is None:
-        return "— | —"
+        return "—"
     if base is None:
-        return f"{pr / 1000:.2f} | new"
+        return f"{pr / 1000:.2f} (new)"
     if pr is None:
-        return f"{base / 1000:.2f} | removed"
+        return f"{base / 1000:.2f} (removed)"
     delta = 100 * (pr - base) / base
     flag = "⚠️ " if delta > 5 else ""
     if abs(delta) < 0.05:
         delta = 0.0
-    return f"{base / 1000:.2f} → {pr / 1000:.2f} | {flag}{delta:+.1f}%"
+    return f"{base / 1000:.2f} → {pr / 1000:.2f} ({flag}{delta:+.1f}%)"
 
 
 def report(root):
@@ -65,8 +65,8 @@ def report(root):
     lines = [
         "Median time in µs, base → PR. Lower is better. ⚠️ marks slowdowns over 5%.",
         "",
-        "| Benchmark | x86_v4 (AVX-512) | Change | x86_v3 (AVX2) | Change | neon | Change | SVE | Change |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Benchmark | x86_v4 (AVX-512) | x86_v3 (AVX2) | NEON | SVE |",
+        "| --- | ---: | ---: | ---: | ---: |",
     ]
     for name in sorted(names):
         cells = [comparison(base.get(name), pr.get(name)) for base, pr in pairs]

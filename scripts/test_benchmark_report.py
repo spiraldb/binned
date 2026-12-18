@@ -40,11 +40,11 @@ class ReportTests(unittest.TestCase):
                     directory, feature, {"encode": 1000, "decode": time, "new": 3000}
                 )
             table = report(root)
-            self.assertIn("1.00 → 1.05 | +5.0% | 1.00 → 1.06 | ⚠️ +6.0%", table)
-            self.assertIn("1.00 → 0.90 | -10.0% | 1.00 → 0.80 | -20.0%", table)
-            self.assertIn("2.00 → 1.00 | -50.0%", table)
-            self.assertIn("3.00 | new", table)
-            self.assertIn("1.00 | removed", table)
+            self.assertIn("1.00 → 1.05 (+5.0%) | 1.00 → 1.06 (⚠️ +6.0%)", table)
+            self.assertIn("1.00 → 0.90 (-10.0%) | 1.00 → 0.80 (-20.0%)", table)
+            self.assertIn("2.00 → 1.00 (-50.0%)", table)
+            self.assertIn("3.00 (new)", table)
+            self.assertIn("1.00 (removed)", table)
 
     def test_missing_or_invalid_measurements_fail(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -92,8 +92,8 @@ class PairedTests(unittest.TestCase):
             table = report(root)
             self.assertEqual(table.count("| Benchmark |"), 1)
             self.assertIn(
-                "| `decode` | 100.00 → 101.50 | +1.5% | 100.00 → 100.00 | +0.0% | "
-                "100.00 → 93.00 | -7.0% | 100.00 → 106.00 | ⚠️ +6.0% |",
+                "| `decode` | 100.00 → 101.50 (+1.5%) | 100.00 → 100.00 (+0.0%) | "
+                "100.00 → 93.00 (-7.0%) | 100.00 → 106.00 (⚠️ +6.0%) |",
                 table,
             )
             self.assertNotIn("1.00 → 1.50", table)

@@ -39,7 +39,7 @@ Host container (e.g. Vortex `vortex.binned`)
 │   has_validity (bool), features (u64)                                   │
 ├─────────────────────────────────────────────────────────────────────────┤
 │ Stream 0 — `bin_ids` (host-encoded `u8` child, len = N)                 │
-│   Per-row bin symbol in `0..num_bins` (typically coded with `pivco`).   │
+│   Per-row bin symbol in `0..num_bins`.                                  │
 ├─────────────────────────────────────────────────────────────────────────┤
 │ Buffer 0 — `raw_lane_offsets` (little-endian `u32`, 4B-aligned)         │
 │   Empty when `N == 0` or `max_ebits == 0`.                              │

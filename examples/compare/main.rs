@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 SpiralDB, Inc. and the Vortex contributors
 
-//! Microbenchmark comparing `binned` (raw, `+pivco`, `+fastlanes`) against order-0 entropy,
+//! Microbenchmark comparing `binned` (raw, `+fastlanes`) against
 //! bitpacking, `pco`, `zstd`, and `alp` baselines on synthetic and real numeric columns.
 //!
 //! Reports per-column **size (bits/val)**, **encode (GB/s)**, and **decode (GB/s)** along with
@@ -12,18 +12,11 @@
 //! cargo run --release --features std --example compare
 //! ```
 //!
-//! Pass `--tsv` to emit unrounded measurements for the `bench/all` report.
+//! Pass `--binned-only --tsv` to reproduce the `bench/all` measurements.
 //! To include real columns, place raw little-endian `*.u64` or `*.f64` files under
 //! `.bench-data/ints/` and `.bench-data/floats/` (or point `BINNED_BENCH_DATA` at a directory).
 
-#![allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss,
-    clippy::panic,
-    clippy::similar_names,
-    clippy::unwrap_used
-)]
+#![allow(clippy::panic, clippy::similar_names, clippy::unwrap_used)]
 
 mod adapters;
 mod floats;
@@ -33,6 +26,7 @@ mod measure;
 mod render;
 
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use crate::floats::FLOAT_CODECS;
 use crate::floats::bench_f64_column;
@@ -63,9 +57,28 @@ struct ColumnResult {
     metrics: Vec<Metrics>,
 }
 
+impl ColumnResult {
+    fn binned(name: &str, is_real: bool, raw: Metrics) -> Self {
+        Self {
+            name: name.to_owned(),
+            is_real,
+            metrics: vec![raw],
+        }
+    }
+}
+
+static BINNED_ONLY: LazyLock<bool> =
+    LazyLock::new(|| std::env::args().any(|arg| arg == "--binned-only"));
+
 fn main() {
     let data_root = std::env::var("BINNED_BENCH_DATA")
         .map_or_else(|_| PathBuf::from(".bench-data"), PathBuf::from);
+
+    let (int_codecs, float_codecs) = if *BINNED_ONLY {
+        (&INT_CODECS[..1], &FLOAT_CODECS[..1])
+    } else {
+        (INT_CODECS, FLOAT_CODECS)
+    };
 
     // ---- Integers ----
     let mut int_results = vec![
@@ -92,7 +105,7 @@ fn main() {
     if tsv {
         println!("suite\tinput\tcodec\tbits\tencode\tdecode");
     }
-    print_suite("Integer", INT_CODECS, &int_results, tsv);
+    print_suite("Integer", int_codecs, &int_results, tsv);
 
     // ---- Floats ----
     let mut float_results = vec![
@@ -112,5 +125,5 @@ fn main() {
     if !tsv {
         println!();
     }
-    print_suite("Float", FLOAT_CODECS, &float_results, tsv);
+    print_suite("Float", float_codecs, &float_results, tsv);
 }

@@ -32,7 +32,7 @@ def main():
     ints.mkdir(parents=True, exist_ok=True)
     floats.mkdir(parents=True, exist_ok=True)
 
-    # Match PivCo's frame-of-reference integers and first-occurrence dictionary codes.
+    # Use frame-of-reference integers and first-occurrence dictionary codes.
     columns = [
         "CounterID",
         "EventTime",
