@@ -1,0 +1,13 @@
+# binned format v1 test vector. Never edit or delete: add a new vector instead.
+value_type 2
+table 1
+layout 0
+block_size 8
+tz 0
+features 0
+lowers 0,1,5
+ebits 0,2,0
+bin_ids 000202000200
+raw_lane_offsets 0000000000000000000000000000000000000000
+raw_bits 00000000000000000000000000000000
+values 0,5,5,0,5,0

@@ -1,0 +1,40 @@
+name: Format freeze
+
+# Format v1 test vectors are append-only. A pull request that modifies, renames or deletes
+# one needs the `format-change` label, which marks a deliberate break of the wire format.
+
+on:
+  pull_request:
+    types: [ opened, synchronize, reopened, labeled, unlabeled ]
+
+permissions:
+  contents: read
+
+jobs:
+  vectors:
+    name: Test vectors are append-only
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Check changed vectors
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          ALLOWED: ${{ contains(github.event.pull_request.labels.*.name, 'format-change') }}
+        run: |
+          changed=$(git diff --name-only --diff-filter=MDRT "$BASE_SHA...$HEAD_SHA" -- tests/fixtures/)
+          if [ -z "$changed" ]; then
+            echo "No existing test vector changed."
+            exit 0
+          fi
+          echo "Existing test vectors changed:"
+          echo "$changed"
+          if [ "$ALLOWED" = "true" ]; then
+            echo "The format-change label allows this."
+            exit 0
+          fi
+          echo "::error::Test vectors are append-only. Add a new vector, or label the PR format-change for a deliberate format break."
+          exit 1

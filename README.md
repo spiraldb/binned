@@ -19,7 +19,8 @@ SVE packs all four lanes together when vectors are at least 256 bits wide;
 128-bit SVE uses the NEON path. Select SVE with `-C target-feature=+sve`, or enable
 `std` for runtime detection. Both paths preserve the scalar byte layout.
 
-See [`FORMAT.md`](FORMAT.md) for the exact byte and bit layout specification.
+See [`FORMAT.md`](FORMAT.md) for the exact byte and bit layout of format v1, which is frozen.
+Use `BinnedParts::validate` to check a stored column before decoding it without `unsafe`.
 
 ## Benchmarks
 
