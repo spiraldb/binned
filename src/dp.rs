@@ -74,43 +74,6 @@ pub fn find_bin_256(lowers: &[u64; 256], last_bin: usize, u: u64) -> usize {
     idx.min(last_bin)
 }
 
-/// Populate consecutive nonempty ranges of a sorted, nonempty sample.
-/// Return the number of ranges, excluding the initial zero offset.
-pub(crate) fn candidate_offsets(sample: &[u64], offsets: &mut [usize; MAX_PREFIXES]) -> usize {
-    let sn = sample.len();
-    offsets[0] = 0;
-    let mut splitters: Vec<u64> = Vec::with_capacity(256);
-    for k in 1..QUANTILE_SPLITS {
-        splitters.push(sample[k * sn / QUANTILE_SPLITS]);
-    }
-    add_frequent_values(sample, (sn / 300).max(2), &mut splitters);
-    splitters.sort_unstable();
-    splitters.dedup();
-    if splitters.len() > MAX_SPLITTERS {
-        let stride_s = splitters.len() as f64 / MAX_SPLITTERS as f64;
-        splitters = (0..MAX_SPLITTERS)
-            .map(|k| splitters[(k as f64 * stride_s) as usize])
-            .collect();
-        splitters.dedup();
-    }
-
-    let mut m = 0;
-    let mut end = 0;
-    for limit in splitters {
-        let start = end;
-        end += sample[start..].partition_point(|&v| v < limit);
-        if end > start {
-            m += 1;
-            offsets[m] = end;
-        }
-    }
-    if end < sn {
-        m += 1;
-        offsets[m] = sn;
-    }
-    m
-}
-
 /// Learns `<= 256` sorted, contiguous bins `(lowers, ebits)` covering `[global_min, global_max]`
 /// with zero patches from a strided `sample`.
 #[must_use]
@@ -132,14 +95,22 @@ pub fn learn_bins_dp(
     let sn = sample.len();
 
     let mut offsets = [0; MAX_PREFIXES];
-    let m = candidate_offsets(sample, &mut offsets);
-    let wide_gap =
-        sample[sn - 1] - sample[0] >= WORD_SPAN && wide_tail_cuts(sample).next().is_some();
+    let (m, wide_gap) = sample_intervals(sample, &mut offsets);
+
     let scale = total_valid.max(1) as f64 / sn as f64;
     let log2_sn = log2_f64(sn as f64);
+    // A candidate endpoint participates in many cost comparisons. Keep
+    // the first and last values together in the working set instead of
+    // looking them up through offsets in the sorted sample each time.
+    let mut first = [0; MAX_PREFIXES];
+    let mut last = [0; MAX_PREFIXES];
+    for i in 0..m {
+        first[i] = sample[offsets[i]];
+        last[i + 1] = sample[offsets[i + 1] - 1];
+    }
     let bin_cost = |l: usize, r: usize| {
         let count = (offsets[r] - offsets[l]) as f64;
-        let span = sample[offsets[r] - 1] - sample[offsets[l]];
+        let span = last[r] - first[l];
         let width = u64::BITS - span.leading_zeros();
         let penalty = if wide_gap && span >= WORD_SPAN {
             WIDE_PENALTY_BITS
@@ -185,26 +156,96 @@ pub fn learn_bins_dp(
     (lowers, ebits)
 }
 
-fn add_frequent_values(sorted: &[u64], threshold: usize, splitters: &mut Vec<u64>) {
-    // Every run of at least `threshold` values crosses a chunk end. At the
-    // first such end, the run starts inside this chunk. Probe its last
-    // required element, which may be in the final partial chunk.
+fn frequent_runs(
+    sorted: &[u64],
+    threshold: usize,
+) -> impl Iterator<Item = core::ops::Range<usize>> + '_ {
+    // Every qualifying run crosses a chunk end. Its first such chunk
+    // contains the start, even if the run ends in a partial chunk.
     let mut previous = None;
-    for (i, chunk) in sorted.chunks_exact(threshold).enumerate() {
-        let value = chunk[threshold - 1];
-        if previous == Some(value) {
-            continue;
+    sorted
+        .chunks_exact(threshold)
+        .enumerate()
+        .filter_map(move |(i, chunk)| {
+            let value = chunk[threshold - 1];
+            if previous == Some(value) {
+                return None;
+            }
+            previous = Some(value);
+            let start = i * threshold + chunk.partition_point(|&v| v < value);
+            let tail = &sorted[start..];
+            if tail.get(threshold - 1) != Some(&value) {
+                return None;
+            }
+            let end = start + threshold + tail[threshold..].partition_point(|&v| v == value);
+            Some(start..end)
+        })
+}
+
+/// Select candidate boundaries in the sorted sample. A frequent value needs
+/// both ends of its run as candidates to give the DP a zero-bit option.
+/// Also return whether a tail gap needs wider than single-word reads.
+pub(crate) fn sample_intervals(
+    sample: &[u64],
+    offsets: &mut [usize; MAX_PREFIXES],
+) -> (usize, bool) {
+    let n = sample.len();
+    let mut frequent = Vec::new();
+    let mut quantiles = Vec::with_capacity(QUANTILE_SPLITS);
+    // Divide before multiplying so the quantile positions also fit usize
+    // for large externally supplied samples.
+    let quantile =
+        |k: usize| (n / QUANTILE_SPLITS) * k + (n % QUANTILE_SPLITS) * k / QUANTILE_SPLITS;
+    let mut prev = sample[0];
+    let mut start = 0;
+    for k in 1..QUANTILE_SPLITS {
+        let i = quantile(k);
+        let value = sample[i];
+        if value != prev {
+            start += sample[start..i].partition_point(|&v| v < value);
+            quantiles.push(start);
+            prev = value;
         }
-        previous = Some(value);
-        let start = chunk.partition_point(|&v| v < value);
-        let chunk_end = (i + 1) * threshold - 1;
-        if sorted.get(chunk_end + start) == Some(&value) {
-            splitters.push(value);
-            if let Some(next) = value.checked_add(1) {
-                splitters.push(next);
+    }
+
+    for run in frequent_runs(sample, (n / 512).max(2)) {
+        let start = run.start;
+        let end = run.end;
+        if run.len() >= (n / 300).max(2) || isolated(sample, start, end) {
+            frequent.push((run.len(), start));
+        }
+    }
+
+    let mut splits = Vec::with_capacity(MAX_PREFIXES);
+    splits.push(0);
+    splits.push(n);
+    // Give tail gaps priority over the frequency and quantile budgets.
+    if sample[n - 1] - sample[0] >= WORD_SPAN {
+        for cut in wide_tail_cuts(sample) {
+            if splits.last() != Some(&cut) {
+                splits.push(cut);
             }
         }
     }
+    let wide_gap = splits.len() > 2;
+    let limit = (MAX_PREFIXES - splits.len()) / 2;
+    if frequent.len() > limit {
+        frequent.select_nth_unstable_by(limit, |a, b| b.cmp(a));
+        frequent.truncate(limit);
+    }
+    for (count, start) in frequent {
+        splits.extend([start, start + count]);
+    }
+    splits.sort_unstable();
+    splits.dedup();
+    quantiles.retain(|q| splits.binary_search(q).is_err());
+    let count = (MAX_PREFIXES - splits.len()).min(quantiles.len());
+    for k in 0..count {
+        splits.push(quantiles[k * quantiles.len() / count]);
+    }
+    splits.sort_unstable();
+    offsets[..splits.len()].copy_from_slice(&splits);
+    (splits.len() - 1, wide_gap)
 }
 
 /// Set `parent[j]` to the start of each bin on the cheapest path to `m`.
@@ -306,10 +347,10 @@ fn isolated(sample: &[u64], start: usize, end: usize) -> bool {
         && sample[end] - sample[start] > u64::from(u32::MAX)
 }
 
-/// When isolated values can fill half the bin budget, many intervals
-/// compete for singleton bins. Avoid the second DP over every bin count.
+/// Preserving both ends of repeated runs can make even the first DP
+/// expensive. Prefer local merges once isolated runs fill half the budget.
 fn prefer_merges(sample: &[u64], offsets: &[usize]) -> bool {
-    if offsets.len() <= MAX_DP_BINS + 1 {
+    if offsets.len() <= MAX_DP_BINS / 2 + 1 {
         return false;
     }
     offsets
@@ -398,7 +439,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn frequent_values_match_full_run_counts_at_every_alignment() {
+    fn frequent_runs_match_full_run_counts_at_every_alignment() {
         for threshold in 2..=12 {
             for prefix in 0..threshold {
                 for len in 0..=3 * threshold {
@@ -408,17 +449,76 @@ mod tests {
                     sample.extend(core::iter::repeat_n(u64::MAX, threshold));
 
                     let mut expected = Vec::new();
+                    let mut start = 0;
                     for run in sample.chunk_by(|a, b| a == b) {
                         if run.len() >= threshold {
-                            expected.push(run[0]);
-                            expected.extend(run[0].checked_add(1));
+                            expected.push(start..start + run.len());
                         }
+                        start += run.len();
                     }
-                    let mut actual = Vec::new();
-                    add_frequent_values(&sample, threshold, &mut actual);
+                    let actual: Vec<_> = frequent_runs(&sample, threshold).collect();
                     assert_eq!(actual, expected);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn isolated_run_below_the_usual_frequency_cutoff_gets_both_boundaries() {
+        // The first quantile is at row 19. The six copies are below the
+        // ordinary frequency cutoff. Only a wide gap justifies both cuts.
+        for gap in [1024, 1u64 << 40] {
+            let mut sample = vec![0; 6];
+            sample.extend([gap; 6]);
+            sample.extend(2 * gap..2 * gap + 3060);
+            let mut offsets = [0; MAX_PREFIXES];
+            let (m, _) = sample_intervals(&sample, &mut offsets);
+            assert_eq!(
+                offsets[..=m].windows(2).any(|w| w == [6, 12]),
+                gap > u64::from(u32::MAX)
+            );
+        }
+    }
+
+    #[test]
+    fn wide_tails_keep_both_cuts_under_pressure() {
+        let mut sample = vec![0];
+        for v in 0..200u64 {
+            sample.extend([WORD_SPAN * 2 + (v << 40); 64]);
+        }
+        sample.push(u64::MAX);
+        let mut offsets = [0; MAX_PREFIXES];
+        let (m, wide) = sample_intervals(&sample, &mut offsets);
+        assert!(wide);
+        assert_eq!(offsets[1], 1);
+        assert_eq!(offsets[m - 1], sample.len() - 1);
+        assert!(offsets[..=m].windows(2).all(|w| w[0] < w[1]));
+        let (lo, widths) = learn_bins_dp(&mut sample, 262_144, 0, u64::MAX);
+        assert!(lo.len() <= MAX_DP_BINS * 2 + 1);
+        for v in sample {
+            let i = lo.partition_point(|&x| x <= v) - 1;
+            assert!(u64::BITS - (v - lo[i]).leading_zeros() <= u32::from(widths[i]));
+        }
+    }
+
+    #[test]
+    fn frequent_runs_keep_both_endpoints_under_splitter_pressure() {
+        let mut sample = Vec::new();
+        for v in 0..300u64 {
+            sample.extend(core::iter::repeat_n(
+                v << 40,
+                if v % 3 == 0 { 80 } else { 20 },
+            ));
+        }
+        let mut offsets = [0; MAX_PREFIXES];
+        let (m, _) = sample_intervals(&sample, &mut offsets);
+        let cuts = &offsets[..=m];
+        assert_eq!(cuts[0], 0);
+        assert_eq!(cuts[m], sample.len());
+        assert!(cuts.windows(2).all(|p| p[0] < p[1]));
+        for start in (0..sample.len()).step_by(120) {
+            assert!(cuts.contains(&start));
+            assert!(cuts.contains(&(start + 80)));
         }
     }
 
@@ -431,13 +531,20 @@ mod tests {
     }
 
     #[test]
-    fn merge_selection_requires_both_pressure_and_isolated_repeats() {
+    fn merge_selection_counts_only_isolated_interior_runs() {
         let offsets: Vec<_> = (0..=MAX_DP_BINS + 1).map(|i| 2 * i).collect();
         let sample: Vec<_> = (0..=MAX_DP_BINS)
             .flat_map(|i| [(i as u64) << 40; 2])
             .collect();
         assert!(prefer_merges(&sample, &offsets));
-        assert!(!prefer_merges(&sample, &offsets[..=MAX_DP_BINS]));
+        // The first and last runs have only one neighbour each.
+        for interior in [MAX_DP_BINS / 2 - 1, MAX_DP_BINS / 2] {
+            let end = interior + 2;
+            assert_eq!(
+                prefer_merges(&sample[..offsets[end]], &offsets[..=end]),
+                interior >= MAX_DP_BINS / 2
+            );
+        }
         let dense: Vec<_> = sample.iter().map(|v| v >> 40).collect();
         assert!(!prefer_merges(&dense, &offsets));
     }
