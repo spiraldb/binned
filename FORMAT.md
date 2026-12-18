@@ -9,13 +9,13 @@ This document defines **format v1**: the exact byte and bit layout produced and 
 `binned` codec, along with the host-container contract (such as Vortex `vortex.binned`) and
 extension rules.
 
-> [!IMPORTANT]
-> **Format v1 is frozen.** This document, together with the test vectors in
-> [`tests/fixtures/v1`](tests/fixtures/v1), defines it. Every v1 reader must decode every vector
-> forever. Vectors are append-only: CI fails when a pull request changes or deletes one, unless the
-> pull request carries the `format-change` label. Later changes follow the
-> [extension rules](#extension-rules). The crate's Rust API is versioned separately from the
-> format and may still change while releases carry a `-unstable.N` suffix.
+> [!WARNING]
+> **Format v1 is defined but not frozen yet.** This document, together with the test vectors in
+> [`tests/fixtures/v1`](tests/fixtures/v1), defines it, and the crate's reader and writer follow
+> it. Until it is frozen, any `-unstable.N` release may still change these bytes. A change to
+> the format updates this document and regenerates the vectors in the same pull request, so the
+> diff shows exactly which bytes moved. Once frozen, the [extension rules](#extension-rules)
+> govern every later change.
 
 The crate exposes the format through `binned::format`: `ValueType`, `TableKind` and `Layout` hold
 the wire discriminants, `BinnedParts::validate` checks every structural rule below, and
@@ -258,9 +258,12 @@ three streams in hex, and the raw bits of each value. Each vector is checked in 
 4. The writer, given the stored table, reproduces the stored bytes exactly.
 
 To add a vector, append a case to `tests/format_v1.rs` and run
-`cargo test --test format_v1 -- --ignored bless`. Bless writes only missing files.
+`cargo test --test format_v1 -- --ignored bless`. Bless rewrites every vector from its case,
+so a format change shows up as a diff in `tests/fixtures/v1`.
 
 ## Extension rules
+
+These rules apply once v1 is frozen.
 
 - Every v1 column, and every vector in `tests/fixtures/v1`, remains readable forever.
 - A new bin-table kind or remainder layout takes a new `table` or `layout` value. Readers that
@@ -268,7 +271,7 @@ To add a vector, append a case to `tests/format_v1.rs` and run
 - An optional addition that combines with any table and layout takes a new `features` bit.
   Readers that do not know a set bit reject the column.
 - A change that makes some v1 column decode differently is a new format version, not a v1
-  extension. It needs the `format-change` label and new vectors.
+  extension, with its own vectors.
 - Host containers MUST ignore unknown trailing children beyond their declared child count.
 
 ![Extension points: new table and layout values and feature bits, which readers that do not know them reject](docs/format-v1/extension.svg)

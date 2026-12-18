@@ -1,4 +1,4 @@
-# binned format v1 test vector. Never edit or delete: add a new vector instead.
+# binned format v1 test vector. Generated: run `cargo test --test format_v1 -- --ignored bless`.
 value_type 7
 table 1
 layout 0

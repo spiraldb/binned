@@ -439,7 +439,7 @@ sections = [
     ("reading", "Readers validate once, then decode safely", READ, """
 <p><code>validate()</code> checks every structural rule with one pass over <code>bin_ids</code>. After it passes, no read leaves <code>raw_bits</code>. <code>check_values()</code> also checks that each row lies in its bin, below the next lower bound, without overflow and within the type. Writers must meet those rules, but memory safety never depends on them.</p>"""),
     ("extending", "Room to grow without breaking v1", EXT, """
-<p>A new bin table or remainder layout takes a new <code>table</code> or <code>layout</code> value. An addition that combines with any of them takes a <code>features</code> bit. Readers reject what they do not know, so old readers fail loudly instead of decoding wrong values. The 17 test vectors in <code>tests/fixtures/v1</code> are append-only, and CI blocks edits without the <code>format-change</code> label.</p>"""),
+<p>A new bin table or remainder layout takes a new <code>table</code> or <code>layout</code> value. An addition that combines with any of them takes a <code>features</code> bit. Readers reject what they do not know, so old readers fail loudly instead of decoding wrong values. Format v1 is defined but not frozen yet: until it is, a change updates <code>FORMAT.md</code> and regenerates the 17 test vectors in <code>tests/fixtures/v1</code>.</p>"""),
 ]
 
 nav = "".join(f'<a href="#{sid}">{escape(h.split(":")[0].split(",")[0])}</a>' for sid, h, _, _ in sections)

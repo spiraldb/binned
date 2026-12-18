@@ -4,8 +4,8 @@
 //! Golden test vectors for format v1.
 //!
 //! Each file in `tests/fixtures/v1` holds the metadata, streams and decoded values of one column.
-//! Once committed, a vector never changes: readers must decode it forever. Add a case to
-//! [`cases`] and run `cargo test --test format_v1 -- --ignored bless` to write its file.
+//! Add or change a case in [`cases`] and run `cargo test --test format_v1 -- --ignored bless` to
+//! rewrite every file, so a format change shows up as a diff of the vectors.
 
 #![expect(clippy::tests_outside_test_module, reason = "integration test crate")]
 
@@ -72,7 +72,7 @@ impl Vector {
         };
         let list = |items: Vec<String>| items.join(",");
         let mut s = String::from(
-            "# binned format v1 test vector. Never edit or delete: add a new vector instead.\n",
+            "# binned format v1 test vector. Generated: run `cargo test --test format_v1 -- --ignored bless`.\n",
         );
         let _ = writeln!(s, "value_type {}", self.value_type as u8);
         let _ = writeln!(s, "table {}", self.table as u8);
@@ -218,7 +218,7 @@ fn f64_bits(values: &[f64]) -> Vec<u64> {
     values.iter().map(|x| x.to_bits()).collect()
 }
 
-/// Every vector, by file name. Append new cases; never change existing ones.
+/// Every vector, by file name.
 fn cases() -> Vec<(&'static str, Vector)> {
     let wide: Vec<u64> = vec![
         0,
@@ -542,14 +542,11 @@ fn cases_match_their_vectors() {
 }
 
 #[test]
-#[ignore = "writes missing vectors; run with --ignored bless"]
+#[ignore = "rewrites every vector; run with --ignored bless"]
 fn bless() {
     std::fs::create_dir_all(fixture_dir()).unwrap();
     for (name, case) in cases() {
         check_vector(name, &case);
-        let path = fixture_path(name);
-        if !path.exists() {
-            std::fs::write(&path, case.to_text()).unwrap();
-        }
+        std::fs::write(fixture_path(name), case.to_text()).unwrap();
     }
 }
