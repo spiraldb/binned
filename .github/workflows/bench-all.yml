@@ -10,7 +10,20 @@ concurrency:
 on:
   pull_request:
     types: [labeled, synchronize, reopened]
-  workflow_dispatch: { }
+  workflow_dispatch:
+    inputs:
+      cost_samples:
+        description: Number of layout samples per CPU (0 skips calibration)
+        type: number
+        default: 0
+      cost_seed:
+        description: Layout permutation seed
+        type: number
+        default: 42
+      cost_skip:
+        description: First position in the permutation
+        type: number
+        default: 0
 
 permissions:
   contents: read
@@ -65,6 +78,16 @@ jobs:
           PYTHONPATH="$RUNNER_TEMP/packages" python3 scripts/fetch_bench_data.py
       - name: Compare Binned builds on one CPU
         run: bash scripts/bench-all.sh
+      - name: Calibrate Binned decode costs
+        if: github.event_name == 'workflow_dispatch' && inputs.cost_samples > 0
+        env:
+          SAMPLES: ${{ inputs.cost_samples }}
+          SEED: ${{ inputs.cost_seed }}
+          SKIP: ${{ inputs.cost_skip }}
+        run: |
+          export PYTHONPATH="$RUNNER_TEMP/packages"
+          python3 -c 'import numpy' || python3 -m pip install --quiet --target "$PYTHONPATH" numpy==2.3.5
+          bash scripts/bench-cost.sh
       - name: Report per-input results
         env:
           FAMILY: ${{ matrix.family }}
@@ -87,6 +110,7 @@ jobs:
             details.md
             base-sha
             results/*.tsv
+            results/*.rates
           retention-days: 7
 
   comment:

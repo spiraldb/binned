@@ -58,6 +58,7 @@ jobs:
         run: |
             cargo test --workspace --all-features
             cargo test --workspace
+            cargo test --example cost
       - name: Rust Test (aarch64 SVE)
         if: matrix.os == 'ubuntu-24.04-arm'
         env:

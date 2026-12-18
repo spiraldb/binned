@@ -14,11 +14,13 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
+pub mod cost;
 pub mod dp;
 mod encode;
 pub mod float;
 pub mod pack;
 pub mod pow2;
+pub mod search;
 mod simd;
 mod stats;
 
@@ -168,6 +170,154 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn search_trades_table_bytes_for_singleton_decode() {
+        use crate::cost::DecodeModel;
+        use crate::search::{Input, Search};
+        let mut search = Search {
+            model: DecodeModel::NEON,
+            decodes: 0.,
+            ns_per_byte: 1.,
+        };
+        let values: Vec<u64> = (0..100).collect();
+        let size = search.encode(Input::U64(&values), 7);
+        assert_ne!(size.max_ebits, 0);
+        search.decodes = 100.;
+        let speed = search.encode(Input::U64(&values), 7);
+        assert_eq!(speed.max_ebits, 0);
+        let priced = search.encode_with(Input::U64(&values), 7, |ids, m| {
+            if m.table_bytes == 0 {
+                ids.len() as f64
+            } else {
+                1e6
+            }
+        });
+        assert!(priced.pow2_table);
+        search.ns_per_byte = 0.;
+        let mut called = false;
+        let time_only = search.encode_with(Input::U64(&values), 7, |_, _| {
+            called = true;
+            0.
+        });
+        assert!(!called);
+        assert_eq!(time_only.max_ebits, 0);
+        for enc in [size, speed, priced, time_only] {
+            assert_eq!(decode_all_u64(&enc, 7), values);
+        }
+    }
+
+    #[test]
+    fn search_can_trade_remainder_bits_for_one_shared_cursor() {
+        use crate::cost::{DecodeModel, TERMS};
+        use crate::search::{Input, Search};
+        let search = Search {
+            model: DecodeModel::M3_MAX,
+            decodes: 1.,
+            ns_per_byte: 1.,
+        };
+        let values: Vec<_> = (0..8195u64)
+            .map(|i| {
+                let noise = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                if i % 2 == 0 {
+                    noise & ((1 << 32) - 1)
+                } else {
+                    (1 << 47) + (noise & ((1 << 29) - 1))
+                }
+            })
+            .collect();
+        let index = TERMS
+            .iter()
+            .position(|&name| name == "uniform_int")
+            .expect("uniform rate");
+        let mut priced = Vec::new();
+        let encoded = search.encode_with(Input::U64(&values), 8192, |ids, m| {
+            if search.model.features(m)[index] > 0. {
+                priced = ids.to_vec();
+                0.
+            } else {
+                1e9
+            }
+        });
+        assert_eq!(encoded.bin_ids, priced);
+        assert!(encoded.ebits.len() > 1);
+        assert!(encoded.ebits.iter().all(|&w| w == encoded.max_ebits));
+        assert_eq!(decode_all_u64(&encoded, 8192), values);
+    }
+
+    #[test]
+    fn search_prices_the_same_merged_ids_it_packs() {
+        use crate::cost::DecodeModel;
+        use crate::search::{Input, Search};
+        let search = Search {
+            model: DecodeModel::NEON,
+            decodes: 0.,
+            ns_per_byte: 1.,
+        };
+        let values: Vec<_> = (0..2048u64).map(|i| (i % 96) << 40).collect();
+        let mut priced = Vec::new();
+        let enc = search.encode_with(Input::U64(&values), 257, |ids, m| {
+            if m.table_bytes == 64 * 9 {
+                priced = ids.to_vec();
+                0.
+            } else {
+                1e6
+            }
+        });
+        assert_eq!(enc.lowers.len(), 64);
+        assert_eq!(enc.bin_ids, priced);
+        assert_eq!(decode_all_u64(&enc, 257), values);
+    }
+
+    #[test]
+    fn search_preserves_typed_values_and_block_edges() {
+        use crate::cost::DecodeModel;
+        use crate::search::{Input, Search};
+        let search = Search {
+            model: DecodeModel::X86_V4,
+            decodes: 1.,
+            ns_per_byte: 1.5,
+        };
+        let signed = [i64::MIN, -1, 0, 2, i64::MAX];
+        let single = [-0.0f32, 0.25, -1.0, f32::INFINITY, f32::NAN];
+        let double = [
+            -0.0f64,
+            0.25,
+            -1.0,
+            f64::INFINITY,
+            f64::from_bits(0x7ff8_0000_0000_0001),
+        ];
+        let many: Vec<u64> = (0..1025u64)
+            .map(|x| x.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            .collect();
+        for block in [0, 1, 7, 128, DEFAULT_BLOCK_SIZE] {
+            let decode = |input| {
+                let enc = search.encode(input, block);
+                assert!(!enc.pow2_table || matches!(input, Input::U64(_)));
+                (decode_all_u64(&enc, block.max(1)), enc.tz)
+            };
+            assert_eq!(decode(Input::U64(&[])).0, [0u64; 0]);
+            assert_eq!(decode(Input::U64(&many)).0, many);
+            assert_eq!(
+                decode(Input::I64(&signed)).0,
+                signed.map(|v| (v as u64) ^ (1 << 63))
+            );
+            let (q, t) = decode(Input::F32(&single));
+            for (x, v) in q.into_iter().zip(single) {
+                assert_eq!(
+                    ordered_quant_to_f32(x, t, u32::MAX >> t, 1 << (31 - t)).to_bits(),
+                    v.to_bits()
+                );
+            }
+            let (q, t) = decode(Input::F64(&double));
+            for (x, v) in q.into_iter().zip(double) {
+                assert_eq!(
+                    ordered_quant_to_f64(x, t, u64::MAX >> t, 1 << (63 - t)).to_bits(),
+                    v.to_bits()
+                );
+            }
+        }
     }
 
     #[test]

@@ -68,7 +68,9 @@ dependencies = [
  "codspeed-divan-compat",
  "fastlanes",
  "hegeltest",
+ "libc",
  "pco",
+ "pivco",
  "rand 0.9.5",
  "zstd",
 ]
@@ -547,6 +549,15 @@ dependencies = [
  "dtype_dispatch",
  "half",
  "rand_xoshiro",
+]
+
+[[package]]
+name = "pivco"
+version = "0.1.0-unstable.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4f5d74c86bd9ed0dcf17cb182e57c64c25c0f33400d398168c6cdee5f684792"
+dependencies = [
+ "num-traits",
 ]
 
 [[package]]

@@ -222,6 +222,10 @@ impl PackTable {
     }
 }
 
+pub(crate) fn symbols(ordered: &[u64], lowers: &[u64], ebits: &[u8], ids: &mut [u8]) {
+    PackTable::new(ordered.len(), lowers, ebits).symbols(ordered, ids);
+}
+
 /// Packs `ordered` values into `(bin_ids, raw_lane_offsets, raw_bits)` with `block_size`-row blocks.
 #[must_use]
 pub fn pack_4way_from_ordered(
