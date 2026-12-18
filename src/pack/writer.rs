@@ -29,7 +29,7 @@ impl LaneWriter {
         Self {
             lanes: core::array::from_fn(|_| vec![0; bytes]),
             dirty: [0; 4],
-            // Wide kernels OR into the scratch buffer. Narrow kernels overwrite it.
+            // The wide Pow2 fallback ORs remainders into the scratch buffer.
             clear: max_ebits > 56,
             offsets: Vec::with_capacity((blocks * 4 + 1) * 4),
             raw: Vec::with_capacity((n * width).div_ceil(8) + blocks * 4 + SLACK),
@@ -43,6 +43,12 @@ impl LaneWriter {
                 lane[..len].fill(0);
             }
         }
+        self.overwrite_lanes()
+    }
+
+    /// The caller overwrites every output byte, including partial bytes.
+    #[inline]
+    pub(crate) fn overwrite_lanes(&mut self) -> [&mut [u8]; 4] {
         self.lanes.each_mut().map(Vec::as_mut_slice)
     }
 
