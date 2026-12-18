@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-unstable.4](https://github.com/spiraldb/binned/compare/v0.1.0-unstable.3...v0.1.0-unstable.4) - 2026-12-18
+
+### Other
+
+- Rewrite the README around usage and the format guide ([#46](https://github.com/spiraldb/binned/pull/46))
+- Define format v1 ([#41](https://github.com/spiraldb/binned/pull/41))
+- highlight repeatable gains and regressions in Actions comments ([#40](https://github.com/spiraldb/binned/pull/40))
+- isolate Binned and pair SIMD runs on Intel and Graviton ([#38](https://github.com/spiraldb/binned/pull/38))
+- *(pack)* batch bin lookups before packing remainders ([#34](https://github.com/spiraldb/binned/pull/34))
+
 ## [0.1.0-unstable.3](https://github.com/spiraldb/binned/compare/v0.1.0-unstable.2...v0.1.0-unstable.3) - 2026-12-16
 
 ### Other
