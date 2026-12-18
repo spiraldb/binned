@@ -61,12 +61,12 @@ def run(base, pr):
 
 
 def paired_medians(data):
-    """Return base and PR medians in ns for the existing CodSpeed table."""
+    """Return base and PR medians in ns and the paired PR/base time ratios."""
     groups = data["groups"]
     if tuple(g["order"] for g in groups) != ORDERS:
         raise ValueError("Missing or out-of-order benchmark groups")
 
-    base, pr = {}, {}
+    base, pr, ratios = {}, {}, {}
     for name in groups[0]["runs_us"][0]:
         # Each side runs twice, symmetrically around the midpoint of its group.
         # Compare the medians of these group timings using the usual % formula.
@@ -82,7 +82,8 @@ def paired_medians(data):
                 timings[side].append(median(values))
         base[name] = median(timings["A"]) * 1000
         pr[name] = median(timings["B"]) * 1000
-    return base, pr
+        ratios[name] = [b / a for a, b in zip(timings["A"], timings["B"], strict=True)]
+    return base, pr, ratios
 
 
 if __name__ == "__main__":

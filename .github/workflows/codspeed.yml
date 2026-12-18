@@ -55,6 +55,7 @@ jobs:
               - "benches/**"
               - ".cargo/**"
               - "scripts/*benchmark_report.py"
+              - "scripts/benchmark_markers.py"
               - "scripts/paired_bench.py"
               - "scripts/bench-taskset.sh"
               - "scripts/setup-benchmark.sh"

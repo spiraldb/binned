@@ -8,6 +8,8 @@ import csv
 import math
 from statistics import geometric_mean, median
 
+from benchmark_markers import timing_marker
+
 METRICS = ("bits", "encode", "decode")
 
 
@@ -44,19 +46,15 @@ def cell(head, base, *, size):
     if not base:
         return value
     ratios = [h / b for h, b in zip(head, base, strict=True)]
-    change = 100 * (median(ratios) - 1)
+    ratio = median(ratios)
+    change = 100 * (ratio - 1)
     digits = 2 if size else 1
     if round(change, digits) == 0:
         return value
-    # Size is deterministic. Color speed only when >= 75% of the pairs
-    # clear the same 2% threshold. Always show the measured median.
-    required = math.ceil(0.75 * len(ratios))
-    marker = ""
-    faster = sum(r >= 1.02 for r in ratios) >= required
-    slower = sum(r <= 0.98 for r in ratios) >= required
-    if size or faster or slower:
-        better = change < 0 if size else change > 0
-        marker = "🟢 " if better else "🔴 "
+    if size:
+        marker = "🟢 " if change < 0 else "🔴 "
+    else:
+        marker = timing_marker(ratio, ratios, lower_is_better=False)
     return f"{value} ({marker}{change:+.{digits}f}%)"
 
 

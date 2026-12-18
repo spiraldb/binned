@@ -32,7 +32,9 @@ The PR comment shows bits per value including raw byte IDs (lower is better) and
 encode and decode GB/s (higher is better). Each run takes the geometric mean
 across columns in a suite. The table shows median throughput and the median
 PR/base change across six alternating pairs. Speed changes get color when at
-least five pairs agree on a change of 2% or more. The job summaries show each
+least five pairs agree on a change of 2% or more. 🟢 marks improvements and
+🔴 marks regressions. Expand the comment to see individual inputs that cross
+these thresholds, even when the suite average is flat. The job summaries show each
 input and the artifacts contain the raw TSV files.
 
 Run `cargo run --locked --release --example compare -- --binned-only --tsv` locally.
@@ -51,7 +53,8 @@ runner alternates base–PR–PR–base and PR–base–base–PR for 12 groups.
 its median of 100 samples. Each group compares the two PR timings with the two base timings.
 
 The comment shows the median of the 12 group times for each build in µs, followed by the
-percentage change from base to PR. Lower is better. A warning marks slowdowns over 5%.
+percentage change from base to PR. Lower is better. 🟢 marks faster times and 🔴 marks
+slower times when the medians and at least nine groups agree on a change of 2% or more.
 The per-target artifacts include `paired.json` with the process medians.
 
 ## License

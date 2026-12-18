@@ -120,7 +120,7 @@ jobs:
             echo "PR \`${HEAD_SHA:0:7}\` vs base \`${base:0:7}\` · [Per-input results and TSVs]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
             echo
             echo "**Size ↓** Lower is better. **Encode and decode ↑** Higher is better."
-            echo "🟢 better · 🔴 worse. Speed needs a ≥2% change in the same direction in 5 of 6 alternating pairs for color."
+            echo "🟢 Better · 🔴 Worse. Speed changes need at least 2% in the same direction in 5 of 6 pairs for color."
             echo
             echo "| CPU | Suite | Bits/value ↓ | Encode GB/s ↑ | Decode GB/s ↑ |"
             echo "| --- | --- | ---: | ---: | ---: |"
@@ -130,6 +130,18 @@ jobs:
             done
             echo
             echo "Geometric means across columns with uncompressed bin IDs. Changes are median paired ratios."
+            echo
+            if grep -hE '🟢|🔴' reports/*/details.md > changes.md; then
+              echo "<details><summary>Individual inputs with highlighted changes</summary>"
+              echo
+              echo "| CPU | Input | Bits/value ↓ | Encode GB/s ↑ | Decode GB/s ↑ |"
+              echo "| --- | --- | ---: | ---: | ---: |"
+              cat changes.md
+              echo
+              echo "</details>"
+            else
+              echo "No individual inputs crossed the thresholds."
+            fi
           } > comment.md
       - name: Update benchmark comment
         if: hashFiles('comment.md') != ''
