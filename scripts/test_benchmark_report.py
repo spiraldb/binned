@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from benchmark_report import medians, report
+from benchmark_report import comparison, medians, report
 from paired_bench import ORDERS, paired_medians, parse_divan
 
 
@@ -24,7 +24,7 @@ def write_profile(directory, feature, times):
 
 
 class ReportTests(unittest.TestCase):
-    def test_matches_by_name_and_flags_only_regressions_over_five_percent(self):
+    def test_matches_by_name_and_leaves_unpaired_results_unmarked(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for feature, time in [
@@ -40,7 +40,7 @@ class ReportTests(unittest.TestCase):
                     directory, feature, {"encode": 1000, "decode": time, "new": 3000}
                 )
             table = report(root)
-            self.assertIn("1.00 → 1.05 (+5.0%) | 1.00 → 1.06 (⚠️ +6.0%)", table)
+            self.assertIn("1.00 → 1.05 (+5.0%) | 1.00 → 1.06 (+6.0%)", table)
             self.assertIn("1.00 → 0.90 (-10.0%) | 1.00 → 0.80 (-20.0%)", table)
             self.assertIn("2.00 → 1.00 (-50.0%)", table)
             self.assertIn("3.00 (new)", table)
@@ -76,6 +76,13 @@ class PairedTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 parse_divan(value)
 
+    def test_time_color_requires_nine_matching_groups_and_matching_medians(self):
+        self.assertIn("🟢 -2.0%", comparison(100, 98, [0.98] * 9 + [1.01] * 3))
+        self.assertIn("🔴 +2.0%", comparison(100, 102, [1.02] * 9 + [0.99] * 3))
+        self.assertIn("(+4.0%)", comparison(100, 104, [1.04] * 8 + [0.98] * 4))
+        self.assertIn("(+1.0%)", comparison(100, 101, [1.01] * 12))
+        self.assertIn("(-2.0%)", comparison(100, 98, [1.03] * 9 + [0.90] * 3))
+
     def test_paired_runs_use_the_existing_numeric_table(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -93,7 +100,7 @@ class PairedTests(unittest.TestCase):
             self.assertEqual(table.count("| Benchmark |"), 1)
             self.assertIn(
                 "| `decode` | 100.00 → 101.50 (+1.5%) | 100.00 → 100.00 (+0.0%) | "
-                "100.00 → 93.00 (-7.0%) | 100.00 → 106.00 (⚠️ +6.0%) |",
+                "100.00 → 93.00 (🟢 -7.0%) | 100.00 → 106.00 (🔴 +6.0%) |",
                 table,
             )
             self.assertNotIn("1.00 → 1.50", table)

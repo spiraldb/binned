@@ -8,6 +8,7 @@ import math
 import sys
 from pathlib import Path
 
+from benchmark_markers import timing_marker
 from paired_bench import paired_medians
 
 
@@ -34,7 +35,7 @@ def medians(directory, feature):
     return base, pr
 
 
-def comparison(base, pr):
+def comparison(base, pr, ratios):
     if base is None and pr is None:
         return "—"
     if base is None:
@@ -42,7 +43,9 @@ def comparison(base, pr):
     if pr is None:
         return f"{base / 1000:.2f} (removed)"
     delta = 100 * (pr - base) / base
-    flag = "⚠️ " if delta > 5 else ""
+    # Keep the displayed change between the two medians. Only mark it
+    # when the individual paired groups support the same direction.
+    flag = timing_marker(pr / base, ratios, lower_is_better=True)
     if abs(delta) < 0.05:
         delta = 0.0
     return f"{base / 1000:.2f} → {pr / 1000:.2f} ({flag}{delta:+.1f}%)"
@@ -56,20 +59,26 @@ def report(root):
     for feature in features:
         directory = root / f"codspeed-{feature}"
         if paired:
-            base, pr = paired_medians(json.loads((directory / "paired.json").read_text()))
+            base, pr, ratios = paired_medians(json.loads((directory / "paired.json").read_text()))
         else:
             base, pr = medians(directory, feature)
-        pairs.append((base, pr))
+            ratios = {}
+        pairs.append((base, pr, ratios))
         names.update(base, pr)
 
     lines = [
-        "Median time in µs, base → PR. Lower is better. ⚠️ marks slowdowns over 5%.",
+        "Median time in µs, base → PR. **Lower is better.**",
+        "🟢 Faster · 🔴 Slower. Color requires a change of at least 2% in the same direction "
+        "in at least 9 of 12 groups." if paired else "Unpaired measurements are unmarked.",
         "",
         "| Benchmark | x86_v4 (AVX-512) | x86_v3 (AVX2) | NEON | SVE |",
         "| --- | ---: | ---: | ---: | ---: |",
     ]
     for name in sorted(names):
-        cells = [comparison(base.get(name), pr.get(name)) for base, pr in pairs]
+        cells = [
+            comparison(base.get(name), pr.get(name), ratios.get(name))
+            for base, pr, ratios in pairs
+        ]
         label = name.replace("|", r"\|").replace("`", "'").replace("\n", " ")
         lines.append(f"| `{label}` | {' | '.join(cells)} |")
     return "\n".join(lines)
