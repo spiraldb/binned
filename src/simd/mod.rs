@@ -5,7 +5,8 @@
 //!
 //! On x86-64, BMI2 extracts integer remainders and wide unshifted float
 //! remainders. AVX2 and AVX-512 also vectorize the float conversion when
-//! each remainder fits in a single unaligned word.
+//! each remainder fits in a single unaligned word. Zero-width dictionaries
+//! of at most eight (AVX2) or sixteen (AVX-512F) entries use permutations.
 
 use crate::pack::DecodeLuts;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -24,6 +25,8 @@ mod avx2;
 mod avx512;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 mod bmi2;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+mod dictionary;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
 mod neon;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -155,7 +158,14 @@ pub(crate) unsafe fn try_unpack_4way_u64(
     dst: &mut [u64],
 ) -> bool {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
-    if max_ebits > 0 && has_bmi2() {
+    if max_ebits == 0 {
+        // SAFETY: The caller supplies one 64-bit slot per ID and all bit patterns are valid.
+        return unsafe {
+            dictionary::try_expand(syms, luts, dst.as_mut_ptr().cast(), core::convert::identity)
+        };
+    }
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if has_bmi2() {
         // SAFETY: BMI2 was checked and the caller upholds the block bounds.
         unsafe {
             bmi2::unpack(
@@ -205,7 +215,14 @@ pub(crate) unsafe fn try_unpack_4way_i64(
     dst: &mut [i64],
 ) -> bool {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
-    if max_ebits > 0 && has_bmi2() {
+    if max_ebits == 0 {
+        // SAFETY: The caller supplies one 64-bit slot per ID and all bit patterns are valid.
+        return unsafe {
+            dictionary::try_expand(syms, luts, dst.as_mut_ptr().cast(), |u| u ^ (1 << 63))
+        };
+    }
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if has_bmi2() {
         // SAFETY: BMI2 was checked and the caller upholds the block bounds.
         unsafe {
             bmi2::unpack(
@@ -255,6 +272,15 @@ pub(crate) unsafe fn try_unpack_4way_f64(
     tz: u8,
     dst: &mut [f64],
 ) -> bool {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if max_ebits == 0 {
+        // SAFETY: The caller supplies one 64-bit slot per ID and all bit patterns are valid.
+        return unsafe {
+            dictionary::try_expand(syms, luts, dst.as_mut_ptr().cast(), |u| {
+                crate::float::ordered_quant_to_f64(u, tz, u64::MAX >> tz, 1 << (63 - tz)).to_bits()
+            })
+        };
+    }
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     if max_ebits > MAX_SINGLE_WORD_BITS && tz == 0 && has_bmi2() {
         // SAFETY: BMI2 was checked and the caller upholds the block bounds.
