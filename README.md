@@ -29,6 +29,20 @@ These paths use the same block format and public decode functions.
 
 See [`FORMAT.md`](FORMAT.md) for the exact byte and bit layout specification.
 
+## Decode cost and layout search
+
+Use `cost::LayoutMetrics` and `cost::DecodeModel` to predict unpack time from
+bin IDs and widths before packing. The opt-in `search::Search` encoder trades
+estimated compressed bytes against decode time for a target CPU.
+See [calibration, seeded sampling and measured results](COST_MODEL.md).
+
+```sh
+cargo run --locked --release --example cost -- --seed 42 --skip 0 --count 100
+```
+
+Run `cargo run --locked --release --example cost -- --kernels` for a
+[focused sweep of dictionary sizes and remainder widths](COST_MODEL.md#specialized-kernels).
+
 ## Benchmarks
 
 Apply `bench/all` to a same-repository PR to compare Binned against the first parent

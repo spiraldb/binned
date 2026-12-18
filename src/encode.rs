@@ -17,14 +17,9 @@ use crate::pack::pack_4way_from_ordered;
 use crate::pack::pack_4way_streaming;
 use crate::pow2::encode_pow2_u64;
 
-fn encode_learned<T: Copy>(
-    vals: &[T],
-    tz: u8,
-    ordered: impl Fn(T) -> u64,
-    pack: impl FnOnce(&[u64], &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>),
-) -> EncodedBinned {
+pub(crate) fn learn<T: Copy>(vals: &[T], ordered: impl Fn(T) -> u64) -> (Vec<u64>, Vec<u8>) {
     let n = vals.len();
-    let (lowers, ebits) = if n == 0 {
+    if n == 0 {
         (vec![0], vec![0])
     } else {
         let mut min = u64::MAX;
@@ -38,7 +33,16 @@ fn encode_learned<T: Copy>(
         let stride = (n / 16_384).max(1);
         let mut sample: Vec<_> = vals.iter().step_by(stride).copied().map(ordered).collect();
         learn_bins_dp(&mut sample, n, min, max)
-    };
+    }
+}
+
+fn encode_learned<T: Copy>(
+    vals: &[T],
+    tz: u8,
+    ordered: impl Fn(T) -> u64,
+    pack: impl FnOnce(&[u64], &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>),
+) -> EncodedBinned {
+    let (lowers, ebits) = learn(vals, ordered);
     let max_ebits = ebits.iter().copied().max().unwrap_or(0);
     let (bin_ids, raw_lane_offsets, raw_bits) = pack(&lowers, &ebits);
     EncodedBinned {

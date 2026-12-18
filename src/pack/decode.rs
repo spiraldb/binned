@@ -50,13 +50,11 @@ pub fn read_lane_offsets(raw_lane_offsets: &[u8], block_idx: usize) -> [usize; 4
 }
 
 // An unaligned field can start seven bits into the first byte.
-#[cfg(any(test, all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
 pub(crate) const MAX_U32_BITS: u8 = 32 - 7;
 pub(crate) const MAX_SINGLE_WORD_BITS: u8 = 64 - 7;
 
 // Only choose the sparse loop when at least half of four evenly spaced
 // probes are singleton runs. It still checks each chunk before skipping reads.
-#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
 #[inline]
 pub(crate) fn prefer_singleton_loop(syms: &[u8], widths: &[u8]) -> bool {
     if syms.len() < 128 {
@@ -75,7 +73,6 @@ pub(crate) fn prefer_singleton_loop(syms: &[u8], widths: &[u8]) -> bool {
 // all-wide loop for isolated outliers. Incorrect guesses only affect
 // speed: a wide read can handle any width, and the mixed loop checks
 // every group independently.
-#[cfg(any(test, all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
 #[inline]
 pub(crate) fn prefer_wide_loop(ids: &[u8], widths: &[u8]) -> bool {
     ids.len() >= 256
@@ -207,13 +204,6 @@ unsafe fn unpack_scalar<T>(
 
 // A prefix can reject a block cheaply. Always verify the full ID range
 // before using a register table that omits any upper entries.
-#[cfg(all(
-    not(miri),
-    any(
-        target_arch = "x86_64",
-        all(target_arch = "aarch64", target_feature = "neon")
-    )
-))]
 #[inline]
 pub(crate) fn ids_below(ids: &[u8], limit: u8) -> bool {
     ids.len() >= 256
@@ -225,7 +215,6 @@ pub(crate) fn ids_below(ids: &[u8], limit: u8) -> bool {
 // prefix through the largest ID used by this block. A gap with a different
 // width is a conservative miss. A narrow integer gather with a small table
 // is already faster on the measured NEON target.
-#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
 #[inline]
 pub(crate) fn uniform_width(ids: &[u8], widths: &[u8], max: u8, float: bool) -> bool {
     if ids.len() < 256
@@ -670,7 +659,6 @@ mod tests {
         }
     }
 
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
     #[test]
     fn same_width_distinct_bases_and_late_exceptions() {
         for width in 1..=MAX_SINGLE_WORD_BITS {

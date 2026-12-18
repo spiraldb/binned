@@ -14,6 +14,7 @@ pub use decode::unpack_block_4way_i64;
 pub use decode::unpack_block_4way_u64;
 pub use scalar::pack_4way_from_ordered;
 pub use scalar::pack_4way_streaming;
+pub(crate) use scalar::symbols;
 pub(crate) use scalar::write_bits_u128;
 pub(crate) use writer::LaneWriter;
 
