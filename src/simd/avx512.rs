@@ -4,14 +4,26 @@
 //! `x86_64` AVX-512F 4-way interleaved `f64` unpacker (2 quads = 8 `u64` lanes per `__m512i`).
 
 use core::arch::x86_64::__m512i;
+use core::arch::x86_64::_mm_loadl_epi64;
+use core::arch::x86_64::_mm256_loadu_si256;
+use core::arch::x86_64::_mm256_storeu_si256;
 use core::arch::x86_64::_mm512_add_epi64;
 use core::arch::x86_64::_mm512_and_si512;
+use core::arch::x86_64::_mm512_broadcast_i64x4;
+use core::arch::x86_64::_mm512_castsi512_si256;
+use core::arch::x86_64::_mm512_cvtepu8_epi64;
+use core::arch::x86_64::_mm512_i64gather_epi64;
+use core::arch::x86_64::_mm512_loadu_si512;
+use core::arch::x86_64::_mm512_mask_add_epi64;
 use core::arch::x86_64::_mm512_mask_mov_epi64;
 use core::arch::x86_64::_mm512_or_si512;
+use core::arch::x86_64::_mm512_permutexvar_epi64;
 use core::arch::x86_64::_mm512_set_epi64;
 use core::arch::x86_64::_mm512_set1_epi64;
+use core::arch::x86_64::_mm512_shuffle_i64x2;
 use core::arch::x86_64::_mm512_sllv_epi64;
 use core::arch::x86_64::_mm512_srav_epi64;
+use core::arch::x86_64::_mm512_srli_epi64;
 use core::arch::x86_64::_mm512_srlv_epi64;
 use core::arch::x86_64::_mm512_storeu_si512;
 use core::arch::x86_64::_mm512_test_epi64_mask;
@@ -20,6 +32,8 @@ use core::arch::x86_64::_mm512_xor_si512;
 use crate::float::ordered_quant_to_f64;
 use crate::float::ordered_to_f64_tz0;
 use crate::pack::DecodeLuts;
+use crate::pack::decode::ids_below;
+use crate::pack::decode::unpack_fixed;
 
 /// Decodes 2 consecutive quads (8 elements) into a single AVX-512 `__m512i`.
 #[inline]
@@ -178,6 +192,63 @@ unsafe fn decode_tail_u64(
     }
 }
 
+/// Two quads share a vector of duplicated lane cursors. Keep the
+/// widths, lower bounds and masks in registers for IDs below eight.
+#[target_feature(enable = "avx512f")]
+unsafe fn small_f64(
+    syms: &[u8],
+    lane_byte_offs: [usize; 4],
+    raw_bits: &[u8],
+    luts: &DecodeLuts,
+    tz: u8,
+    dst: &mut [f64],
+) {
+    let (octs, tail) = syms.as_chunks::<8>();
+    let (out, rest) = dst.as_chunks_mut::<8>();
+    let mut cursor = lane_byte_offs.map(|offset| (offset * 8) as u64);
+    let width_mask = u64::MAX >> tz;
+    let top_bit = 1u64 << (63 - tz);
+    let wm = _mm512_set1_epi64(width_mask as i64);
+    let top = _mm512_set1_epi64(top_bit as i64);
+    let shift = _mm512_set1_epi64(i64::from(tz));
+    let seven = _mm512_set1_epi64(7);
+
+    // SAFETY: All IDs fit the first eight table entries. The caller
+    // supplies padded lanes, widths <=57, and one output per symbol.
+    unsafe {
+        let widths = _mm512_cvtepu8_epi64(_mm_loadl_epi64(luts.eb.as_ptr().cast()));
+        let lowers = _mm512_loadu_si512(luts.lo.as_ptr().cast());
+        let masks = _mm512_loadu_si512(luts.mask.as_ptr().cast());
+        let mut bits = _mm512_broadcast_i64x4(_mm256_loadu_si256(cursor.as_ptr().cast()));
+        for (ids, values) in octs.iter().zip(out) {
+            let index = _mm512_cvtepu8_epi64(_mm_loadl_epi64(ids.as_ptr().cast()));
+            let width = _mm512_permutexvar_epi64(index, widths);
+            let swapped = _mm512_shuffle_i64x2::<0x4e>(width, width);
+            // Quad 1 starts just after quad 0. Both halves advance by
+            // the sum, independent of the gather and reconstruction.
+            let start = _mm512_mask_add_epi64(bits, 0xf0, bits, swapped);
+            bits = _mm512_add_epi64(bits, _mm512_add_epi64(width, swapped));
+            let word = _mm512_i64gather_epi64::<1>(
+                _mm512_srli_epi64::<3>(start),
+                raw_bits.as_ptr().cast(),
+            );
+            let shifted = _mm512_srlv_epi64(word, _mm512_and_si512(start, seven));
+            let mask = _mm512_permutexvar_epi64(index, masks);
+            let lo = _mm512_permutexvar_epi64(index, lowers);
+            let u = _mm512_add_epi64(lo, _mm512_and_si512(shifted, mask));
+            let flip = _mm512_mask_mov_epi64(wm, _mm512_test_epi64_mask(u, top), top);
+            let result = _mm512_sllv_epi64(_mm512_xor_si512(u, flip), shift);
+            _mm512_storeu_si512(values.as_mut_ptr().cast(), result);
+        }
+        _mm256_storeu_si256(cursor.as_mut_ptr().cast(), _mm512_castsi512_si256(bits));
+        let mut bits = cursor.map(|value| value as usize);
+        unpack_fixed::<false, _>(tail, &mut bits, raw_bits, &luts.eb, rest, |i, word| {
+            let u = luts.lo[i].wrapping_add(word & luts.mask[i]);
+            ordered_quant_to_f64(u, tz, width_mask, top_bit)
+        });
+    }
+}
+
 /// AVX-512F 4-way unpack directly into `f64` (8 lanes/iter) for `1 <= max_ebits <= 57`.
 #[target_feature(enable = "avx512f")]
 pub(crate) unsafe fn unpack_block_4way_f64_avx512(
@@ -189,6 +260,11 @@ pub(crate) unsafe fn unpack_block_4way_f64_avx512(
     dst: &mut [f64],
 ) {
     let blen = syms.len();
+    if ids_below(syms, 8) {
+        // SAFETY: AVX-512F, lane bounds and width limit match this
+        // caller, and every ID fits the register tables.
+        return unsafe { small_f64(syms, lane_byte_offs, raw_bits, luts, tz, dst) };
+    }
     let octs = blen / 8;
     let raw_ptr = raw_bits.as_ptr();
     let dst_ptr = dst.as_mut_ptr();

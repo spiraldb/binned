@@ -24,7 +24,7 @@ one bit cursor across all four lanes. A zero-width bin reduces to a fill.
 On little-endian AArch64, NEON also unpacks 16 variable-width remainders
 at a time for integers and unshifted floats with widths up to 25 bits.
 Different bins with a common width can also share one cursor on NEON.
-Small dictionaries use register lookups on NEON.
+Small dictionaries use register lookups on NEON, AVX2 and AVX-512.
 These paths use the same block format and public decode functions.
 
 See [`FORMAT.md`](FORMAT.md) for the exact byte and bit layout specification.
