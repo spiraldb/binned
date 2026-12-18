@@ -43,6 +43,11 @@ cargo run --locked --release --example cost -- --seed 42 --skip 0 --count 100
 Run `cargo run --locked --release --example cost -- --kernels` for a
 [focused sweep of dictionary sizes and remainder widths](COST_MODEL.md#specialized-kernels).
 
+To benchmark physical layouts with the same IDs, use
+`cargo run --locked --release --example cost -- --layouts --data .bench-data`.
+See [layout experiments and results](LAYOUTS.md) for the lane, width and
+wide-exception comparisons.
+
 ## Benchmarks
 
 Apply `bench/all` to a same-repository PR to compare Binned against the first parent

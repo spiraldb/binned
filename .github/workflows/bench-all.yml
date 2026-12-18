@@ -24,6 +24,10 @@ on:
         description: First position in the permutation
         type: number
         default: 0
+      compare_layouts:
+        description: Compare physical layouts and table sizes
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -78,15 +82,18 @@ jobs:
           PYTHONPATH="$RUNNER_TEMP/packages" python3 scripts/fetch_bench_data.py
       - name: Compare Binned builds on one CPU
         run: bash scripts/bench-all.sh
-      - name: Calibrate Binned decode costs
-        if: github.event_name == 'workflow_dispatch' && inputs.cost_samples > 0
+      - name: Measure Binned decode costs and layouts
+        if: github.event_name == 'workflow_dispatch' && (inputs.cost_samples > 0 || inputs.compare_layouts)
         env:
+          COMPARE_LAYOUTS: ${{ inputs.compare_layouts }}
           SAMPLES: ${{ inputs.cost_samples }}
           SEED: ${{ inputs.cost_seed }}
           SKIP: ${{ inputs.cost_skip }}
         run: |
           export PYTHONPATH="$RUNNER_TEMP/packages"
-          python3 -c 'import numpy' || python3 -m pip install --quiet --target "$PYTHONPATH" numpy==2.3.5
+          if [[ "$SAMPLES" != 0 ]]; then
+            python3 -c 'import numpy' || python3 -m pip install --quiet --target "$PYTHONPATH" numpy==2.3.5
+          fi
           bash scripts/bench-cost.sh
       - name: Report per-input results
         env:
