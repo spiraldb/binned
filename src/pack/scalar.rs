@@ -196,12 +196,20 @@ impl PackTable {
             writer.append(bits);
             return;
         }
+        // Compare adjacent values before doing a lookup per row. A constant
+        // block in a zero-width bin only needs IDs and an empty lane record.
+        if vals[0] == vals[vals.len() - 1] && vals[1..] == vals[..vals.len() - 1] {
+            let bin = self.lowers[..self.len]
+                .partition_point(|&lo| lo <= vals[0])
+                .saturating_sub(1);
+            if self.ebits[bin] == 0 {
+                syms.fill(bin as u8);
+                writer.append([0; 4]);
+                return;
+            }
+        }
         self.symbols(vals, syms);
-        // A constant block may have no remainders even if other blocks do.
-        let first = syms[0];
-        let bits = if self.ebits[usize::from(first)] == 0 && syms.iter().all(|&id| id == first) {
-            [0; 4]
-        } else if self.max_ebits <= 56 {
+        let bits = if self.max_ebits <= 56 {
             pack_remainders::<false>(
                 vals,
                 syms,
@@ -305,6 +313,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn constant_blocks_skip_only_zero_width_remainders() {
+        // Constant, mixed with equal endpoints, constant with remainders,
+        // and a short final block. Only the middle two write any bytes.
+        let values = [8, 8, 8, 8, 8, 3, 8, 8, 5, 5, 5, 5, 8];
+        let packed = pack_4way_from_ordered(&values, &[0, 8], &[3, 0], 4);
+        assert_eq!(packed.0, [1, 1, 1, 1, 1, 0, 1, 1, 0, 0, 0, 0, 1]);
+        let offsets = [0, 0, 0, 0, 0, 0, 1, 1, 1, 2, 3, 4, 5, 5, 5, 5, 5];
+        assert_eq!(
+            packed.1,
+            offsets
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(&packed.2[..5], &[3, 5, 5, 5, 5]);
+        let streamed = pack_4way_streaming(values.len(), &[0, 8], &[3, 0], 4, |i, dst| {
+            dst.copy_from_slice(&values[i..i + dst.len()]);
+        });
+        assert_eq!(streamed, packed);
     }
 
     #[test]
