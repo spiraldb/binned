@@ -8,6 +8,7 @@ mod counters;
 mod grid;
 #[path = "../compare/input.rs"]
 mod input;
+mod layouts;
 
 use std::hint::black_box;
 use std::path::PathBuf;
@@ -124,10 +125,16 @@ struct Runner {
     profile: String,
     model: DecodeModel,
     search: Option<f64>,
+    experiment: Option<layouts::Experiment>,
+    tables: bool,
 }
 
 impl Runner {
     fn report(&mut self, name: &str, case: &Case, encode_ns: u128) {
+        if self.tables {
+            layouts::tables::report(self.experiment.as_mut().unwrap(), name, case);
+            return;
+        }
         let model = &self.model;
         let enc = &case.encoded;
         let m = LayoutMetrics::from_encoded(enc, case.block, case.output);
@@ -145,6 +152,10 @@ impl Runner {
         )
         .unwrap();
         assert_eq!(decompress_bytes(&coded).unwrap(), enc.bin_ids);
+        if let Some(exp) = &mut self.experiment {
+            exp.report(name, case, coded.len());
+            return;
+        }
         let timing = time(case);
         let actual = timing.ns;
         let pred = model.predict_ns(&m);
@@ -237,15 +248,28 @@ impl Runner {
     }
 
     fn suite(&mut self, root: &std::path::Path) {
+        if self.tables {
+            layouts::tables::locality_pair(|name, vals| {
+                self.compare(name, Input::U64(vals), false);
+            });
+        }
         self.compare(
-            "synth/u64_skewed(pow2)",
+            if self.tables {
+                "synth/u64_skewed"
+            } else {
+                "synth/u64_skewed(pow2)"
+            },
             Input::U64(&input::gen_u64_skewed()),
-            true,
+            !self.tables,
         );
         self.compare(
-            "synth/u64_zipf(pow2)",
+            if self.tables {
+                "synth/u64_zipf"
+            } else {
+                "synth/u64_zipf(pow2)"
+            },
             Input::U64(&input::gen_u64_zipf()),
-            true,
+            !self.tables,
         );
         self.compare(
             "synth/i64_clustered",
@@ -324,6 +348,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut kernels = false;
     let mut range = false;
     let mut search = None;
+    let mut layouts = false;
+    let mut tables = false;
+    let mut exceptions = false;
+    let mut rounds = None;
+    let mut evict = None;
     let mut rates = None;
     let mut cache = None;
     let mut profile = match backend() {
@@ -343,6 +372,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--case" => case_id = Some(value()?.parse::<u64>()?),
             "--single-bin" => single_bin = true,
             "--kernels" => kernels = true,
+            "--layouts" => layouts = true,
+            "--tables" => tables = true,
+            "--exceptions" => exceptions = true,
+            "--rounds" => rounds = Some(value()?.parse::<usize>()?),
+            "--evict-mib" => evict = Some(value()?.parse::<usize>()?),
             "--seed" => seed = value()?.parse()?,
             "--skip" => skip = value()?.parse()?,
             "--count" => count = value()?.parse()?,
@@ -353,7 +387,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--search" => search = Some(value()?.parse::<f64>()?),
             "--help" => {
                 println!(
-                    "cost [--seed N --skip N --count N | --case ID | --single-bin | --kernels | --data DIR [--search NS_PER_BYTE]]\n  [--profile neon|m3|x86_v3|x86_v4] [--cache L1,L2,LLC] [--rates FILE]\n{} indexed cases, cache sizes in bytes",
+                    "cost [--seed N --skip N --count N | --case ID | --single-bin | --kernels | --data DIR [--search NS_PER_BYTE]]\n  [--layouts [--exceptions] | --tables --data DIR] [--rounds N] [--evict-mib N]\n  [--profile neon|m3|x86_v3|x86_v4] [--cache L1,L2,LLC] [--rates FILE]\n{} indexed cases, cache sizes in bytes",
                     grid::SPACE
                 );
                 return Ok(());
@@ -365,11 +399,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         range,
         single_bin,
         kernels,
+        exceptions,
         data.is_some(),
         case_id.is_some(),
     ];
     if sources.into_iter().filter(|&selected| selected).count() > 1 {
-        return Err("choose a grid range, --single-bin, --kernels, --case or --data".into());
+        return Err(
+            "choose a grid range, --single-bin, --kernels, --exceptions, --case or --data".into(),
+        );
+    }
+    if tables && (layouts || data.is_none()) {
+        return Err("--tables requires --data and cannot be combined with --layouts".into());
+    }
+    if !layouts && !tables && (exceptions || rounds.is_some() || evict.is_some()) {
+        return Err(
+            "use --layouts for --exceptions, or --layouts or --tables for timing options".into(),
+        );
+    }
+    if (layouts || tables) && (search.is_some() || rates.is_some() || cache.is_some()) {
+        return Err("layout and table experiments cannot use --search, --rates or --cache".into());
     }
     let mut model = match profile.as_str() {
         "neon" => DecodeModel::NEON,
@@ -409,20 +457,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             backend()
         );
     }
+    let experiment = if layouts || tables {
+        let rounds = rounds.unwrap_or(5);
+        if rounds == 0 {
+            return Err("--rounds must be positive".into());
+        }
+        let bytes = evict
+            .unwrap_or_default()
+            .checked_mul(1 << 20)
+            .ok_or("eviction buffer too large")?;
+        let mut eviction = Vec::new();
+        eviction.try_reserve_exact(bytes)?;
+        eviction.resize(bytes, 0);
+        Some(layouts::Experiment { rounds, eviction })
+    } else {
+        None
+    };
     let mut runner = Runner {
         profile,
         model,
         search,
+        experiment,
+        tables,
     };
-    println!(
-        "input\toutput\trows\tblock\ttz\tmax_ebits\tactive_bins\tpow2\traw_bpv\tentropy_bpv\tpivco_bpv\tpredicted_ns\tactual_ns\tape\tprofile\tbackend\tcache\tencode_ns\ttable_bytes\toffset_bytes\tbinned_decode_cycles\tbinned_decode_instructions\t{}",
-        TERMS.join("\t")
-    );
+    if tables {
+        println!("{}", layouts::tables::HEADER);
+    } else if layouts {
+        println!("{}", layouts::HEADER);
+    } else {
+        println!(
+            "input\toutput\trows\tblock\ttz\tmax_ebits\tactive_bins\tpow2\traw_bpv\tentropy_bpv\tpivco_bpv\tpredicted_ns\tactual_ns\tape\tprofile\tbackend\tcache\tencode_ns\ttable_bytes\toffset_bytes\tbinned_decode_cycles\tbinned_decode_instructions\t{}",
+            TERMS.join("\t")
+        );
+    }
     if let Some(root) = data {
         if !root.is_dir() {
             return Err("missing data directory".into());
         }
         runner.suite(&root);
+    } else if exceptions {
+        layouts::exceptions(|name, case| runner.report(name, case, 0));
     } else if kernels {
         grid::kernels(|name, case| runner.report(name, case, 0));
     } else if single_bin {

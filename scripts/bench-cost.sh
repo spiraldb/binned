@@ -19,9 +19,18 @@ for profile in "${profiles[@]}"; do
     esac
     cargo build --locked --release --no-default-features --example cost
     run=(bash scripts/bench-taskset.sh target/release/examples/cost --profile "$profile")
-    prefix="results/$profile-cost"
-    "${run[@]}" --seed "$SEED" --skip "$SKIP" --count "$SAMPLES" > "$prefix-grid.tsv"
-    "${run[@]}" --kernels > "$prefix-kernels.tsv"
-    python3 scripts/fit_cost_model.py "$profile" "$prefix-grid.tsv" "$prefix-kernels.tsv" > "$prefix.rates"
-    "${run[@]}" --rates "$prefix.rates" --data "$BINNED_BENCH_DATA" --search 1.5 > "$prefix-real.tsv"
+    if [[ "$SAMPLES" != 0 ]]; then
+        prefix="results/$profile-cost"
+        "${run[@]}" --seed "$SEED" --skip "$SKIP" --count "$SAMPLES" > "$prefix-grid.tsv"
+        "${run[@]}" --kernels > "$prefix-kernels.tsv"
+        python3 scripts/fit_cost_model.py "$profile" "$prefix-grid.tsv" "$prefix-kernels.tsv" > "$prefix.rates"
+        "${run[@]}" --rates "$prefix.rates" --data "$BINNED_BENCH_DATA" --search 1.5 > "$prefix-real.tsv"
+    fi
+    if [[ "${COMPARE_LAYOUTS:-false}" == true ]]; then
+        prefix="results/$profile-layouts"
+        "${run[@]}" --layouts --data "$BINNED_BENCH_DATA" --rounds 15 > "$prefix.tsv"
+        "${run[@]}" --layouts --exceptions > "$prefix-exceptions.tsv"
+        "${run[@]}" --tables --data "$BINNED_BENCH_DATA" --rounds 12 > "$prefix-tables.tsv"
+        python3 scripts/layout_report.py --prefix real/ "$prefix.tsv" > "$prefix-summary.tsv"
+    fi
 done
