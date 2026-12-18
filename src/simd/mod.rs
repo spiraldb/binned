@@ -172,6 +172,11 @@ pub(crate) unsafe fn try_unpack_4way_u64(
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
     {
+        // Remainder decoding needs a full NEON chunk. The zero-width
+        // dictionary loop can still expand four or eight IDs at a time.
+        if syms.len() < 16 && max_ebits != 0 {
+            return false;
+        }
         // SAFETY: Target has NEON and caller upholds unpack preconditions.
         unsafe {
             neon::unpack_block_4way_u64_neon(syms, lane_byte_offs, raw_bits, luts, max_ebits, dst);
@@ -260,6 +265,11 @@ pub(crate) unsafe fn try_unpack_4way_f64(
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
     {
+        // Remainder decoding needs a full NEON chunk. The zero-width
+        // dictionary loop can still expand four or eight IDs at a time.
+        if syms.len() < 16 && max_ebits != 0 {
+            return false;
+        }
         // SAFETY: Target has NEON and caller upholds unpack preconditions.
         unsafe {
             neon::unpack_block_4way_f64_neon(

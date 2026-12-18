@@ -19,6 +19,14 @@ SVE packs all four lanes together when vectors are at least 256 bits wide;
 128-bit SVE uses the NEON path. Select SVE with `-C target-feature=+sve`, or enable
 `std` for runtime detection. Both paths preserve the scalar byte layout.
 
+On decode, blocks of at least 128 identical bin IDs share one lookup and
+one bit cursor across all four lanes. A zero-width bin reduces to a fill.
+On little-endian AArch64, NEON also unpacks 16 variable-width remainders
+at a time for integers and unshifted floats with widths up to 25 bits.
+Different bins with a common width can also share one cursor on NEON.
+Small dictionaries use register lookups on NEON.
+These paths use the same block format and public decode functions.
+
 See [`FORMAT.md`](FORMAT.md) for the exact byte and bit layout specification.
 
 ## Benchmarks
