@@ -6,6 +6,8 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::pack::decode::MAX_SINGLE_WORD_BITS;
+
 /// Maximum DP-learned bins before contiguous gap insertion (`<= 256` total bins after gaps).
 pub(crate) const MAX_DP_BINS: usize = 120;
 const MAX_SPLITTERS: usize = 220;
@@ -13,6 +15,10 @@ const MAX_SPLITTERS: usize = 220;
 pub(crate) const MAX_PREFIXES: usize = MAX_SPLITTERS + 2;
 const QUANTILE_SPLITS: usize = 160;
 pub(crate) const BIN_META_BITS: f64 = 80.0;
+// A single wide remainder can force a whole 16-value group down the
+// two-word decode path. The penalty affects partition selection only.
+const WIDE_PENALTY_BITS: f64 = 16.0;
+const WORD_SPAN: u64 = 1 << MAX_SINGLE_WORD_BITS;
 
 /// Fast `log2(x)` for positive `f64` values, usable in `no_std` builds without `libm`.
 #[inline]
@@ -127,17 +133,28 @@ pub fn learn_bins_dp(
 
     let mut offsets = [0; MAX_PREFIXES];
     let m = candidate_offsets(sample, &mut offsets);
+    let wide_gap =
+        sample[sn - 1] - sample[0] >= WORD_SPAN && wide_tail_cuts(sample).next().is_some();
     let scale = total_valid.max(1) as f64 / sn as f64;
     let log2_sn = log2_f64(sn as f64);
     let bin_cost = |l: usize, r: usize| {
         let count = (offsets[r] - offsets[l]) as f64;
         let span = sample[offsets[r] - 1] - sample[offsets[l]];
         let width = u64::BITS - span.leading_zeros();
-        (count * scale) * (log2_sn - log2_f64(count) + f64::from(width)) + BIN_META_BITS
+        let penalty = if wide_gap && span >= WORD_SPAN {
+            WIDE_PENALTY_BITS
+        } else {
+            0.0
+        };
+        (count * scale) * (log2_sn - log2_f64(count) + f64::from(width) + penalty) + BIN_META_BITS
     };
 
     let mut parent = [0; MAX_PREFIXES];
-    let bin_count = partition::<MAX_DP_BINS>(m, bin_cost, &mut parent);
+    let bin_count = if prefer_merges(sample, &offsets[..=m]) {
+        merge_bins::<MAX_DP_BINS>(m, bin_cost, &mut parent)
+    } else {
+        partition::<MAX_DP_BINS>(m, bin_cost, &mut parent)
+    };
     let mut lowers = Vec::with_capacity(2 * bin_count + 1);
     let mut ebits = Vec::with_capacity(2 * bin_count + 1);
     let mut push = |lo: u64, hi: u64| {
@@ -268,6 +285,114 @@ fn bounded_partition<const K: usize>(
     best + 1
 }
 
+/// Find the inner edges of distant tails. A value in a bin spanning
+/// this gap would need a second word on unaligned reads.
+fn wide_tail_cuts(sample: &[u64]) -> impl Iterator<Item = usize> + '_ {
+    let first = sample[0];
+    let last = sample[sample.len() - 1];
+    let left = sample.partition_point(|&v| v - first < WORD_SPAN);
+    let right = sample.partition_point(|&v| last - v >= WORD_SPAN);
+    [left, right].into_iter().filter(move |&cut| {
+        cut > 0 && cut < sample.len() && sample[cut] - sample[cut - 1] >= WORD_SPAN
+    })
+}
+
+/// Absorbing the value into either neighbouring range would require
+/// more than 32 remainder bits per occurrence.
+fn isolated(sample: &[u64], start: usize, end: usize) -> bool {
+    start > 0
+        && end < sample.len()
+        && sample[start] - sample[start - 1] > u64::from(u32::MAX)
+        && sample[end] - sample[start] > u64::from(u32::MAX)
+}
+
+/// When isolated values can fill half the bin budget, many intervals
+/// compete for singleton bins. Avoid the second DP over every bin count.
+fn prefer_merges(sample: &[u64], offsets: &[usize]) -> bool {
+    if offsets.len() <= MAX_DP_BINS + 1 {
+        return false;
+    }
+    offsets
+        .windows(2)
+        .filter(|w| {
+            let (start, end) = (w[0], w[1]);
+            end - start >= 2 && sample[start] == sample[end - 1] && isolated(sample, start, end)
+        })
+        .count()
+        >= MAX_DP_BINS / 2
+}
+
+/// Approximate the constrained partition by repeatedly dropping the cheapest
+/// boundary. After reaching the limit, keep merging only if it saves bits.
+fn merge_bins<const K: usize>(
+    m: usize,
+    bin_cost: impl Fn(usize, usize) -> f64,
+    parent: &mut [usize],
+) -> usize {
+    let mut bin_count = m;
+    for j in 1..=m {
+        parent[j] = j - 1;
+    }
+    // Each live boundary has two neighbours. Removing it changes only their costs.
+    let merge_cost =
+        |left, mid, right| bin_cost(left, right) - bin_cost(left, mid) - bin_cost(mid, right);
+    let mut next = [0; MAX_PREFIXES];
+    let mut delta = [f64::INFINITY; MAX_PREFIXES];
+    for i in 0..m {
+        next[i] = i + 1;
+        if i > 0 {
+            delta[i] = merge_cost(i - 1, i, i + 1);
+        }
+    }
+    while bin_count > 1 {
+        // Reduce first so the minimum can be vectorized. Ties go to the first cut.
+        let mut best = f64::INFINITY;
+        for &cost in &delta[1..m] {
+            best = best.min(cost);
+        }
+        if bin_count <= K && best >= 0.0 {
+            break;
+        }
+        let mut cut = 1;
+        while delta[cut] > best {
+            cut += 1;
+        }
+        delta[cut] = f64::INFINITY;
+        let left = parent[cut];
+        let right = next[cut];
+        next[left] = right;
+        parent[right] = left;
+        for middle in [left, right] {
+            if middle != 0 && middle != m {
+                delta[middle] = merge_cost(parent[middle], middle, next[middle]);
+            }
+        }
+        bin_count -= 1;
+    }
+    // Refine each remaining cut once with both neighbours fixed.
+    let mut left = 0;
+    while next[left] != m {
+        let middle = next[left];
+        let right = next[middle];
+        let mut cut = middle;
+        if right > left + 2 {
+            let mut best = bin_cost(left, middle) + bin_cost(middle, right);
+            for i in left + 1..right {
+                let score = bin_cost(left, i) + bin_cost(i, right);
+                if score < best {
+                    cut = i;
+                    best = score;
+                }
+            }
+            parent[cut] = left;
+            parent[right] = cut;
+            next[cut] = right;
+        }
+        left = cut;
+    }
+    bin_count
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,6 +419,43 @@ mod tests {
                     assert_eq!(actual, expected);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn tail_cuts_require_a_gap_wider_than_one_unaligned_read() {
+        let sample = [0, WORD_SPAN - 1];
+        assert_eq!(wide_tail_cuts(&sample).count(), 0);
+        let sample = [0, WORD_SPAN, WORD_SPAN + 1, u64::MAX];
+        assert_eq!(wide_tail_cuts(&sample).collect::<Vec<_>>(), [1, 3]);
+    }
+
+    #[test]
+    fn merge_selection_requires_both_pressure_and_isolated_repeats() {
+        let offsets: Vec<_> = (0..=MAX_DP_BINS + 1).map(|i| 2 * i).collect();
+        let sample: Vec<_> = (0..=MAX_DP_BINS)
+            .flat_map(|i| [(i as u64) << 40; 2])
+            .collect();
+        assert!(prefer_merges(&sample, &offsets));
+        assert!(!prefer_merges(&sample, &offsets[..=MAX_DP_BINS]));
+        let dense: Vec<_> = sample.iter().map(|v| v >> 40).collect();
+        assert!(!prefer_merges(&dense, &offsets));
+    }
+
+    #[test]
+    fn adjacent_merges_keep_a_valid_path_and_can_stop_below_the_limit() {
+        const N: usize = 190;
+        for penalty in [0.0, 1e6] {
+            let mut parent = [0; N + 1];
+            let count =
+                merge_bins::<MAX_DP_BINS>(N, |a, b| ((b - a).pow(2) as f64) + penalty, &mut parent);
+            assert_eq!(count, if penalty > 0.0 { 1 } else { MAX_DP_BINS });
+            let mut end = N;
+            for _ in 0..count {
+                assert!(parent[end] < end);
+                end = parent[end];
+            }
+            assert_eq!(end, 0);
         }
     }
 
