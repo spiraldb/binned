@@ -50,7 +50,38 @@ pub fn read_lane_offsets(raw_lane_offsets: &[u8], block_idx: usize) -> [usize; 4
 }
 
 // An unaligned field can start seven bits into the first byte.
+#[cfg(any(test, all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
+pub(crate) const MAX_U32_BITS: u8 = 32 - 7;
 pub(crate) const MAX_SINGLE_WORD_BITS: u8 = 64 - 7;
+
+// Only choose the sparse loop when at least half of four evenly spaced
+// probes are singleton runs. It still checks each chunk before skipping reads.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+#[inline]
+pub(crate) fn prefer_singleton_loop(syms: &[u8], widths: &[u8]) -> bool {
+    if syms.len() < 128 {
+        return false;
+    }
+    let (chunks, _) = syms.as_chunks::<16>();
+    let last = syms.len() - 16;
+    [0, last / 3, 2 * last / 3, last]
+        .iter()
+        .filter(|&&at| chunks[at / 16].iter().all(|&s| widths[usize::from(s)] == 0))
+        .count()
+        >= 2
+}
+
+// Two separated probes keep dispatch cheap and avoid selecting the
+// all-wide loop for isolated outliers. Incorrect guesses only affect
+// speed: a wide read can handle any width, and the mixed loop checks
+// every group independently.
+#[cfg(any(test, all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
+#[inline]
+pub(crate) fn prefer_wide_loop(ids: &[u8], widths: &[u8]) -> bool {
+    ids.len() >= 256
+        && widths[usize::from(ids[0])] > MAX_SINGLE_WORD_BITS
+        && widths[usize::from(ids[ids.len() / 2])] > MAX_SINGLE_WORD_BITS
+}
 
 /// Read the four interleaved lanes, leaving mask selection and conversion to the caller.
 ///
@@ -174,6 +205,127 @@ unsafe fn unpack_scalar<T>(
     }
 }
 
+// A prefix can reject a block cheaply. Always verify the full ID range
+// before using a register table that omits any upper entries.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+#[inline]
+pub(crate) fn ids_below(ids: &[u8], limit: u8) -> bool {
+    ids.len() >= 256
+        && ids[..8].iter().all(|&id| id < limit)
+        && ids.iter().copied().max().is_some_and(|id| id < limit)
+}
+
+// Different lower bounds can still share a bit cursor. Check the table
+// prefix through the largest ID used by this block. A gap with a different
+// width is a conservative miss. A narrow integer gather with a small table
+// is already faster on the measured NEON target.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+#[inline]
+pub(crate) fn uniform_width(ids: &[u8], widths: &[u8], max: u8, float: bool) -> bool {
+    if ids.len() < 256
+        || !(1..=MAX_SINGLE_WORD_BITS).contains(&max)
+        || widths.first() != Some(&max)
+        || widths.get(1) != Some(&max)
+        || (!float && max <= MAX_U32_BITS && widths.get(64) != Some(&max))
+    {
+        return false;
+    }
+    let end = usize::from(ids.iter().copied().max().unwrap_or(0));
+    widths[..=end].iter().all(|&w| w == max)
+}
+
+/// A whole block in one bin needs just one lookup and one shared bit
+/// cursor. Reject mixed IDs cheaply before comparing the full slices.
+#[inline]
+pub(crate) fn repeated_id(ids: &[u8]) -> Option<usize> {
+    if ids.len() < 128 {
+        return None;
+    }
+    let first = ids[0];
+    (ids[..8] == [first; 8] && ids[ids.len() - 1] == first && ids[8..] == ids[..ids.len() - 8])
+        .then_some(usize::from(first))
+}
+
+/// Decode a single-bin block. The width can be smaller than the global
+/// bound, and a repeated ID does not imply repeated values.
+#[inline(never)]
+unsafe fn unpack_repeated<T: Copy>(
+    lo: u64,
+    eb: u8,
+    mask: u64,
+    offsets: [usize; 4],
+    raw: &[u8],
+    dst: &mut [T],
+    convert: impl Fn(u64) -> T,
+) {
+    let width = usize::from(eb);
+    if width == 0 {
+        dst.fill(convert(lo));
+        return;
+    }
+
+    let (quads, tail) = dst.as_chunks_mut::<4>();
+    // SAFETY: Nonzero width implies valid lane starts. Every read below
+    // starts at the byte containing a field and uses at most the 16 bytes
+    // of slack provided by the caller.
+    unsafe {
+        let lanes = offsets.map(|off| raw.as_ptr().add(off));
+        let read = |lane: *const u8, bit: usize, wide: bool| {
+            let p = lane.add(bit >> 3);
+            let word = if wide {
+                (u128::from_le(p.cast::<u128>().read_unaligned()) >> (bit & 7)) as u64
+            } else {
+                u64::from_le(p.cast::<u64>().read_unaligned()) >> (bit & 7)
+            };
+            convert(lo.wrapping_add(word & mask))
+        };
+        let mut bit = 0;
+        if width.is_multiple_of(8) {
+            // All fields start on a byte boundary, even for width 64.
+            let stride = width / 8;
+            for (i, quad) in quads.iter_mut().enumerate() {
+                for lane in 0..4 {
+                    let p = lanes[lane].add(i * stride);
+                    let word = u64::from_le(p.cast::<u64>().read_unaligned());
+                    quad[lane] = convert(lo.wrapping_add(word & mask));
+                }
+            }
+            bit = quads.len() * width;
+        } else {
+            // Each pair shares its position calculation across four lanes.
+            let decode_quad = |out: &mut [T; 4], at, wide| {
+                for lane in 0..4 {
+                    out[lane] = read(lanes[lane], at, wide);
+                }
+            };
+            let (pairs, rest) = quads.as_chunks_mut::<2>();
+            let wide = eb > MAX_SINGLE_WORD_BITS;
+            if wide {
+                for [a, b] in pairs {
+                    decode_quad(a, bit, true);
+                    decode_quad(b, bit + width, true);
+                    bit += 2 * width;
+                }
+            } else {
+                for [a, b] in pairs {
+                    decode_quad(a, bit, false);
+                    decode_quad(b, bit + width, false);
+                    bit += 2 * width;
+                }
+            }
+            for quad in rest {
+                decode_quad(quad, bit, wide);
+                bit += width;
+            }
+        }
+        // As in the variable-width reader, the tail is entirely on lane 0.
+        for slot in tail {
+            *slot = read(lanes[0], bit, true);
+            bit += width;
+        }
+    }
+}
+
 /// Unpacks one 4-way interleaved block of `syms` into `dst_ordered` (`u64` ordered values).
 ///
 /// # Safety
@@ -191,6 +343,21 @@ pub unsafe fn unpack_block_4way_u64(
     dst_ordered: &mut [u64],
 ) {
     debug_assert_eq!(dst_ordered.len(), syms.len());
+    if let Some(id) = repeated_id(syms) {
+        // SAFETY: All IDs match and the caller supplies valid padded lanes.
+        unsafe {
+            unpack_repeated(
+                luts.lo[id],
+                luts.eb[id],
+                luts.mask[id],
+                lane_byte_offs,
+                raw_bits,
+                dst_ordered,
+                core::convert::identity,
+            );
+        }
+        return;
+    }
     // SAFETY: Caller upholds `unpack_block_4way_u64` preconditions.
     if unsafe {
         crate::simd::try_unpack_4way_u64(
@@ -233,6 +400,33 @@ pub unsafe fn unpack_block_4way_f64(
     dst: &mut [f64],
 ) {
     debug_assert_eq!(dst.len(), syms.len());
+    if let Some(id) = repeated_id(syms) {
+        // SAFETY: All IDs match and the caller supplies valid padded lanes and tz.
+        unsafe {
+            if tz == 0 {
+                unpack_repeated(
+                    luts.lo[id],
+                    luts.eb[id],
+                    luts.mask[id],
+                    lane_byte_offs,
+                    raw_bits,
+                    dst,
+                    ordered_to_f64_tz0,
+                );
+            } else {
+                unpack_repeated(
+                    luts.lo[id],
+                    luts.eb[id],
+                    luts.mask[id],
+                    lane_byte_offs,
+                    raw_bits,
+                    dst,
+                    |u| ordered_quant_to_f64(u, tz, u64::MAX >> tz, 1 << (63 - tz)),
+                );
+            }
+        }
+        return;
+    }
     // SAFETY: Caller upholds `unpack_block_4way_f64` preconditions.
     if unsafe {
         crate::simd::try_unpack_4way_f64(syms, lane_byte_offs, raw_bits, luts, max_ebits, tz, dst)
@@ -275,6 +469,22 @@ pub unsafe fn unpack_block_4way_i64(
     dst: &mut [i64],
 ) {
     debug_assert_eq!(dst.len(), syms.len());
+    if let Some(id) = repeated_id(syms) {
+        // SAFETY: All IDs match and the caller supplies valid padded lanes.
+        unsafe {
+            // Toggling bit 63 is addition modulo 2^64. Apply it just once.
+            unpack_repeated(
+                luts.lo[id] ^ (1 << 63),
+                luts.eb[id],
+                luts.mask[id],
+                lane_byte_offs,
+                raw_bits,
+                dst,
+                |u| u as i64,
+            );
+        }
+        return;
+    }
     // SAFETY: Caller upholds `unpack_block_4way_i64` preconditions.
     if unsafe {
         crate::simd::try_unpack_4way_i64(syms, lane_byte_offs, raw_bits, luts, max_ebits, dst)
@@ -375,6 +585,224 @@ mod tests {
         }
     }
 
+    fn check_block(
+        values: &[u64],
+        ids: &[u8],
+        starts: [usize; 4],
+        raw: &[u8],
+        luts: &DecodeLuts,
+        max: u8,
+        tz: u8,
+    ) {
+        let mut u = vec![0; values.len()];
+        let mut s = vec![0; values.len()];
+        let mut f = vec![0.0; values.len()];
+        // SAFETY: The packer supplied valid lanes and 16 bytes of padding
+        // when max is nonzero. All three outputs have one slot per ID.
+        unsafe {
+            unpack_block_4way_u64(ids, starts, raw, luts, max, &mut u);
+            unpack_block_4way_i64(ids, starts, raw, luts, max, &mut s);
+            unpack_block_4way_f64(ids, starts, raw, luts, max, tz, &mut f);
+        }
+        assert_eq!(u, values);
+        for (i, &v) in values.iter().enumerate() {
+            assert_eq!(s[i], (v ^ (1 << 63)) as i64);
+            let expected = ordered_quant_to_f64(v, tz, u64::MAX >> tz, 1 << (63 - tz));
+            assert_eq!(f[i].to_bits(), expected.to_bits());
+        }
+    }
+
+    #[test]
+    fn repeated_bin_all_widths_and_tails() {
+        for width in 0..=64u8 {
+            let tz = (64 - width).min(52);
+            let lo = if width == 64 { 0 } else { 73 };
+            let mask = 1u64
+                .checked_shl(u32::from(width))
+                .unwrap_or(0)
+                .wrapping_sub(1);
+            let values: Vec<_> = (0..135u64)
+                .map(|i| {
+                    lo + (i.wrapping_mul(0x9e37_79b9_7f4a_7c15) & mask).min((u64::MAX >> tz) - lo)
+                })
+                .collect();
+            let mut luts = DecodeLuts::from_slices(&[lo], &[width]);
+            // A repeated ID need not be zero or the only bin in the table.
+            luts.lo[255] = lo;
+            luts.eb[255] = width;
+            luts.mask[255] = mask;
+            for n in 127..=135 {
+                let (mut ids, offsets, raw) =
+                    pack_4way_from_ordered(&values[..n], &[lo], &[width], n);
+                ids.fill(255);
+                let starts = if width == 0 {
+                    [0; 4]
+                } else {
+                    read_lane_offsets(&offsets, 0)
+                };
+                check_block(&values[..n], &ids, starts, &raw, &luts, width, 0);
+                check_block(&values[..n], &ids, starts, &raw, &luts, width, tz);
+            }
+        }
+        let mut ids = [3; 257];
+        assert_eq!(repeated_id(&ids), Some(3));
+        for i in 0..ids.len() {
+            ids[i] = 2;
+            assert_eq!(repeated_id(&ids), None);
+            ids[i] = 3;
+        }
+    }
+
+    #[test]
+    fn zero_width_dictionary_has_no_lane_data() {
+        let lowers: [u64; 256] = core::array::from_fn(|i| (i as u64) << 56);
+        let luts = DecodeLuts::from_slices(&lowers, &[0; 256]);
+        let ids: [u8; 31] = core::array::from_fn(|i| (255 - 7 * i) as u8);
+        let values = ids.map(|id| lowers[usize::from(id)]);
+        for n in 0..=ids.len() {
+            check_block(&values[..n], &ids[..n], [0; 4], &[], &luts, 0, 0);
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    #[test]
+    fn same_width_distinct_bases_and_late_exceptions() {
+        for width in 1..=MAX_SINGLE_WORD_BITS {
+            let count = if width <= MAX_U32_BITS { 65 } else { 4 };
+            let mut widths = vec![width; count];
+            let lowers: Vec<_> = (0..count).map(|i| (i as u64 * 3) << width).collect();
+            for mixed in [false, true] {
+                if mixed {
+                    widths[count - 1] -= 1;
+                }
+                let lut = DecodeLuts::from_slices(&lowers, &widths);
+                for n in 256..264 {
+                    // The sole different width can be the last symbol of a
+                    // full quad or one of the fields appended to lane zero.
+                    let values: Vec<_> = (0..n)
+                        .map(|i| {
+                            let id = if i == n - 1 {
+                                count - 1
+                            } else {
+                                i % (count - 1)
+                            };
+                            lowers[id]
+                                + ((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) & lut.mask[id])
+                        })
+                        .collect();
+                    let (ids, offsets, raw) = pack_4way_from_ordered(&values, &lowers, &widths, n);
+                    assert_eq!(uniform_width(&ids, &widths, width, true), !mixed);
+                    assert_eq!(uniform_width(&ids, &widths, width, false), !mixed);
+                    for tz in [0, (60 - width).min(19)] {
+                        check_block(
+                            &values,
+                            &ids,
+                            read_lane_offsets(&offsets, 0),
+                            &raw,
+                            &lut,
+                            width,
+                            tz,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn register_dictionary_limits_and_tails() {
+        let lo: [u64; 256] =
+            core::array::from_fn(|i| (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let luts = DecodeLuts::from_slices(&lo, &[0; 256]);
+        for count in [2, 4, 8, 9, 16, 17, 256] {
+            let mut ids: [u8; 1040] = core::array::from_fn(|i| ((13 * i + i / 5) % count) as u8);
+            for n in (255..272).chain(1023..1040) {
+                let values = ids.map(|id| lo[usize::from(id)]);
+                for tz in [0, 7, 52] {
+                    check_block(&values[..n], &ids[..n], [0; 4], &[], &luts, 0, tz);
+                }
+            }
+            // A single ID outside the register table must never alias
+            // a small ID, even when all early probes are in range.
+            for id in [count as u8, 255] {
+                ids[247] = id;
+                let values = ids.map(|s| lo[usize::from(s)]);
+                check_block(&values, &ids, [0; 4], &[], &luts, 0, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn wide_probes_are_only_a_hint() {
+        let lowers = [0, 1 << 13];
+        let widths = [13, 64];
+        let luts = DecodeLuts::from_slices(&lowers, &widths);
+        for n in 256..264 {
+            for dense in [false, true] {
+                // Force both probe positions to misrepresent the whole block.
+                // This exercises both readers with unaligned 64-bit fields.
+                let values: Vec<_> = (0..n)
+                    .map(|i| {
+                        if dense ^ (i == 0 || i == n / 2) {
+                            u64::MAX - i as u64
+                        } else {
+                            i as u64
+                        }
+                    })
+                    .collect();
+                let (ids, off, raw) = pack_4way_from_ordered(&values, &lowers, &widths, n);
+                assert_eq!(prefer_wide_loop(&ids, &widths), !dense);
+                check_block(
+                    &values,
+                    &ids,
+                    read_lane_offsets(&off, 0),
+                    &raw,
+                    &luts,
+                    64,
+                    0,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_fields_at_bit_seven_and_all_chunk_tails() {
+        // End the first chunk seven bits into a byte in every lane.
+        // Follow with four full fields per lane, then mix widths and IDs.
+        for width in [MAX_U32_BITS, MAX_U32_BITS + 1] {
+            let mut widths = [0; 256];
+            widths[1] = 7;
+            widths[64] = 3;
+            widths[128] = 15;
+            widths[255] = width;
+            let lowers: [u64; 256] = core::array::from_fn(|i| (i as u64) << 56);
+            let luts = DecodeLuts::from_slices(&lowers, &widths);
+            let values: Vec<_> = (0..175)
+                .map(|i| {
+                    let id = match i {
+                        0..4 => 1,
+                        4..16 => 0,
+                        16..32 => 255,
+                        _ => [1, 0, 64, 128, 255][i % 5],
+                    };
+                    lowers[id] + (luts.mask[id].wrapping_sub(i as u64) & luts.mask[id])
+                })
+                .collect();
+            for n in 160..=175 {
+                let (ids, off, raw) = pack_4way_from_ordered(&values[..n], &lowers, &widths, n);
+                check_block(
+                    &values[..n],
+                    &ids,
+                    read_lane_offsets(&off, 0),
+                    &raw,
+                    &luts,
+                    width,
+                    0,
+                );
+            }
+        }
+    }
+
     #[test]
     fn typed_decode_across_word_boundaries() {
         for width in [1, 7, 28, 56, 57, 58, 63, 64] {
@@ -394,20 +822,7 @@ mod tests {
                 let (ids, offsets, raw) = pack_4way_from_ordered(&values, &lowers, &widths, size);
                 for (b, (block, syms)) in values.chunks(size).zip(ids.chunks(size)).enumerate() {
                     let starts = read_lane_offsets(&offsets, b);
-                    let mut u = vec![0; block.len()];
-                    let mut s = vec![0; block.len()];
-                    let mut f = vec![0.0; block.len()];
-                    // SAFETY: The encoder supplied offsets, IDs, and 16 bytes of slack.
-                    unsafe {
-                        unpack_block_4way_u64(syms, starts, &raw, &luts, width, &mut u);
-                        unpack_block_4way_i64(syms, starts, &raw, &luts, width, &mut s);
-                        unpack_block_4way_f64(syms, starts, &raw, &luts, width, 0, &mut f);
-                    }
-                    assert_eq!(u, block);
-                    for (i, &v) in block.iter().enumerate() {
-                        assert_eq!(s[i], (v ^ (1u64 << 63)) as i64);
-                        assert_eq!(f[i].to_bits(), ordered_to_f64_tz0(v).to_bits());
-                    }
+                    check_block(block, syms, starts, &raw, &luts, width, 0);
                 }
             }
         }
