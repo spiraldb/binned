@@ -3,7 +3,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/paired-decode.yml
-      - examples/paired_decode.rs
+      - scripts/paired_decode.rs
       - scripts/paired_decode.py
       - scripts/paired_encode.py
 
@@ -29,8 +29,9 @@ jobs:
         run: |
           git worktree add --detach "$RUNNER_TEMP/base" e8dce9a3f45ac92acf637ce1edcc7fd500450584603d773da83af681d985bfb8
           git worktree add --detach "$RUNNER_TEMP/arm" 5ba7f8da73b948f7110ffd0dc6a9a3be37638cf9b5652f6d439f9bf1a4b2b35d
+          # Only the historical worktrees depend on the byte codec used by this probe.
           for side in base arm; do
-            cp examples/paired_decode.rs "$RUNNER_TEMP/$side/examples/"
+            cp scripts/paired_decode.rs "$RUNNER_TEMP/$side/examples/"
             (cd "$RUNNER_TEMP/$side" && cargo build --locked --profile bench --example paired_decode)
           done
       - name: Build PR 20 and its base with both benchmark suffixes
