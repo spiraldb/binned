@@ -7,6 +7,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::EncodedBinned;
+use crate::TableKind;
 use crate::dp::learn_bins_dp;
 use crate::float::detect_f32_tz;
 use crate::float::detect_f64_tz;
@@ -49,7 +50,7 @@ fn encode_learned<T: Copy>(
         lowers,
         ebits,
         max_ebits,
-        pow2_table: false,
+        table: TableKind::Explicit,
     }
 }
 
@@ -120,6 +121,6 @@ pub fn encode_u64_pow2(vals: &[u64], block_size: usize) -> EncodedBinned {
         lowers: Vec::new(),
         ebits: Vec::new(),
         max_ebits,
-        pow2_table: true,
+        table: TableKind::Pow2,
     }
 }

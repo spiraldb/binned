@@ -38,6 +38,12 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: python3 -m unittest discover -s scripts
 
+      - name: Format diagrams are up to date
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+            python3 scripts/format_diagrams.py
+            git diff --exit-code -- docs/
+
       - name: Rust Build
         run: |
             cargo build --all-features --all-targets

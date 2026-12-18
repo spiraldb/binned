@@ -5,19 +5,27 @@
 
 #![expect(clippy::tests_outside_test_module, reason = "integration test crate")]
 
+mod common;
+
+use binned::BinnedParts;
 use binned::DecodeLuts;
+use binned::Layout;
 use binned::POW2_EBITS;
 use binned::POW2_LOWERS;
+use binned::TableKind;
+use binned::ValueType;
 use binned::encode_f32_learned;
 use binned::encode_f64_learned;
 use binned::encode_i64_learned;
 use binned::encode_u64_learned;
 use binned::encode_u64_pow2;
 use binned::ordered_quant_to_f32;
+use binned::pack_4way_from_ordered;
 use binned::read_lane_offsets;
 use binned::unpack_block_4way_f64;
 use binned::unpack_block_4way_i64;
 use binned::unpack_block_4way_u64;
+use common::reference_ordered;
 use hegel::Settings;
 use hegel::TestCase;
 use hegel::generators as gs;
@@ -176,5 +184,103 @@ fn prop_i64_and_floats_roundtrip(tc: TestCase) {
             ordered_quant_to_f32(q, enc_f32.tz, wm, tb).to_bits(),
             orig.to_bits()
         );
+    }
+}
+
+/// Packs random tables and values, optionally corrupts one stream, and checks that anything
+/// `validate` accepts decodes like the reference reader without touching memory out of bounds.
+#[hegel::test(prop_settings())]
+fn prop_validated_columns_decode_like_the_reference(tc: TestCase) {
+    let small = |tc: &TestCase, n: usize| tc.draw(gs::integers::<usize>()) % n;
+    let value_type = ValueType::ALL[small(&tc, ValueType::ALL.len())];
+    // Mostly valid metadata, so that corrupted streams are what `validate` has to catch.
+    let table = if !value_type.is_float() && tc.draw(gs::booleans()) {
+        TableKind::Pow2
+    } else {
+        TableKind::Explicit
+    };
+    let block_size = tc.draw(gs::sampled_from(vec![4u32, 8, 12, 64]));
+    let tz = match table {
+        TableKind::Pow2 => 0,
+        TableKind::Explicit => small(&tc, usize::from(value_type.max_tz()) + 1) as u8,
+    };
+    let bits = value_type.ordered_bits(tz);
+    let max = match table {
+        TableKind::Pow2 if value_type.is_signed_int() => value_type.max_ordered(0) >> 1,
+        _ => value_type.max_ordered(tz),
+    };
+    let ordered: Vec<u64> = tc
+        .draw(gs::vecs(gs::integers::<u64>()).max_size(200))
+        .into_iter()
+        .map(|q| q & max)
+        .collect();
+    let mut lowers: Vec<u64> = tc
+        .draw(gs::vecs(gs::integers::<u64>()).max_size(8))
+        .into_iter()
+        .map(|q| q & max)
+        .chain([0])
+        .collect();
+    lowers.sort_unstable();
+    lowers.dedup();
+    let ebits: Vec<u8> = lowers
+        .iter()
+        .map(|_| small(&tc, usize::from(bits) + 1) as u8)
+        .collect();
+    let (pack_lowers, pack_ebits) = match table {
+        TableKind::Pow2 => (binned::POW2_LOWERS.to_vec(), binned::POW2_EBITS.to_vec()),
+        TableKind::Explicit => (lowers.clone(), ebits.clone()),
+    };
+    let (mut ids, mut offsets, mut raw) =
+        pack_4way_from_ordered(&ordered, &pack_lowers, &pack_ebits, block_size as usize);
+
+    let flip = |tc: &TestCase, bytes: &mut Vec<u8>| {
+        if !bytes.is_empty() {
+            let i = small(tc, bytes.len());
+            bytes[i] ^= 1 << small(tc, 8);
+        }
+    };
+    match small(&tc, 8) {
+        1 => flip(&tc, &mut ids),
+        2 => flip(&tc, &mut offsets),
+        3 => flip(&tc, &mut raw),
+        4 => {
+            let keep = small(&tc, raw.len() + 1);
+            raw.truncate(keep);
+        }
+        _ => {}
+    }
+
+    let (table_lowers, table_ebits): (&[u64], &[u8]) = match table {
+        TableKind::Pow2 => (&[], &[]),
+        TableKind::Explicit => (&lowers, &ebits),
+    };
+    let parts = BinnedParts {
+        value_type,
+        table,
+        layout: Layout::Interleaved4,
+        block_size,
+        tz,
+        features: 0,
+        lowers: table_lowers,
+        ebits: table_ebits,
+        bin_ids: &ids,
+        raw_lane_offsets: &offsets,
+        raw_bits: &raw,
+    };
+    if let Ok(col) = parts.validate() {
+        assert_eq!(col.decode_ordered(), reference_ordered(&parts));
+        let _ = col.check_values();
+        let typed = match value_type {
+            ValueType::U8 | ValueType::U16 | ValueType::U32 | ValueType::U64 => {
+                col.decode_u64().map(|v| v.len())
+            }
+            ValueType::I8 | ValueType::I16 | ValueType::I32 | ValueType::I64 => {
+                col.decode_i64().map(|v| v.len())
+            }
+            ValueType::F16 => col.decode_f16_bits().map(|v| v.len()),
+            ValueType::F32 => col.decode_f32().map(|v| v.len()),
+            ValueType::F64 => col.decode_f64().map(|v| v.len()),
+        };
+        assert_eq!(typed, Ok(ids.len()));
     }
 }

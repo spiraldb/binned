@@ -17,6 +17,7 @@ use alloc::vec::Vec;
 pub mod dp;
 mod encode;
 pub mod float;
+pub mod format;
 pub mod pack;
 pub mod pow2;
 mod simd;
@@ -43,6 +44,13 @@ pub use float::ordered_quant_to_f16_bits;
 pub use float::ordered_quant_to_f32;
 pub use float::ordered_quant_to_f64;
 pub use float::ordered_to_f64_tz0;
+pub use format::BinnedParts;
+pub use format::FORMAT_VERSION;
+pub use format::FormatError;
+pub use format::Layout;
+pub use format::TableKind;
+pub use format::Validated;
+pub use format::ValueType;
 pub use pack::DecodeLuts;
 pub use pack::pack_4way_from_ordered;
 pub use pack::pack_4way_streaming;
@@ -70,14 +78,34 @@ pub struct EncodedBinned {
     pub raw_bits: Vec<u8>,
     /// `FloatQuant` trailing-zero shift (`0` for integers).
     pub tz: u8,
-    /// Sorted bin lower bounds (empty when `pow2_table == true`).
+    /// Sorted bin lower bounds (empty for [`TableKind::Pow2`]).
     pub lowers: Vec<u64>,
-    /// Per-bin extra bit widths (empty when `pow2_table == true`).
+    /// Per-bin extra bit widths (empty for [`TableKind::Pow2`]).
     pub ebits: Vec<u8>,
     /// Maximum extra bit width across all bins (`0..=64`).
     pub max_ebits: u8,
-    /// `true` when encoded with the implicit `Pow2` bin table (`POW2_LOWERS` / `POW2_EBITS`).
-    pub pow2_table: bool,
+    /// Bin table kind: the implicit `Pow2` table (`POW2_LOWERS` / `POW2_EBITS`) or `lowers` / `ebits`.
+    pub table: TableKind,
+}
+
+impl EncodedBinned {
+    /// Borrows this column as format v1 parts, given the metadata the encoder does not record.
+    #[must_use]
+    pub fn parts(&self, value_type: ValueType, block_size: u32) -> BinnedParts<'_> {
+        BinnedParts {
+            value_type,
+            table: self.table,
+            layout: Layout::Interleaved4,
+            block_size,
+            tz: self.tz,
+            features: 0,
+            lowers: &self.lowers,
+            ebits: &self.ebits,
+            bin_ids: &self.bin_ids,
+            raw_lane_offsets: &self.raw_lane_offsets,
+            raw_bits: &self.raw_bits,
+        }
+    }
 }
 
 /// Strategy selected for encoding an integer column.
@@ -128,7 +156,10 @@ mod tests {
             );
             assert_eq!(enc.lowers, [0]);
             assert_eq!(enc.ebits, [0]);
-            assert_eq!((enc.max_ebits, enc.tz, enc.pow2_table), (0, 0, false));
+            assert_eq!(
+                (enc.max_ebits, enc.tz, enc.table),
+                (0, 0, TableKind::Explicit)
+            );
         }
     }
 
@@ -145,7 +176,7 @@ mod tests {
     }
 
     fn decode_all_u64(enc: &EncodedBinned, block_size: usize) -> Vec<u64> {
-        let luts = if enc.pow2_table {
+        let luts = if enc.table == TableKind::Pow2 {
             DecodeLuts::from_slices(&POW2_LOWERS, &POW2_EBITS)
         } else {
             DecodeLuts::from_slices(&enc.lowers, &enc.ebits)
@@ -180,12 +211,12 @@ mod tests {
             })
             .collect();
         let pow2 = encode_u64_pow2(&vals, DEFAULT_BLOCK_SIZE);
-        assert!(pow2.pow2_table);
+        assert_eq!(pow2.table, TableKind::Pow2);
         assert_eq!(pow2.lowers, [] as [u64; 0]);
         assert_eq!(decode_all_u64(&pow2, DEFAULT_BLOCK_SIZE), vals);
 
         let exp = encode_u64_learned(&vals, DEFAULT_BLOCK_SIZE);
-        assert!(!exp.pow2_table);
+        assert_eq!(exp.table, TableKind::Explicit);
         assert_eq!(decode_all_u64(&exp, DEFAULT_BLOCK_SIZE), vals);
     }
 
