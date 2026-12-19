@@ -103,16 +103,16 @@ b.append(t(cx, 34, "stored column", "hd", "start"))
 b.append(r(cx, 50, 420, 74, "panel"))
 b.append(t(cx + 14, 78, "metadata", "lab", "start"))
 b.append(t(cx + 14, 106, "u64 · Pow2 · Interleaved4 · block 8 · tz 0", "mono small", "start"))
-b.append(t(cx, 152, "bin_ids", "lab", "start"))
+b.append(t(cx, 152, "bin_ids (u8 child)", "lab", "start"))
 for i, s in enumerate(bins):
     b.append(r(cx + i * 52, 160, 48, 34, "cell"))
     b.append(t(cx + i * 52 + 24, 183, f"{s:02x}", "mono"))
-b.append(t(cx, 226, "raw_lane_offsets (u32)", "lab", "start"))
+b.append(t(cx, 226, "raw_lane_offsets (u32 buffer)", "lab", "start"))
 for i, s in enumerate([0, 1, 2, 3, 3]):
     cls = LANE[i] if i < 4 else "grey"
     b.append(r(cx + i * 84, 234, 80, 34, cls))
     b.append(t(cx + i * 84 + 40, 257, s, "mono on"))
-b.append(t(cx, 300, "raw_bits", "lab", "start"))
+b.append(t(cx, 300, "raw_bits (u8 child)", "lab", "start"))
 for i, (s, cls) in enumerate([("4d", "l0"), ("01", "l1"), ("00", "l2")]):
     b.append(r(cx + i * 52, 308, 48, 34, cls))
     b.append(t(cx + i * 52 + 24, 331, s, "mono on"))
@@ -351,7 +351,7 @@ for k, (title, ids, offs, raw) in enumerate([
         b.append(t(x0 + 240, 101, "0 bytes", "small"))
         b.append(r(x0 + 120, 124, 240, 28, "dash"))
         b.append(t(x0 + 240, 143, "0 bytes", "small"))
-BUF = svg("buffers", 1000, 166, "Remainder buffers are both empty or both present", "".join(b))
+BUF = svg("buffers", 1000, 166, "Remainder streams are both empty or both present", "".join(b))
 
 # ---------------------------------------------------------------- slicing
 b = []
@@ -432,8 +432,8 @@ sections = [
 <p>The first offset is 0, and each lane starts where the previous one ends. Its length is exactly the bits of its rows, rounded up to bytes. So the offsets follow from <code>bin_ids</code> and the table. They exist for O(1) block seeking, and validation recomputes them. The 16 zero bytes let a decoder load 8 or 16 bytes at any cursor without reading past the buffer.</p>"""),
     ("bits", "Bits are packed low bit first", BITS, """
 <p>This is lane 0 of the example above. Row 0 (13 in bin 4, remainder 5) takes bits 0 to 2. The three tail rows take bits 3 to 6. Writers zero the unused high bits.</p>"""),
-    ("buffers", "Remainder buffers are both empty or both present", BUF, """
-<p>Buffers must be empty when the column has no rows, and may be empty only when no row has remainder bits. When every row has width 0, either form is valid. The Pow2 writer drops the buffers when no row needs bits. The Explicit writer keeps them whenever any bin has a width, even an unused one, as on the right.</p>"""),
+    ("buffers", "Remainder streams are both empty or both present", BUF, """
+<p>Both streams must be empty when the column has no rows, and may be empty only when no row has remainder bits. When every row has width 0, either form is valid. The Pow2 writer drops them when no row needs bits. The Explicit writer keeps them whenever any bin has a width, even an unused one, as on the right.</p>"""),
     ("slicing", "Slices are the host's job, and keep whole blocks", SLICE, """
 <p>A row's position in its lane depends on the widths of every earlier row in the block. So a host that slices keeps its own offset and length, and keeps the bin IDs of every block the slice touches. Null rows still carry a valid bin ID and remainder, and readers ignore what they decode to.</p>"""),
     ("reading", "Readers validate once, then decode safely", READ, """
