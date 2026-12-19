@@ -19,6 +19,7 @@ p{max-width:70ch}code{font-family:"Red Hat Mono",ui-monospace,monospace;font-siz
 .wrap{max-width:1240px;margin:0 auto}
 .hero{background:var(--band);color:#fff;--ink:#fff;--mute:#c7d2ee;--panel:#16306b;--line:#5a72b0;--l0:#ff4d8d;--l1:#2cc4c6;--l2:#f2a93b;--l3:#8f8fff;--acc:#ff4d8d}
 .hero p{color:var(--mute);font-size:17px}
+.why p{color:#e8ecf5;max-width:72ch}.why code{color:#fff}.try{margin-top:28px;border-top:1px solid #34446e;padding-top:20px}
 section:nth-child(even of .band){background:var(--panel)}
 nav{display:flex;gap:6px 18px;flex-wrap:wrap;margin-top:18px}nav a{color:#fff;font-weight:600;text-decoration:none;border-bottom:2px solid var(--l0)}
 .fig{overflow-x:auto;margin:8px 0 18px}.fig svg{display:block;width:100%;min-width:640px;height:auto;color:var(--ink)}
@@ -76,7 +77,12 @@ footer{color:var(--mute);font-size:14px}
 </style></head><body>
 <header class="band hero"><div class="wrap">
 <h1>binned format v1</h1>
-<p>A numeric column becomes one byte per row naming its bin, plus each row's remainder within that bin, packed into four interleaved lanes. Type your own values below: the page encodes them in your browser, byte for byte as the crate does. Hover a row to find its bits.</p>
+<div class="why">
+<p>Most numeric columns aren't spread evenly. Values cluster: prices near a few price points, latencies mostly small with a long tail, IDs in a few ranges. Plain bit-packing ignores that. Take a <code>u32</code> column whose values sit near 100 or near 5,000, such as <code>100, 101, 103, 5000, 5003, 5001, 102, 5007</code>. The largest value, 5,007, needs 13 bits. Frame-of-reference doesn't help, because the gap between the clusters still spans about 4,900, which is also 13 bits. So you pay 13 bits for every value, even though each one is really "near 100" or "near 5,000" plus a tiny offset.</p>
+<p>Binning stores those two parts separately. The table here has two bins: bin 0 starts at 100 and is 2 bits wide, and bin 1 starts at 5,000 and is 3 bits wide. Each row becomes a <strong>bin ID</strong> plus a <strong>remainder</strong>: 103 is (bin 0, remainder 3) and 5,007 is (bin 1, remainder 7). The remainders are just 2 or 3 raw bits, bit-packed. The bin IDs are one byte per row in the stored format, but they're meant to go through an entropy coder like rANS or Zstd. With two roughly equally common bins, that costs about 1 bit per row. So each value costs roughly 3.5 to 4 bits instead of 13, or 32 uncompressed. The split works because the two parts behave differently. The bin ID carries the predictable structure, which an entropy coder squeezes well. The remainder is close to random noise, so raw bits are already the best you can do. The explicit table is learned from a sample so the bins match where the data actually sits. The Pow2 table (bins for 0, 1, 2–3, 4–7, …) needs no learning and fits skewed small integers, such as counts and sizes.</p>
+<p>The layout also pays off for speed and queries. Bins are sorted, and floats and signed integers are first mapped to unsigned values that sort the same way. So a filter like <code>value &lt; 1000</code> can be answered mostly from the bin IDs: any row in bin 0 passes and any row in bin 1 fails, without unpacking a single remainder. Only a bin that straddles the threshold needs decoding. When you do decode, the remainders are dealt across four interleaved lanes per block. A decoder then reads four rows at a time with four independent bit cursors and no branches, and each block can be decoded on its own for random access.</p>
+</div>
+<p class="try"><strong>Try it.</strong> Type your own values below, or press <em>Clusters</em> for the example above. The page encodes them in your browser, byte for byte as the crate does. Hover a row to find its bits.</p>
 <div class="pg">
 <form id="pg-form" class="pg-controls" autocomplete="off">
 <label for="pg-values">Values</label>
@@ -89,7 +95,7 @@ footer{color:var(--mute);font-size:14px}
 <div id="pg-lowers-wrap" hidden>
 <label for="pg-lowers">Bin lower bounds, as ordered values q</label>
 <input id="pg-lowers" spellcheck="false">
-<label class="check"><input type="checkbox" id="pg-auto" checked> Split at the widest gaps (a demo rule, not the crate's learner)</label>
+<label class="check"><input type="checkbox" id="pg-auto" checked> Split at unusually wide gaps (a demo rule, not the crate's learner)</label>
 </div>
 <div class="presets" aria-label="Examples"><button type="button" data-preset="example">Seven values</button><button type="button" data-preset="clusters">Clusters</button><button type="button" data-preset="signed">Negative integers</button><button type="button" data-preset="floats">Floats with tz</button><button type="button" data-preset="specials">NaN, ±0, ±∞</button><button type="button" data-preset="wide">64-bit remainders</button></div>
 </form>
