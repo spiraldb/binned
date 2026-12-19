@@ -1,0 +1,88 @@
+name: Benchmark SIMD lanes
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+on:
+  pull_request:
+    paths:
+      - "experiments/simd-lanes/**"
+      - ".github/workflows/bench-simd-lanes.yml"
+  workflow_dispatch: { }
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  bench:
+    if: >-
+      github.repository == 'spiraldb/binned'
+      && (github.event_name == 'workflow_dispatch'
+          || github.event.pull_request.head.repo.full_name == github.repository)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: intel
+            family: c7i.2xlarge
+          - host: amd
+            family: c7a.2xlarge
+    name: "simd-lanes — ${{ matrix.host }}"
+    runs-on: >-
+      runs-on=${{ github.run_id }}/family=${{ matrix.family }}/image=ubuntu24-full-x64/spot=false/tag=simd-lanes-${{ matrix.host }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: experiments/simd-lanes
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+      - uses: ./.github/actions/system-info
+      - name: Build (host CPU and AVX2-only)
+        run: |
+          cargo build --release --bin bench
+          RUSTFLAGS="-C target-cpu=x86-64-v3" CARGO_TARGET_DIR=target/v3 cargo build --release --bin bench
+      - name: AVX2-only build has no AVX-512 instructions in the AVX2 kernels
+        run: |
+          n=$(objdump -d --no-show-raw-insn target/v3/release/bench \
+            | awk '/<.*avx2.*decode.*>:$/{f=1;next} /^$/{f=0} f' \
+            | grep -cE 'ymm(1[6-9]|2[0-9]|3[01])|zmm|\{%k' || true)
+          echo "AVX-512 instructions in AVX2 kernels: $n"
+          test "$n" -eq 0
+      - name: Verify and time (host CPU build)
+        run: taskset -c 1 target/release/bench | tee native.md
+      - name: Verify and time (AVX2-only build)
+        run: taskset -c 1 target/v3/release/bench | tee v3.md
+      - name: Report
+        env:
+          FAMILY: ${{ matrix.family }}
+        run: |
+          {
+            echo "## SIMD lanes · $FAMILY · $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)"
+            echo
+            echo "ns per row, min of 31 runs, 1M rows, pinned to one core. Lower is better."
+            echo "Every kernel's output was checked against the input before timing."
+            echo
+            python3 summarize.py native.md v3.md
+            echo
+            echo "<details><summary>All kernels (host CPU build)</summary>"
+            echo
+            cat native.md
+            echo
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload results
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: simd-lanes-${{ matrix.host }}
+          path: |
+            experiments/simd-lanes/native.md
+            experiments/simd-lanes/v3.md
+          retention-days: 14
