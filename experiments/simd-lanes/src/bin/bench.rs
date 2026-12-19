@@ -6,13 +6,7 @@ use simd_lanes::*;
 use std::hint::black_box;
 use std::time::Instant;
 
-fn run<T: Out>(
-    c: &Column,
-    packed: &[Packed],
-    ks: &[Kernel<T>],
-    filter: &str,
-    reps: usize,
-) -> usize {
+fn run<T: Out>(c: &Column, p: &Packed, ks: &[Kernel<T>], filter: &str, reps: usize) -> usize {
     let mut bad = 0;
     let mut dst = vec![T::default(); c.ids.len()];
     let expect: Vec<T> = c.q.iter().map(|&v| T::from_u64(v)).collect();
@@ -23,7 +17,6 @@ fn run<T: Out>(
         if !(k.available)() || !(k.supports)(&c.t) {
             continue;
         }
-        let p = packed.iter().find(|p| p.lanes == k.lanes).unwrap();
         let go = |dst: &mut [T]| {
             for b in 0..p.nblocks(c) {
                 let blk = p.block(c, b);
@@ -35,8 +28,8 @@ fn run<T: Out>(
         go(&mut dst);
         if let Some(i) = (0..dst.len()).find(|&i| dst[i] != expect[i]) {
             println!(
-                "| {} | {} | {} lanes | MISMATCH at row {i}: got {:?} want {:?} |",
-                c.name, k.name, k.lanes, dst[i], expect[i]
+                "| {} | {} | MISMATCH at row {i}: got {:?} want {:?} |",
+                c.name, k.name, dst[i], expect[i]
             );
             bad += 1;
             continue;
@@ -52,10 +45,7 @@ fn run<T: Out>(
         }
         let ns = best * 1e9 / c.ids.len() as f64;
         let gbs = (c.ids.len() * size_of::<T>()) as f64 / best / 1e9;
-        println!(
-            "| {} | {} | {} | {:.3} | {:.1} |",
-            c.name, k.name, k.lanes, ns, gbs
-        );
+        println!("| {} | {} | {:.3} | {:.1} |", c.name, k.name, ns, gbs);
     }
     bad
 }
@@ -70,18 +60,17 @@ fn main() {
         .unwrap_or_default();
     let reps = if quick { 7 } else { 31 };
     let cols = datasets();
-    println!("| column | kernel | lanes | ns/row | GB/s out |");
-    println!("|---|---|---|---|---|");
+    println!("| column | kernel | ns/row | GB/s out |");
+    println!("|---|---|---|---|");
     let mut bad = 0;
     for c in &cols {
-        let packed = [pack(c, 4), pack(c, 8)];
+        let packed = pack(c);
         eprintln!(
-            "{}: bins {} max_ebits {} | 4-lane {} B, 8-lane {} B",
+            "{}: bins {} max_ebits {} | {} B",
             c.name,
             c.t.nbins,
             c.t.max_ebits,
-            packed[0].bytes(),
-            packed[1].bytes()
+            packed.bytes()
         );
         match c.ty {
             Ty::U16 => bad += run::<u16>(c, &packed, &kernels::u16_kernels(), &filter, reps),

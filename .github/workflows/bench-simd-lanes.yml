@@ -51,9 +51,12 @@ jobs:
           RUSTFLAGS="-C target-cpu=x86-64-v3" CARGO_TARGET_DIR=target/v3 cargo build --release --bin bench
       - name: AVX2-only build has no AVX-512 instructions in the AVX2 kernels
         run: |
-          n=$(objdump -d --no-show-raw-insn target/v3/release/bench \
-            | awk '/<.*avx2.*decode.*>:$/{f=1;next} /^$/{f=0} f' \
-            | grep -cE 'ymm(1[6-9]|2[0-9]|3[01])|zmm|\{%k' || true)
+          objdump -d --no-show-raw-insn target/v3/release/bench \
+            | awk '/^[0-9a-f]+ <.*(4avx2|5avx2w|5best2).*>:$/{f=1;c++;next} /^$/{f=0} f; END{print c > "fns"}' \
+            > avx2.s
+          echo "AVX2 kernel functions found: $(cat fns)"
+          test "$(cat fns)" -gt 0
+          n=$(grep -cE 'ymm(1[6-9]|2[0-9]|3[01])|zmm|\{%k' avx2.s || true)
           echo "AVX-512 instructions in AVX2 kernels: $n"
           test "$n" -eq 0
       - name: Verify and time (host CPU build)

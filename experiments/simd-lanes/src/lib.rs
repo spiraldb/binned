@@ -1,9 +1,8 @@
-//! Harness for L-lane binned remainder decoders (L = 4 or 8).
+//! Harness for binned format v1 remainder decoders.
 //!
-//! Layout (same rules as binned format v1, generalised to L lanes): per block of `bs` rows,
-//! complete groups of L rows go round lanes 0..L (row i -> lane i % L), the remaining
-//! `blen % L` tail rows go to lane 0. Each lane is LSB-first, byte rounded, lanes are
-//! contiguous; `offs` holds L byte offsets per block plus one end offset. 16 zero bytes of
+//! Layout: per block of `bs` rows, complete groups of 4 rows go round lanes 0..4 (row i ->
+//! lane i % 4), the remaining `blen % 4` tail rows go to lane 0. Each lane is LSB-first, byte
+//! rounded, lanes are contiguous; `offs` holds 4 byte offsets per block plus one end offset. 16 zero bytes of
 //! slack follow the last lane (readers may NOT read more than 16 bytes past a row's byte).
 #![allow(clippy::missing_safety_doc)]
 pub mod kernels;
@@ -11,6 +10,8 @@ pub mod kernels;
 use binned::{POW2_EBITS, POW2_LOWERS, TableKind, encode_u64_learned, encode_u64_pow2};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 
+/// Remainder lanes per block (format v1).
+pub const LANES: usize = 4;
 pub const ROWS: usize = 1 << 20;
 pub const BS: usize = 8192;
 
@@ -41,13 +42,12 @@ pub struct Column {
 }
 
 pub struct Packed {
-    pub lanes: usize,
     pub bs: usize,
     pub offs: Vec<u32>,
     pub bits: Vec<u8>,
 }
 
-/// One block handed to a kernel. `lane_offs` has `lanes + 1` entries (byte offsets into `bits`).
+/// One block handed to a kernel. `lane_offs` has `LANES + 1` entries (byte offsets into `bits`).
 pub struct Block<'a> {
     pub ids: &'a [u8],
     pub lane_offs: &'a [u32],
@@ -60,7 +60,7 @@ impl Packed {
         let end = ((b + 1) * self.bs).min(c.ids.len());
         Block {
             ids: &c.ids[b * self.bs..end],
-            lane_offs: &self.offs[b * self.lanes..b * self.lanes + self.lanes + 1],
+            lane_offs: &self.offs[b * LANES..b * LANES + LANES + 1],
             bits: &self.bits,
             t: &c.t,
         }
@@ -104,7 +104,8 @@ pub fn column(name: &str, ty: Ty, q: Vec<u64>, pow2: bool) -> Column {
     }
 }
 
-pub fn pack(c: &Column, lanes: usize) -> Packed {
+pub fn pack(c: &Column) -> Packed {
+    let lanes = LANES;
     let (lo, eb, bs) = (&c.t.lo, &c.t.eb, BS);
     let mut offs = Vec::new();
     let mut out: Vec<u8> = Vec::new();
@@ -138,7 +139,6 @@ pub fn pack(c: &Column, lanes: usize) -> Packed {
     offs.push(out.len() as u32);
     out.extend_from_slice(&[0; 16]);
     Packed {
-        lanes,
         bs,
         offs,
         bits: out,

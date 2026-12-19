@@ -15,8 +15,8 @@ def load(path):
     rows = {}
     for line in open(path):
         cells = [c.strip() for c in line.strip().strip("|").split("|")]
-        if len(cells) == 5 and cells[0] not in ("column", "---"):
-            column, kernel, _lanes, ns, _gbs = cells
+        if len(cells) == 4 and cells[0] not in ("column", "---"):
+            column, kernel, ns, _gbs = cells
             rows[(column, kernel)] = float(ns)
     return rows
 

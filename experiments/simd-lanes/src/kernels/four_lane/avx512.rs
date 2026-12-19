@@ -99,148 +99,11 @@ static P_LO16: A64<64> = bperm!(|k: usize| {
     let i = k % 16;
     if i < 8 { 8 * q + i } else { 32 + 8 * q + i - 8 }
 });
-// in-lane: zero qword 0, broadcast word 3 into qword 1 (prefix carry).
-static BC3: A64<64> = bperm!(|k: usize| {
-    let i = k % 16;
-    if i < 8 { 0x80 } else { 6 + (i & 1) }
-});
-// in-lane: broadcast word 7.
-static BC7: A64<64> = bperm!(|k: usize| 14 + (k & 1));
-// words: lane-major (lane l = words 8l..8l+7) -> row order.
-static P_RO16: A64<64> = wperm!(|k: usize| 8 * (k % 4) + k / 4);
-// byte index offset of lane l's 32-byte window inside the (A, B) table pair, per row word.
-static LANEOFF16: A64<64> = wperm!(|k: usize| 0x0100 + 0x0101 * 32 * (k % 4));
 // multishift control: both bytes of word p <- bits 16p+3.. of the qword (= r >> 3).
 static MS_B16: A64<64> = bperm!(|k: usize| 16 * ((k % 8) / 2) + 3);
 
-#[repr(C, align(64))]
-struct Scratch([u16; 64]);
-
-/// u16 output, widths <= 16. 64 rows per iteration (2 x 32-row word groups).
-#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2")]
-pub unsafe fn decode_u16(b: &Block<'_>, dst: &mut [u16]) {
-    match tclass(b.t.nbins) {
-        0 => decode_u16_t::<0>(b, dst),
-        1 => decode_u16_t::<1>(b, dst),
-        _ => decode_u16_t::<2>(b, dst),
-    }
-}
-
-#[inline(always)]
-unsafe fn pfx8w(g: __m512i, bc3: __m512i) -> __m512i {
-    // Inclusive prefix of 8 words inside each 128-bit lane.
-    let x = _mm512_add_epi16(g, _mm512_slli_epi64::<16>(g));
-    let x = _mm512_add_epi16(x, _mm512_slli_epi64::<32>(x));
-    _mm512_add_epi16(x, _mm512_shuffle_epi8(x, bc3))
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2")]
-unsafe fn decode_u16_t<const TC: u8>(b: &Block<'_>, dst: &mut [u16]) {
-    let t = b.t;
-    let n = b.ids.len();
-    let ids = b.ids.as_ptr();
-    let bits = b.bits.as_ptr();
-    let blen = b.bits.len();
-    let out = dst.as_mut_ptr();
-    let mut cur: [usize; 4] = core::array::from_fn(|l| b.lane_offs[l] as usize * 8);
-
-    let ebt = BTab::new(t.eb.as_ptr());
-    let mut lo0 = A64::<256>([0; 256]);
-    let mut lo1 = A64::<256>([0; 256]);
-    for k in 0..t.nbins.min(256) {
-        let v = t.lo[k];
-        lo0.0[k] = v as u8;
-        lo1.0[k] = (v >> 8) as u8;
-    }
-    let lt0 = BTab::new(lo0.0.as_ptr());
-    let lt1 = BTab::new(lo1.0.as_ptr());
-
-    let p_t = ld(&P_T);
-    let p_lo = ld(&P_LO16);
-    let bc3 = ld(&BC3);
-    let bc7 = ld(&BC7);
-    let p_ro = ld(&P_RO16);
-    let laneoff = ld(&LANEOFF16);
-    let zero = _mm512_setzero_si512();
-    let seven = _mm512_set1_epi16(7);
-    let ones = _mm512_set1_epi16(-1);
-    let c0202 = _mm512_set1_epi16(0x0202);
-    let ms_b = ld(&MS_B16);
-    let mut cv = _mm512_set_epi64(
-        (cur[3] & 7) as i64 * 0x0001_0001_0001_0001,
-        (cur[3] & 7) as i64 * 0x0001_0001_0001_0001,
-        (cur[2] & 7) as i64 * 0x0001_0001_0001_0001,
-        (cur[2] & 7) as i64 * 0x0001_0001_0001_0001,
-        (cur[1] & 7) as i64 * 0x0001_0001_0001_0001,
-        (cur[1] & 7) as i64 * 0x0001_0001_0001_0001,
-        (cur[0] & 7) as i64 * 0x0001_0001_0001_0001,
-        (cur[0] & 7) as i64 * 0x0001_0001_0001_0001,
-    );
-    let mut sc = Scratch([0; 64]);
-    let scp = sc.0.as_mut_ptr();
-
-    let mut i = 0;
-    while i + 64 <= n && (cur[3] >> 3) + 64 <= blen {
-        let id = _mm512_loadu_si512(ids.add(i).cast());
-        let it = _mm512_permutexvar_epi8(p_t, id);
-        let wt = ebt.get::<TC>(it);
-        let g0 = _mm512_unpacklo_epi8(wt, zero);
-        let g1 = _mm512_unpackhi_epi8(wt, zero);
-        let i0 = pfx8w(g0, bc3);
-        let i1 = pfx8w(g1, bc3);
-        _mm512_store_si512(scp.cast(), i0);
-        _mm512_store_si512(scp.add(32).cast(), i1);
-        let e0 = _mm512_sub_epi16(i0, g0);
-        let e1 = _mm512_sub_epi16(i1, g1);
-        let r0 = _mm512_add_epi16(cv, e0);
-        let cva = _mm512_and_si512(_mm512_add_epi16(cv, _mm512_shuffle_epi8(i0, bc7)), seven);
-        let r1 = _mm512_add_epi16(cva, e1);
-        cv = _mm512_and_si512(_mm512_add_epi16(cva, _mm512_shuffle_epi8(i1, bc7)), seven);
-        let x0 = _mm512_add_epi16(r0, _mm512_slli_epi16::<11>(g0));
-        let x1 = _mm512_add_epi16(r1, _mm512_slli_epi16::<11>(g1));
-
-        // lower bounds, row order
-        let il = _mm512_permutexvar_epi8(p_lo, id);
-        let ll = lt0.get::<TC>(il);
-        let lh = lt1.get::<TC>(il);
-        let lo_a = _mm512_unpacklo_epi8(ll, lh);
-        let lo_b = _mm512_unpackhi_epi8(ll, lh);
-
-        // scalar cursors
-        let mut a = [0usize; 4];
-        let mut bb = [0usize; 4];
-        for l in 0..4 {
-            a[l] = cur[l] >> 3;
-            cur[l] += *scp.add(8 * l + 7) as usize;
-            bb[l] = cur[l] >> 3;
-            cur[l] += *scp.add(32 + 8 * l + 7) as usize;
-        }
-        for (g, (x, lo, base)) in [(x0, lo_a, a), (x1, lo_b, bb)].into_iter().enumerate() {
-            let ta = _mm512_inserti64x4::<1>(
-                _mm512_castsi256_si512(_mm256_loadu_si256(bits.add(base[0]).cast())),
-                _mm256_loadu_si256(bits.add(base[1]).cast()),
-            );
-            let tb = _mm512_inserti64x4::<1>(
-                _mm512_castsi256_si512(_mm256_loadu_si256(bits.add(base[2]).cast())),
-                _mm256_loadu_si256(bits.add(base[3]).cast()),
-            );
-            let y = _mm512_permutexvar_epi16(p_ro, x);
-            let ilo = _mm512_add_epi16(_mm512_multishift_epi64_epi8(ms_b, y), laneoff);
-            let ihi = _mm512_add_epi16(ilo, c0202);
-            let wlo = _mm512_permutex2var_epi8(ta, ilo, tb);
-            let whi = _mm512_permutex2var_epi8(ta, ihi, tb);
-            let f = _mm512_shrdv_epi16(wlo, whi, _mm512_and_si512(y, seven));
-            let m = _mm512_sllv_epi16(ones, _mm512_srli_epi16::<11>(y));
-            let v = _mm512_add_epi16(_mm512_andnot_si512(m, f), lo);
-            _mm512_storeu_si512(out.add(i + 32 * g).cast(), v);
-        }
-        i += 64;
-    }
-    tail::<u16>(b.ids, i, &mut cur, bits, t, out);
-}
-
 // ---------------------------------------------------------------------------------------------
-// v2: byte-domain prefix sums, one vpermi2b builds (r, w) words in row order, cursor vector.
+// u16 shared tables: one vpermi2b builds (r, w) words in row order.
 
 // y words for group g: low byte = R[16l + j], high byte = W8[16l + j] (table 2 => +64),
 // row k of the group: l = k % 4, j = k / 4 + 8g.
@@ -258,15 +121,6 @@ static BCQ0: A64<64> = bperm!(|k: usize| (k % 16) / 8 * 8);
 #[repr(C, align(64))]
 struct Q8([u64; 8]);
 
-#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2")]
-pub unsafe fn decode_u16_v2(b: &Block<'_>, dst: &mut [u16]) {
-    match tclass(b.t.nbins) {
-        0 => decode_u16_v2_t::<0>(b, dst),
-        1 => decode_u16_v2_t::<1>(b, dst),
-        _ => decode_u16_v2_t::<2>(b, dst),
-    }
-}
-
 /// Splits the low two bytes of up to 256 lowers into two byte tables.
 #[inline(always)]
 unsafe fn lo_planes16(t: &crate::Tables) -> (BTab, BTab) {
@@ -278,101 +132,6 @@ unsafe fn lo_planes16(t: &crate::Tables) -> (BTab, BTab) {
         lo1.0[k] = (v >> 8) as u8;
     }
     (BTab::new(lo0.0.as_ptr()), BTab::new(lo1.0.as_ptr()))
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2")]
-unsafe fn decode_u16_v2_t<const TC: u8>(b: &Block<'_>, dst: &mut [u16]) {
-    let t = b.t;
-    let n = b.ids.len();
-    let ids = b.ids.as_ptr();
-    let bits = b.bits.as_ptr();
-    let blen = b.bits.len();
-    let out = dst.as_mut_ptr();
-    let mut cur: [usize; 4] = core::array::from_fn(|l| b.lane_offs[l] as usize * 8);
-
-    let ebt = BTab::new(t.eb.as_ptr());
-    let (lt0, lt1) = lo_planes16(t);
-
-    let p_t = ld(&P_T);
-    let p_lo = ld(&P_LO16);
-    let idx_y0 = ld(&IDX_Y0);
-    let idx_y1 = ld(&IDX_Y1);
-    let bcq0 = ld(&BCQ0);
-    let laneoff = ld(&LANEOFF16);
-    let ms_b = ld(&MS_B16);
-    let zero = _mm512_setzero_si512();
-    let seven_b = _mm512_set1_epi8(7);
-    let seven = _mm512_set1_epi16(7);
-    let ones = _mm512_set1_epi16(-1);
-    let c0202 = _mm512_set1_epi16(0x0202);
-    let mut v = _mm512_set_epi64(
-        cur[3] as i64,
-        cur[3] as i64,
-        cur[2] as i64,
-        cur[2] as i64,
-        cur[1] as i64,
-        cur[1] as i64,
-        cur[0] as i64,
-        cur[0] as i64,
-    );
-    let mut st = Q8([0; 8]);
-    let stp = st.0.as_mut_ptr();
-
-    let mut i = 0;
-    let mut lim3 = cur[3] >> 3;
-    while i + 64 <= n && lim3 + 48 <= blen {
-        let id = _mm512_loadu_si512(ids.add(i).cast());
-        let it = _mm512_permutexvar_epi8(p_t, id);
-        let w = ebt.get::<TC>(it);
-        // inclusive prefix inside each qword (8 rows of a lane), relative to the group start
-        let x = _mm512_add_epi8(w, _mm512_slli_epi64::<8>(w));
-        let x = _mm512_add_epi8(x, _mm512_slli_epi64::<16>(x));
-        let x = _mm512_add_epi8(x, _mm512_slli_epi64::<32>(x));
-        let tq = _mm512_srli_epi64::<56>(x); // [T0_l, T1_l] per lane
-        let cz = _mm512_add_epi64(v, _mm512_unpacklo_epi64(zero, tq)); // group starts
-        v = _mm512_add_epi64(v, _mm512_add_epi64(tq, _mm512_shuffle_epi32::<0x4E>(tq)));
-        let az = _mm512_srli_epi64::<3>(cz);
-        // two ymm stores: a zmm store does not forward to loads from its upper half
-        _mm256_store_si256(stp.cast(), _mm512_castsi512_si256(az));
-        _mm256_store_si256(stp.add(4).cast(), _mm512_extracti64x4_epi64::<1>(az));
-        let cvb = _mm512_and_si512(_mm512_shuffle_epi8(cz, bcq0), seven_b);
-        let r = _mm512_add_epi8(cvb, _mm512_sub_epi8(x, w));
-        let w8 = _mm512_slli_epi16::<3>(w);
-
-        let il = _mm512_permutexvar_epi8(p_lo, id);
-        let ll = lt0.get::<TC>(il);
-        let lh = lt1.get::<TC>(il);
-        let lo_a = _mm512_unpacklo_epi8(ll, lh);
-        let lo_b = _mm512_unpackhi_epi8(ll, lh);
-
-        let a: [usize; 8] = core::array::from_fn(|k| core::ptr::read_volatile(stp.add(k)) as usize);
-        lim3 = a[7] + 16;
-        for (g, (idx, lo)) in [(idx_y0, lo_a), (idx_y1, lo_b)].into_iter().enumerate() {
-            let ta = _mm512_inserti64x4::<1>(
-                _mm512_castsi256_si512(_mm256_loadu_si256(bits.add(a[g]).cast())),
-                _mm256_loadu_si256(bits.add(a[2 + g]).cast()),
-            );
-            let tb = _mm512_inserti64x4::<1>(
-                _mm512_castsi256_si512(_mm256_loadu_si256(bits.add(a[4 + g]).cast())),
-                _mm256_loadu_si256(bits.add(a[6 + g]).cast()),
-            );
-            let y = _mm512_permutex2var_epi8(r, idx, w8);
-            let ilo = _mm512_add_epi16(_mm512_multishift_epi64_epi8(ms_b, y), laneoff);
-            let ihi = _mm512_add_epi16(ilo, c0202);
-            let wlo = _mm512_permutex2var_epi8(ta, ilo, tb);
-            let whi = _mm512_permutex2var_epi8(ta, ihi, tb);
-            let f = _mm512_shrdv_epi16(wlo, whi, _mm512_and_si512(y, seven));
-            let m = _mm512_sllv_epi16(ones, _mm512_srli_epi16::<11>(y));
-            let o = _mm512_add_epi16(_mm512_andnot_si512(m, f), lo);
-            _mm512_storeu_si512(out.add(i + 32 * g).cast(), o);
-        }
-        i += 64;
-    }
-    _mm512_store_si512(stp.cast(), v);
-    for l in 0..4 {
-        cur[l] = st.0[2 * l] as usize;
-    }
-    tail::<u16>(b.ids, i, &mut cur, bits, t, out);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -465,11 +224,6 @@ pub fn lomode64(t: &crate::Tables) -> u8 {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2")]
 pub unsafe fn decode_u64(b: &Block<'_>, dst: &mut [u64]) {
-    decode_u64_pf::<0>(b, dst)
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2")]
-pub unsafe fn decode_u64_pf<const PF: usize>(b: &Block<'_>, dst: &mut [u64]) {
     if b.t.max_ebits > 57 {
         return super::common::scalar4::<u64, true>(
             b.ids,
@@ -480,21 +234,18 @@ pub unsafe fn decode_u64_pf<const PF: usize>(b: &Block<'_>, dst: &mut [u64]) {
         );
     }
     match (tclass(b.t.nbins), lomode64(b.t)) {
-        (0, 0) => decode_u64_t::<0, 0, PF>(b, dst),
-        (_, 2) => decode_u64_t::<3, 2, PF>(b, dst),
-        (0, _) => decode_u64_t::<0, 3, PF>(b, dst),
-        (1, 3) => decode_u64_t::<1, 3, PF>(b, dst),
-        (1, _) => decode_u64_t::<1, 1, PF>(b, dst),
-        _ => decode_u64_t::<2, 1, PF>(b, dst),
+        (0, 0) => decode_u64_t::<0, 0>(b, dst),
+        (_, 2) => decode_u64_t::<3, 2>(b, dst),
+        (0, _) => decode_u64_t::<0, 3>(b, dst),
+        (1, 3) => decode_u64_t::<1, 3>(b, dst),
+        (1, _) => decode_u64_t::<1, 1>(b, dst),
+        _ => decode_u64_t::<2, 1>(b, dst),
     }
 }
 
 /// `LM`: lower-bound mode, 0 = vpermt2q (<= 16 bins), 1 = gather.
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2")]
-unsafe fn decode_u64_t<const TC: u8, const LM: u8, const PF: usize>(
-    b: &Block<'_>,
-    dst: &mut [u64],
-) {
+unsafe fn decode_u64_t<const TC: u8, const LM: u8>(b: &Block<'_>, dst: &mut [u64]) {
     let t = b.t;
     let n = b.ids.len();
     let ids = b.ids.as_ptr();
@@ -564,11 +315,6 @@ unsafe fn decode_u64_t<const TC: u8, const LM: u8, const PF: usize>(
             );
         }
         let (w, r) = (cw, cr);
-        if PF > 0 {
-            for l in 0..4 {
-                _mm_prefetch::<_MM_HINT_T0>(bits.add(addr4(stp, stp2, l, 0) + PF).cast());
-            }
-        }
         for tt in 0..2 {
             let rw = opaque(_mm512_permutex2var_epi64(r, p_rw[tt], w));
             for u in 0..2 {
@@ -888,9 +634,8 @@ impl PipeWide for __m256i {
 }
 
 // ---------------------------------------------------------------------------------------------
-// u16 v3: v2 + software pipelining (prologue of chunk k+1 before extraction of chunk k).
-// `WW`: windows fetched with vpermi2w at word granularity (count = r & 15 straight from y)
-// instead of vpermi2b + multishift index.
+// u16: byte-domain prefix sums + software pipelining (prologue of chunk k+1 before
+// extraction of chunk k); windows via vpermi2b + multishift index.
 
 // y high byte = (w << 3) | lane: (y >> 4) = (r >> 4) + 16 * lane = word index in (A, B).
 static LANE_B: A64<64> = bperm!(|k: usize| (k % 64) / 16);
@@ -957,23 +702,14 @@ impl<const TC: u8> Pro16<TC> {
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2")]
 pub unsafe fn decode_u16_v3(b: &Block<'_>, dst: &mut [u16]) {
     match tclass(b.t.nbins) {
-        0 => decode_u16_v3_t::<0, false>(b, dst),
-        1 => decode_u16_v3_t::<1, false>(b, dst),
-        _ => decode_u16_v3_t::<2, false>(b, dst),
+        0 => decode_u16_v3_t::<0>(b, dst),
+        1 => decode_u16_v3_t::<1>(b, dst),
+        _ => decode_u16_v3_t::<2>(b, dst),
     }
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2")]
-pub unsafe fn decode_u16_v3w(b: &Block<'_>, dst: &mut [u16]) {
-    match tclass(b.t.nbins) {
-        0 => decode_u16_v3_t::<0, true>(b, dst),
-        1 => decode_u16_v3_t::<1, true>(b, dst),
-        _ => decode_u16_v3_t::<2, true>(b, dst),
-    }
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2")]
-unsafe fn decode_u16_v3_t<const TC: u8, const WW: bool>(b: &Block<'_>, dst: &mut [u16]) {
+unsafe fn decode_u16_v3_t<const TC: u8>(b: &Block<'_>, dst: &mut [u16]) {
     let t = b.t;
     let n = b.ids.len();
     let ids = b.ids.as_ptr();
@@ -990,7 +726,6 @@ unsafe fn decode_u16_v3_t<const TC: u8, const WW: bool>(b: &Block<'_>, dst: &mut
     let ms_b = ld(&MS_B16);
     let seven = _mm512_set1_epi16(7);
     let ones = _mm512_set1_epi16(-1);
-    let one = _mm512_set1_epi16(1);
     let c0202 = _mm512_set1_epi16(0x0202);
     let mut v = _mm512_set_epi64(
         cur[3] as i64,
@@ -1048,13 +783,7 @@ unsafe fn decode_u16_v3_t<const TC: u8, const WW: bool>(b: &Block<'_>, dst: &mut
                 _mm256_loadu_si256(bits.add(a(3)).cast()),
             );
             let y = _mm512_permutex2var_epi8(r, idx_y[g], w8);
-            let f = if WW {
-                let ilo = _mm512_srli_epi16::<4>(y);
-                let ihi = _mm512_add_epi16(ilo, one);
-                let wlo = _mm512_permutex2var_epi16(ta, ilo, tb);
-                let whi = _mm512_permutex2var_epi16(ta, ihi, tb);
-                _mm512_shrdv_epi16(wlo, whi, y)
-            } else {
+            let f = {
                 // the lane bits in y's high byte already give the +32 * lane byte offset
                 let ilo = _mm512_add_epi16(_mm512_multishift_epi64_epi8(ms_b, y), c0100);
                 let ihi = _mm512_add_epi16(ilo, c0202);

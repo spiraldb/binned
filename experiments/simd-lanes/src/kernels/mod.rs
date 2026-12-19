@@ -33,8 +33,6 @@ pub type KFn<T> = unsafe fn(&Block<'_>, &mut [T]);
 
 pub struct Kernel<T> {
     pub name: &'static str,
-    /// Lane count of the layout this kernel reads (4 or 8).
-    pub lanes: usize,
     /// Runtime CPU feature check.
     pub available: fn() -> bool,
     /// Whether the kernel handles this table (e.g. max_ebits <= 57); otherwise it is skipped.
@@ -54,21 +52,12 @@ macro_rules! reg {
         let mut v: Vec<Kernel<$t>> = vec![
             Kernel {
                 name: "scalar",
-                lanes: 4,
                 available: always,
                 supports: any_table,
-                f: scalar::decode::<$t, 4>,
-            },
-            Kernel {
-                name: "scalar",
-                lanes: 8,
-                available: always,
-                supports: any_table,
-                f: scalar::decode::<$t, 8>,
+                f: scalar::decode::<$t, { crate::LANES }>,
             },
             Kernel {
                 name: "crate bmi2 (u64 + cast)",
-                lanes: 4,
                 available: || std::arch::is_x86_feature_detected!("bmi2"),
                 supports: any_table,
                 f: scalar::crate_baseline::<$t>,
