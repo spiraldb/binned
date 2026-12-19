@@ -50,9 +50,9 @@ offset table gives `O(1)` seeking to any block.
 
 [`FORMAT.md`](FORMAT.md) specifies every byte and bit of **format v1**, with a diagram beside
 each part. The [illustrated guide](https://spiraldb.github.io/binned/format-v1.html) collects the
-same diagrams on one page. Format v1 is defined but not yet frozen: `-unstable` releases may
-still change it. The test vectors in [`tests/fixtures/v1`](tests/fixtures/v1) show its exact
-bytes.
+same diagrams on one page, with a playground that encodes your own values in the browser.
+Format v1 is defined but not yet frozen: `-unstable` releases may still change it. The test
+vectors in [`tests/fixtures/v1`](tests/fixtures/v1) show its exact bytes.
 
 ## Platforms
 
