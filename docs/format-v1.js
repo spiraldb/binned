@@ -118,14 +118,17 @@
     return { lowers, ebits };
   }
 
-  // A simple table for the demo: up to four bins split at the widest gaps. Not the crate's learner.
+  // A simple table for the demo: up to four bins, split only at gaps much wider than the average
+  // gap. Not the crate's learner.
   function autoLowers(qs) {
     const u = [...new Set(qs.map(String))].map(BigInt).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     if (u.length === 0) return [0n];
     if (u.length <= 4) return u;
     const gaps = u.slice(1).map((q, i) => ({ i: i + 1, g: q - u[i] }));
-    gaps.sort((a, b) => (a.g < b.g ? 1 : a.g > b.g ? -1 : a.i - b.i));
-    const cuts = gaps.slice(0, 3).map((x) => x.i).sort((a, b) => a - b);
+    const mean = (u[u.length - 1] - u[0]) / BigInt(gaps.length);
+    const wide = gaps.filter((x) => x.g > 4n * mean);
+    wide.sort((a, b) => (a.g < b.g ? 1 : a.g > b.g ? -1 : a.i - b.i));
+    const cuts = wide.slice(0, 3).map((x) => x.i).sort((a, b) => a - b);
     return [u[0], ...cuts.map((i) => u[i])];
   }
 
@@ -228,7 +231,7 @@
 
   const PRESETS = {
     example: { values: "13, 5, 8, 0, 3, 2, 6", type: "u64", table: "pow2", block: 8 },
-    clusters: { values: "100, 101, 103, 100, 5000, 5003, 5001, 5007, 102, 5002, 100, 5004", type: "u32", table: "explicit", block: 8 },
+    clusters: { values: "100, 101, 103, 5000, 5003, 5001, 102, 5007", type: "u32", table: "explicit", block: 8 },
     signed: { values: "-3, -1, 0, 2, -2, 1, 7, -8, 3", type: "i16", table: "explicit", block: 4 },
     floats: { values: "0.5, 1.5, -2.25, 3, 0, -0.75, 10.5", type: "f64", table: "explicit", block: 4 },
     specials: { values: "0, -0, inf, -inf, nan, 1.5, -2.25", type: "f64", table: "explicit", block: 4 },
@@ -294,8 +297,18 @@
     const { type, rows } = enc;
     const shown = rows.slice(0, MAX_SHOWN);
     const used = new Set(enc.binIds).size;
-    const rawBytes = rows.length * (type.bits / 8);
-    const stored = enc.binIds.length + enc.laneOffsets.length * 4 + Math.max(0, enc.rawBits.length - 16);
+    const n = rows.length;
+    // Bits per value as an entropy coder would see the bin IDs: their order-0 entropy.
+    const counts = {};
+    enc.binIds.forEach((b) => (counts[b] = (counts[b] || 0) + 1));
+    const idBits = n ? Object.values(counts).reduce((h, c) => h - (c / n) * Math.log2(c / n), 0) : 0;
+    const remBits = n ? rows.reduce((t, r) => t + r.width, 0) / n : 0;
+    const qs = rows.map((r) => r.q);
+    const span = n ? qs.reduce((a, b) => (b > a ? b : a)) - qs.reduce((a, b) => (b < a ? b : a)) : 0n;
+    const packed = Math.max(1, span.toString(2).length) * (span === 0n ? 0 : 1);
+    const fmt = (x) => (Number.isInteger(x) ? String(x) : x.toFixed(2));
+    const offBytes = enc.laneOffsets.length * 4;
+    const remBytes = Math.max(0, enc.rawBits.length - 16);
     const note = rows.length > MAX_SHOWN ? `<p class="small">Showing the first ${MAX_SHOWN} of ${rows.length} rows.</p>` : "";
 
     const rowHtml = shown
@@ -366,8 +379,10 @@
       .join("");
 
     out.innerHTML = `
-<p class="pg-sum"><strong>${rows.length} rows</strong> · ${used} bins used · ${enc.table === "pow2" ? "Pow2" : "Explicit"} · tz ${enc.tz}
-· stored ${stored} B${enc.present ? " + 16 B slack" : ""} vs ${rawBytes} B raw</p>
+<p class="pg-sum"><strong>≈ ${fmt(idBits + remBits)} bits per value</strong>: ${fmt(remBits)} remainder + ${fmt(idBits)} bin ID once entropy-coded.
+Bit-packing from the minimum needs ${packed}, raw ${type.bits}.</p>
+<p class="small">${n} rows · ${used} of ${enc.lowers.length === 65 && enc.table === "pow2" ? 65 : enc.lowers.length} bins used · ${enc.table === "pow2" ? "Pow2" : "Explicit"} · tz ${enc.tz}.
+Stored: ${enc.binIds.length} B of bin IDs before entropy coding, ${offBytes} B of lane offsets, ${remBytes} B of remainders${enc.present ? " and 16 B of slack" : ""}. Offsets and slack are per column, so they matter only for tiny inputs.</p>
 <div class="pg-grid">
 <div><h3>Rows: value, ordered q, bin, remainder (high bit first)</h3><ol class="rows">${rowHtml}</ol>${note}</div>
 <div><h3>Bins</h3><div class="scroll"><table class="bins"><thead><tr><th>bin</th><th>lower (q)</th><th>bits</th><th>rows</th></tr></thead><tbody>${binHtml}</tbody></table></div>
