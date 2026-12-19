@@ -10,7 +10,7 @@ keywords = ["binned", "compression", "codec", "numeric", "bitpacking"]
 categories = ["compression"]
 edition = "2024"
 rust-version = "1.91"
-exclude = [".github/*", "release-plz.toml", "renovate.json", ".git/*"]
+exclude = [".github/*", "release-plz.toml", "renovate.json", ".git/*", "experiments/*"]
 
 [features]
 default = []

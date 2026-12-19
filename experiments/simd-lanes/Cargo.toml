@@ -1,0 +1,19 @@
+[package]
+name = "simd-lanes"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Experimental AVX2 / AVX-512 decoders for the 4-lane remainder layout, with a verifying benchmark"
+
+# Not part of the binned package: built and run only by the bench-simd-lanes workflow.
+[workspace]
+
+[dependencies]
+binned = { path = "../..", features = ["std"] }
+rand = "0.9"
+
+[profile.release]
+debug = true
+codegen-units = 1
+lto = "fat"
+panic = "abort"
