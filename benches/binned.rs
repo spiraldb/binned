@@ -117,6 +117,10 @@ const GRID_MAX_EBITS: u32 = 12;
 enum Shape {
     Pow2,
     Bins(usize),
+    /// Bins of zero width: every row is its bin's lower bound.
+    Dict(usize),
+    /// One bin of 12 bits, so every row has the same ID.
+    One,
 }
 
 /// Blocks of [`ROWS`] rows, packed for one table shape.
@@ -150,9 +154,14 @@ impl Packed {
                     max_ebits: enc.max_ebits,
                 }
             }
-            Shape::Bins(bins) => {
-                // Widths cycle through 0..=12 bits, so neighbouring rows differ.
-                let ebits: Vec<u8> = (0..bins).map(|k| (k * 5 % 13) as u8).collect();
+            Shape::Bins(_) | Shape::Dict(_) | Shape::One => {
+                let ebits: Vec<u8> = match shape {
+                    // Widths cycle through 0..=12 bits, so neighbouring rows differ.
+                    Shape::Bins(bins) => (0..bins).map(|k| (k * 5 % 13) as u8).collect(),
+                    Shape::Dict(bins) => vec![0; bins],
+                    _ => vec![GRID_MAX_EBITS as u8],
+                };
+                let bins = ebits.len();
                 let lowers: Vec<u64> = ebits
                     .iter()
                     .scan(0u64, |next, &e| {
@@ -197,8 +206,14 @@ fn bench_decode<T: Copy + Default>(bencher: Bencher, shape: Shape, decode: Decod
                 .zip(out.chunks_mut(DEFAULT_BLOCK_SIZE))
                 .enumerate()
             {
-                let offs = read_lane_offsets(&packed.raw_lane_offsets, b);
-                // SAFETY: Packing appends 16 bytes of trailing slack.
+                // Blocks without remainder bits have no lane offsets.
+                let offs = if packed.max_ebits == 0 {
+                    [0; 4]
+                } else {
+                    read_lane_offsets(&packed.raw_lane_offsets, b)
+                };
+                // SAFETY: Packing appends 16 bytes of trailing slack, and blocks without
+                // remainder bits read none.
                 unsafe {
                     decode(
                         syms,
@@ -215,7 +230,8 @@ fn bench_decode<T: Copy + Default>(bencher: Bencher, shape: Shape, decode: Decod
 }
 
 /// One benchmark per output type and table shape. The shapes cover the kernel variants that
-/// depend on the table: the Pow2 rule, and small and large explicit tables.
+/// depend on the table: the Pow2 rule, small and large explicit tables, dictionaries whose bins
+/// have no remainder bits, and blocks with one ID.
 macro_rules! decode_grid {
     ($($name:ident: $decode:ident, $shape:expr;)*) => {$(
         #[divan::bench(name = concat!(stringify!($name), env!("BINNED_BENCH_SUFFIX")))]
@@ -236,4 +252,7 @@ decode_grid! {
     decode_i64_bins8: unpack_block_4way_i64, Shape::Bins(8);
     decode_i64_bins32: unpack_block_4way_i64, Shape::Bins(32);
     decode_i64_bins256: unpack_block_4way_i64, Shape::Bins(256);
+    decode_u64_dict8: unpack_block_4way_u64, Shape::Dict(8);
+    decode_u64_dict256: unpack_block_4way_u64, Shape::Dict(256);
+    decode_u64_one: unpack_block_4way_u64, Shape::One;
 }
