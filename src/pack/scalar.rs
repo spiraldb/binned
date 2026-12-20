@@ -172,7 +172,11 @@ impl PackTable {
     #[cold]
     #[inline(never)]
     fn constant_bin(&self, vals: &[u64]) -> Option<u8> {
-        if vals[1..] != vals[..vals.len() - 1] {
+        // Sorted columns have long runs, so a block can start and end on one
+        // value yet differ in the middle. Spot checks reject those before the
+        // full scan.
+        let n = vals.len();
+        if (1..16).any(|k| vals[k * n / 16] != vals[0]) || vals[1..] != vals[..n - 1] {
             return None;
         }
         let bin = self.lowers[..self.len]
