@@ -121,53 +121,45 @@ impl TableShape {
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 type Unpack<T> = unsafe fn(&[u8], [usize; 4], &[u8], &DecodeLuts, &mut [T]) -> usize;
 
-/// The vector unpackers need at least one chunk to pay off.
+/// One block's packed IDs and remainders, as the `unpack_block_4way_*` functions take them.
 #[cfg(all(target_arch = "x86_64", not(miri)))]
-const MIN_VECTOR_ROWS: usize = avx512_vbmi::CHUNK;
-
-/// Whether every lane's first window fits. Blocks whose lanes are empty or nearly so sit at the
-/// end of `raw_bits`, and the scalar reader is faster for them.
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-#[inline]
-fn has_window_room(lane_byte_offs: [usize; 4], raw_bits: &[u8]) -> bool {
-    lane_byte_offs
-        .iter()
-        .all(|&o| o + avx512_vbmi::WINDOW <= raw_bits.len())
+#[derive(Clone, Copy)]
+struct PackedBlock<'a> {
+    syms: &'a [u8],
+    lane_byte_offs: [usize; 4],
+    raw_bits: &'a [u8],
+    max_ebits: u8,
 }
 
-/// Unpacks `u64` values, or `i64` bit patterns when `SIGNED`, with AVX-512 or AVX2 when the CPU
-/// and the block allow it. Returns `true` if handled.
-///
-/// # Safety
-///
-/// Same preconditions as [`crate::pack::unpack_block_4way_u64`].
 #[cfg(all(target_arch = "x86_64", not(miri)))]
-#[inline]
-unsafe fn try_vector_u64<const SIGNED: bool>(
-    syms: &[u8],
-    lane_byte_offs: [usize; 4],
-    raw_bits: &[u8],
-    luts: &DecodeLuts,
-    max_ebits: u8,
-    dst: &mut [u64],
-) -> bool {
-    if !(1..=MAX_SINGLE_WORD_BITS).contains(&max_ebits)
-        || syms.len() < MIN_VECTOR_ROWS
-        || !has_window_room(lane_byte_offs, raw_bits)
-    {
-        return false;
+impl PackedBlock<'_> {
+    /// Whether a vector kernel for widths of at most `max_bits` should take the block: it has a
+    /// chunk to pay off, and every lane's first window fits. Blocks whose lanes are empty or
+    /// nearly so sit at the end of `raw_bits`, and the scalar reader is faster for them.
+    #[inline]
+    fn suits_vector(&self, max_bits: u8) -> bool {
+        (1..=max_bits).contains(&self.max_ebits)
+            && self.syms.len() >= avx512_vbmi::CHUNK
+            && self
+                .lane_byte_offs
+                .iter()
+                .all(|&o| o + avx512_vbmi::WINDOW <= self.raw_bits.len())
     }
-    if has_avx512_vbmi2() {
-        // SAFETY: The CPU features were checked, every width is at most `max_ebits`, and the
-        // caller upholds the block bounds.
-        unsafe { avx512_vbmi::unpack_u64::<SIGNED>(syms, lane_byte_offs, raw_bits, luts, dst) };
-        return true;
-    }
-    // SAFETY: As above.
-    has_avx2()
-        && has_bmi2()
-        && unsafe { avx2_unpack::unpack_u64::<SIGNED>(syms, lane_byte_offs, raw_bits, luts, dst) }
-            .is_some()
+}
+
+/// A vector unpacker into `T` for one instruction set. Each kernel checks the CPU and the block
+/// itself, so the dispatchers try them in order.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+trait Kernel<T> {
+    /// Unpacks `block` if the CPU supports the kernel and the kernel takes the block. Returns
+    /// the rows its vector loop decoded, the BMI2 reader having decoded the rest, or `None`,
+    /// writing nothing.
+    ///
+    /// # Safety
+    ///
+    /// Same preconditions as [`crate::pack::unpack_block_4way_u64`].
+    unsafe fn try_unpack(block: PackedBlock<'_>, luts: &DecodeLuts, dst: &mut [T])
+    -> Option<usize>;
 }
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -262,9 +254,20 @@ pub(crate) unsafe fn try_unpack_4way_u64(
     dst: &mut [u64],
 ) -> bool {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
-    // SAFETY: The caller upholds the block bounds.
-    if unsafe { try_vector_u64::<false>(syms, lane_byte_offs, raw_bits, luts, max_ebits, dst) } {
-        return true;
+    {
+        let block = PackedBlock {
+            syms,
+            lane_byte_offs,
+            raw_bits,
+            max_ebits,
+        };
+        // SAFETY: The caller upholds the block bounds.
+        let taken = unsafe { avx512_vbmi::Avx512Vbmi2::try_unpack(block, luts, dst) }
+            // SAFETY: As above.
+            .or_else(|| unsafe { avx2_unpack::Avx2Bmi2::try_unpack(block, luts, dst) });
+        if taken.is_some() {
+            return true;
+        }
     }
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     if max_ebits > 0 && has_bmi2() {
@@ -313,11 +316,17 @@ pub(crate) unsafe fn try_unpack_4way_i64(
 ) -> bool {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
-        // SAFETY: `i64` and `u64` have the same layout.
-        let bits = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), dst.len()) };
+        let block = PackedBlock {
+            syms,
+            lane_byte_offs,
+            raw_bits,
+            max_ebits,
+        };
         // SAFETY: The caller upholds the block bounds.
-        if unsafe { try_vector_u64::<true>(syms, lane_byte_offs, raw_bits, luts, max_ebits, bits) }
-        {
+        let taken = unsafe { avx512_vbmi::Avx512Vbmi2::try_unpack(block, luts, dst) }
+            // SAFETY: As above.
+            .or_else(|| unsafe { avx2_unpack::Avx2Bmi2::try_unpack(block, luts, dst) });
+        if taken.is_some() {
             return true;
         }
     }

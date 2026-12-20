@@ -10,6 +10,10 @@ use rand::Rng;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+use super::Kernel;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+use super::PackedBlock;
 use crate::DecodeLuts;
 use crate::POW2_EBITS;
 use crate::POW2_LOWERS;
@@ -76,64 +80,88 @@ fn check(luts: &DecodeLuts, b: &Block) {
         unpack_block_4way_i64(&b.ids, b.starts, &b.raw, luts, b.max_ebits, &mut signed);
     }
     assert_eq!(got, want, "u64, {n} rows, max width {}", b.max_ebits);
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
-    check_kernels(luts, b, &want);
     for (s, w) in signed.iter().zip(&want) {
         assert_eq!(*s, (w ^ 1 << 63) as i64);
     }
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    check_kernels(luts, b, &want);
 }
 
-/// The dispatcher picks one kernel per CPU, so also run each kernel this CPU supports. With
-/// room for every window, each must also decode every whole chunk in its vector loop: a kernel
-/// that gives up early still matches the scalar reader, because the BMI2 tail takes over.
+/// A kernel's output type, and the row it must hold for each `u64` value.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+trait Row: Copy + Default + PartialEq + core::fmt::Debug {
+    fn of(value: u64) -> Self;
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+impl Row for u64 {
+    fn of(value: u64) -> Self {
+        value
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+impl Row for i64 {
+    fn of(value: u64) -> Self {
+        (value ^ 1 << 63) as i64
+    }
+}
+
+/// Runs kernel `K`, whose vector loop takes `chunk` rows at a time, on the block, then again
+/// with room for every window. The dispatcher picks one kernel per CPU, so this covers the
+/// others. With room, a kernel that `takes` the block must also decode every whole chunk in its
+/// vector loop: one that gives up early still matches the scalar reader, because the BMI2 tail
+/// takes over.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+fn check_kernel<K: Kernel<T>, T: Row>(
+    luts: &DecodeLuts,
+    b: &Block,
+    want: &[u64],
+    takes: bool,
+    chunk: usize,
+) {
+    let n = b.ids.len();
+    let name = core::any::type_name::<(K, T)>();
+    let want: Vec<T> = want.iter().map(|&v| T::of(v)).collect();
+    let mut padded = b.raw.clone();
+    padded.resize(padded.len() + 64, 0);
+    for (raw_bits, roomy) in [(&b.raw, false), (&padded, true)] {
+        let block = PackedBlock {
+            syms: &b.ids,
+            lane_byte_offs: b.starts,
+            raw_bits,
+            max_ebits: b.max_ebits,
+        };
+        let mut got = vec![T::default(); n];
+        // SAFETY: As in `check`, with at least as much padding.
+        let Some(rows) = (unsafe { K::try_unpack(block, luts, &mut got) }) else {
+            assert!(!(roomy && takes), "{name} declined {n} rows");
+            continue;
+        };
+        assert_eq!(got, want, "{name}, {n} rows, max width {}", b.max_ebits);
+        if roomy {
+            assert_eq!(rows, n / chunk * chunk, "{name} vector rows of {n}");
+        }
+    }
+}
+
+/// Checks each kernel this CPU supports, and says which blocks each must take.
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 fn check_kernels(luts: &DecodeLuts, b: &Block, want: &[u64]) {
-    use super::avx2_unpack;
-    use super::avx512_vbmi;
-    if !(1..=MAX_SINGLE_WORD_BITS).contains(&b.max_ebits) {
-        return;
-    }
-    let n = b.ids.len();
-    let mut padded = b.raw.clone();
-    padded.resize(padded.len() + avx512_vbmi::WINDOW, 0);
-    let flipped: Vec<u64> = want.iter().map(|w| w ^ 1 << 63).collect();
-    let mut got = vec![0u64; n];
-    for (raw, roomy) in [(&b.raw, false), (&padded, true)] {
-        if super::has_avx512_vbmi2() {
-            // SAFETY: As in `check`, and the CPU features were checked.
-            let rows =
-                unsafe { avx512_vbmi::unpack_u64::<false>(&b.ids, b.starts, raw, luts, &mut got) };
-            assert_eq!(
-                got, want,
-                "AVX-512 u64, {n} rows, max width {}",
-                b.max_ebits
-            );
-            if roomy {
-                assert_eq!(
-                    rows,
-                    n / avx512_vbmi::CHUNK * avx512_vbmi::CHUNK,
-                    "AVX-512 rows"
-                );
-            }
-        }
-        if !(super::has_avx2() && super::has_bmi2()) {
-            continue;
-        }
-        // The signed kernel differs from the unsigned one only in the sign it flips.
-        // SAFETY: As above.
-        if let Some(rows) =
-            unsafe { avx2_unpack::unpack_u64::<true>(&b.ids, b.starts, raw, luts, &mut got) }
-        {
-            assert_eq!(
-                got, flipped,
-                "AVX2 i64, {n} rows, max width {}",
-                b.max_ebits
-            );
-            if roomy {
-                assert_eq!(rows, n / avx2_unpack::STEP * avx2_unpack::STEP, "AVX2 rows");
-            }
-        }
-    }
+    use super::avx2_unpack::Avx2Bmi2;
+    use super::avx2_unpack::STEP;
+    use super::avx512_vbmi::Avx512Vbmi2;
+    use super::avx512_vbmi::CHUNK;
+    let wide = b.ids.len() >= 64 && (1..=MAX_SINGLE_WORD_BITS).contains(&b.max_ebits);
+    let avx512 = wide && super::has_avx512_vbmi2();
+    check_kernel::<Avx512Vbmi2, u64>(luts, b, want, avx512, CHUNK);
+    check_kernel::<Avx512Vbmi2, i64>(luts, b, want, avx512, CHUNK);
+    let avx2 = wide
+        && super::has_avx2()
+        && super::has_bmi2()
+        && super::avx2_unpack::supports(super::TableShape::of(&b.ids, luts));
+    check_kernel::<Avx2Bmi2, u64>(luts, b, want, avx2, STEP);
+    check_kernel::<Avx2Bmi2, i64>(luts, b, want, avx2, STEP);
 }
 
 const LENGTHS: [usize; 14] = [
