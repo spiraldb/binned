@@ -13,6 +13,8 @@ use rand::rngs::StdRng;
 use crate::DecodeLuts;
 use crate::POW2_EBITS;
 use crate::POW2_LOWERS;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+use crate::pack::decode::MAX_SINGLE_WORD_BITS;
 use crate::pack::decode::unpack_scalar;
 use crate::unpack_block_4way_i64;
 use crate::unpack_block_4way_u64;
@@ -77,6 +79,37 @@ fn check(luts: &DecodeLuts, b: &Block) {
     for (s, w) in signed.iter().zip(&want) {
         assert_eq!(*s, (w ^ 1 << 63) as i64);
     }
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    check_vector_rows(luts, b, &want);
+}
+
+/// With room for every window, the AVX-512 loop must decode every whole chunk itself: a kernel
+/// that gives up early still matches the scalar reader, because the BMI2 tail takes over.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+fn check_vector_rows(luts: &DecodeLuts, b: &Block, want: &[u64]) {
+    use super::avx512_vbmi::CHUNK;
+    use super::avx512_vbmi::WINDOW;
+    use super::avx512_vbmi::unpack_u64;
+    if !(1..=MAX_SINGLE_WORD_BITS).contains(&b.max_ebits) || !super::has_avx512_vbmi2() {
+        return;
+    }
+    let n = b.ids.len();
+    let mut raw = b.raw.clone();
+    raw.resize(raw.len() + WINDOW, 0);
+    let mut got = vec![0u64; n];
+    // SAFETY: As in `check`, with more padding, and the CPU features were checked.
+    let rows = unsafe { unpack_u64::<false>(&b.ids, b.starts, &raw, luts, &mut got) };
+    assert_eq!(
+        got, want,
+        "AVX-512 u64, {n} rows, max width {}",
+        b.max_ebits
+    );
+    assert_eq!(
+        rows,
+        n / CHUNK * CHUNK,
+        "AVX-512 rows, max width {}",
+        b.max_ebits
+    );
 }
 
 const LENGTHS: [usize; 14] = [
