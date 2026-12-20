@@ -324,6 +324,74 @@ pub(crate) unsafe fn try_unpack_4way_u64(
     }
 }
 
+/// Dispatches to an ISA-specific 4-way `u32` unpacker if available. Returns `true` if handled.
+///
+/// # Safety
+///
+/// Same preconditions as [`crate::pack::unpack_block_4way_u32`].
+#[inline]
+pub(crate) unsafe fn try_unpack_4way_u32(
+    syms: &[u8],
+    lane_byte_offs: [usize; 4],
+    raw_bits: &[u8],
+    luts: &DecodeLuts,
+    max_ebits: u8,
+    dst: &mut [u32],
+) -> bool {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if max_ebits > 0 && has_bmi2() {
+        // SAFETY: BMI2 was checked and the caller upholds the block bounds.
+        unsafe {
+            bmi2::unpack(
+                syms,
+                lane_byte_offs,
+                raw_bits,
+                luts,
+                max_ebits,
+                dst,
+                |base, extra| base.wrapping_add(extra) as u32,
+            );
+        }
+        return true;
+    }
+    let _ = (syms, lane_byte_offs, raw_bits, luts, max_ebits, dst);
+    false
+}
+
+/// Dispatches to an ISA-specific 4-way `u16` unpacker if available. Returns `true` if handled.
+///
+/// # Safety
+///
+/// Same preconditions as [`crate::pack::unpack_block_4way_u16`].
+#[inline]
+pub(crate) unsafe fn try_unpack_4way_u16(
+    syms: &[u8],
+    lane_byte_offs: [usize; 4],
+    raw_bits: &[u8],
+    luts: &DecodeLuts,
+    max_ebits: u8,
+    dst: &mut [u16],
+) -> bool {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if max_ebits > 0 && has_bmi2() {
+        // SAFETY: BMI2 was checked and the caller upholds the block bounds.
+        unsafe {
+            bmi2::unpack(
+                syms,
+                lane_byte_offs,
+                raw_bits,
+                luts,
+                max_ebits,
+                dst,
+                |base, extra| base.wrapping_add(extra) as u16,
+            );
+        }
+        return true;
+    }
+    let _ = (syms, lane_byte_offs, raw_bits, luts, max_ebits, dst);
+    false
+}
+
 /// Dispatches to an ISA-specific SIMD 4-way `i64` unpacker if available. Returns `true` if handled.
 ///
 /// # Safety

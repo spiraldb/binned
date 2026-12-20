@@ -262,6 +262,64 @@ pub unsafe fn unpack_block_4way_f64(
     }
 }
 
+/// Decode a four-lane block into `u32` values. Each row is the low 32 bits of its `u64` value,
+/// as if decoded with [`unpack_block_4way_u64`] and truncated.
+///
+/// # Safety
+///
+/// Same preconditions as [`unpack_block_4way_u64`].
+pub unsafe fn unpack_block_4way_u32(
+    syms: &[u8],
+    lane_byte_offs: [usize; 4],
+    raw_bits: &[u8],
+    luts: &DecodeLuts,
+    max_ebits: u8,
+    dst: &mut [u32],
+) {
+    debug_assert_eq!(dst.len(), syms.len());
+    // SAFETY: Caller upholds `unpack_block_4way_u64` preconditions.
+    if unsafe {
+        crate::simd::try_unpack_4way_u32(syms, lane_byte_offs, raw_bits, luts, max_ebits, dst)
+    } {
+        return;
+    }
+    // SAFETY: The same lane and output bounds apply to the scalar fallback.
+    unsafe {
+        unpack_scalar(syms, lane_byte_offs, raw_bits, luts, max_ebits, dst, |u| {
+            u as u32
+        });
+    }
+}
+
+/// Decode a four-lane block into `u16` values. Each row is the low 16 bits of its `u64` value,
+/// as if decoded with [`unpack_block_4way_u64`] and truncated.
+///
+/// # Safety
+///
+/// Same preconditions as [`unpack_block_4way_u64`].
+pub unsafe fn unpack_block_4way_u16(
+    syms: &[u8],
+    lane_byte_offs: [usize; 4],
+    raw_bits: &[u8],
+    luts: &DecodeLuts,
+    max_ebits: u8,
+    dst: &mut [u16],
+) {
+    debug_assert_eq!(dst.len(), syms.len());
+    // SAFETY: Caller upholds `unpack_block_4way_u64` preconditions.
+    if unsafe {
+        crate::simd::try_unpack_4way_u16(syms, lane_byte_offs, raw_bits, luts, max_ebits, dst)
+    } {
+        return;
+    }
+    // SAFETY: The same lane and output bounds apply to the scalar fallback.
+    unsafe {
+        unpack_scalar(syms, lane_byte_offs, raw_bits, luts, max_ebits, dst, |u| {
+            u as u16
+        });
+    }
+}
+
 /// Decode a four-lane block directly into `i64` values, undoing the sign-bit bias.
 ///
 /// # Safety

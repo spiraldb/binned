@@ -62,6 +62,8 @@ pub use pack::pack_4way_streaming;
 pub use pack::read_lane_offsets;
 pub use pack::unpack_block_4way_f64;
 pub use pack::unpack_block_4way_i64;
+pub use pack::unpack_block_4way_u16;
+pub use pack::unpack_block_4way_u32;
 pub use pack::unpack_block_4way_u64;
 pub use pow2::POW2_EBITS;
 pub use pow2::POW2_LOWERS;

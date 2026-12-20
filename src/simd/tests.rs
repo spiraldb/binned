@@ -21,6 +21,8 @@ use crate::POW2_EBITS;
 use crate::POW2_LOWERS;
 use crate::pack::decode::unpack_scalar;
 use crate::unpack_block_4way_i64;
+use crate::unpack_block_4way_u16;
+use crate::unpack_block_4way_u32;
 use crate::unpack_block_4way_u64;
 
 /// One block: IDs, lane starts, and random residual bytes that end with exactly 16 bytes of
@@ -69,6 +71,7 @@ fn check(luts: &DecodeLuts, b: &Block) {
     let n = b.ids.len();
     let (mut want, mut got) = (vec![0u64; n], vec![0u64; n]);
     let mut signed = vec![0i64; n];
+    let (mut narrow, mut short) = (vec![0u32; n], vec![0u16; n]);
     // SAFETY: `block` sized the lanes from the IDs' widths and added 16 bytes of padding.
     unsafe {
         unpack_scalar(
@@ -82,6 +85,20 @@ fn check(luts: &DecodeLuts, b: &Block) {
         );
         unpack_block_4way_u64(&b.ids, b.starts, &b.raw, luts, b.max_ebits, &mut got);
         unpack_block_4way_i64(&b.ids, b.starts, &b.raw, luts, b.max_ebits, &mut signed);
+        unpack_block_4way_u32(&b.ids, b.starts, &b.raw, luts, b.max_ebits, &mut narrow);
+        unpack_block_4way_u16(&b.ids, b.starts, &b.raw, luts, b.max_ebits, &mut short);
+    }
+    for (i, &w) in want.iter().enumerate() {
+        assert_eq!(
+            narrow[i], w as u32,
+            "u32 row {i} of {n}, max width {}",
+            b.max_ebits
+        );
+        assert_eq!(
+            short[i], w as u16,
+            "u16 row {i} of {n}, max width {}",
+            b.max_ebits
+        );
     }
     assert_eq!(got, want, "u64, {n} rows, max width {}", b.max_ebits);
     check_kernels(luts, b, &want);

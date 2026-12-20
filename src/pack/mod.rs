@@ -11,6 +11,8 @@ pub use decode::DecodeLuts;
 pub use decode::read_lane_offsets;
 pub use decode::unpack_block_4way_f64;
 pub use decode::unpack_block_4way_i64;
+pub use decode::unpack_block_4way_u16;
+pub use decode::unpack_block_4way_u32;
 pub use decode::unpack_block_4way_u64;
 pub use scalar::pack_4way_from_ordered;
 pub use scalar::pack_4way_streaming;
