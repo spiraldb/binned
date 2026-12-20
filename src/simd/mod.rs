@@ -131,8 +131,8 @@ fn has_window_room(lane_byte_offs: [usize; 4], raw_bits: &[u8]) -> bool {
         .all(|&o| o + avx512_vbmi::WINDOW <= raw_bits.len())
 }
 
-/// Unpacks `u64` values, or `i64` bit patterns when `SIGNED`, with AVX-512 when the CPU and the
-/// block allow it. Returns `true` if handled.
+/// Unpacks `u64` values, or `i64` bit patterns when `SIGNED`, with AVX-512 or AVX2 when the CPU
+/// and the block allow it. Returns `true` if handled.
 ///
 /// # Safety
 ///
@@ -150,14 +150,28 @@ unsafe fn try_vector_u64<const SIGNED: bool>(
     if !(1..=MAX_SINGLE_WORD_BITS).contains(&max_ebits)
         || syms.len() < MIN_VECTOR_ROWS
         || !has_window_room(lane_byte_offs, raw_bits)
-        || !has_avx512_vbmi2()
     {
         return false;
     }
-    // SAFETY: The CPU features were checked, every width is at most `max_ebits`, and the caller
-    // upholds the block bounds.
-    unsafe { avx512_vbmi::unpack_u64::<SIGNED>(syms, lane_byte_offs, raw_bits, luts, dst) };
-    true
+    if has_avx512_vbmi2() {
+        // SAFETY: The CPU features were checked, every width is at most `max_ebits`, and the
+        // caller upholds the block bounds.
+        unsafe { avx512_vbmi::unpack_u64::<SIGNED>(syms, lane_byte_offs, raw_bits, luts, dst) };
+        return true;
+    }
+    // The AVX2 kernel keeps byte addresses in 32-bit lanes. It takes small and Pow2 tables, so
+    // skip the scan of the IDs when the table is clearly neither.
+    if raw_bits.len() < 1 << 31 && avx2_unpack::may_support(luts) && has_avx2() && has_bmi2() {
+        let shape = TableShape::of(syms, luts);
+        if avx2_unpack::supports(shape) {
+            // SAFETY: As above, and the kernel takes this table.
+            unsafe {
+                avx2_unpack::unpack_u64::<SIGNED>(syms, lane_byte_offs, raw_bits, luts, shape, dst);
+            }
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -235,52 +249,6 @@ pub(crate) unsafe fn try_pack_pow2(
     }
     let _ = (vals, syms, lanes);
     None
-}
-
-/// Unpacks `u64` values, or `i64` bit patterns when `SIGNED`, with AVX-512 or AVX2 when the CPU
-/// and the block allow it. Returns `true` if handled.
-///
-/// # Safety
-///
-/// Same preconditions as [`crate::pack::unpack_block_4way_u64`].
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-#[inline]
-unsafe fn try_vector_u64<const SIGNED: bool>(
-    syms: &[u8],
-    lane_byte_offs: [usize; 4],
-    raw_bits: &[u8],
-    luts: &DecodeLuts,
-    max_ebits: u8,
-    dst: &mut [u64],
-) -> bool {
-    if !(1..=MAX_SINGLE_WORD_BITS).contains(&max_ebits)
-        || syms.len() < MIN_VECTOR_ROWS
-        || !has_window_room(lane_byte_offs, raw_bits)
-    {
-        return false;
-    }
-    if has_avx512_vbmi2() {
-        let shape = TableShape::of(syms, luts);
-        // SAFETY: The CPU features were checked, every width is at most `max_ebits`, and the
-        // caller upholds the block bounds.
-        unsafe {
-            avx512_vbmi::unpack_u64::<SIGNED>(syms, lane_byte_offs, raw_bits, luts, shape, dst);
-        }
-        return true;
-    }
-    // The AVX2 kernel keeps byte addresses in 32-bit lanes. It takes small and Pow2 tables, so
-    // skip the scan of the IDs when the table is clearly neither.
-    if raw_bits.len() < 1 << 31 && avx2_unpack::may_support(luts) && has_avx2() && has_bmi2() {
-        let shape = TableShape::of(syms, luts);
-        if avx2_unpack::supports(shape) {
-            // SAFETY: As above, and the kernel takes this table.
-            unsafe {
-                avx2_unpack::unpack_u64::<SIGNED>(syms, lane_byte_offs, raw_bits, luts, shape, dst);
-            }
-            return true;
-        }
-    }
-    false
 }
 
 /// Dispatches to an ISA-specific SIMD 4-way `u64` unpacker if available. Returns `true` if handled.

@@ -97,7 +97,7 @@ fn check_kernels(luts: &DecodeLuts, b: &Block, want: &[u64]) {
     let mut got = vec![0u64; n];
     if super::has_avx512_vbmi2() {
         // SAFETY: As in `check`, and the CPU features were checked.
-        unsafe { avx512_vbmi::unpack_u64::<false>(&b.ids, b.starts, &b.raw, luts, shape, &mut got) }
+        unsafe { avx512_vbmi::unpack_u64::<false>(&b.ids, b.starts, &b.raw, luts, &mut got) }
         assert_eq!(got, want, "AVX-512 u64, {n} rows, {shape:?}");
     }
     if super::has_avx2() && super::has_bmi2() && avx2_unpack::supports(shape) {

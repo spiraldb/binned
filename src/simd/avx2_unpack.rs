@@ -397,5 +397,15 @@ unsafe fn unpack_u64_with<const SIGNED: bool, const W: u8, const L: u8>(
     let cursors: [usize; 4] = core::array::from_fn(|l| a[l] as usize * 8 + b[l] as usize);
     // SAFETY: `i` is a multiple of 4, the cursors address row `i`, and the caller guarantees
     // the 16 bytes of padding.
-    unsafe { bmi2::unpack_rest::<SIGNED>(&syms[i..], cursors, raw_bits, luts, &mut dst[i..]) };
+    unsafe {
+        let sign = if SIGNED { 1 << 63 } else { 0 };
+        bmi2::unpack_rest(
+            &syms[i..],
+            cursors,
+            raw_bits,
+            luts,
+            &mut dst[i..],
+            |b, e| (b ^ sign).wrapping_add(e),
+        );
+    }
 }
