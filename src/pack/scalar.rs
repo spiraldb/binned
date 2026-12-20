@@ -168,6 +168,19 @@ impl PackTable {
         );
     }
 
+    /// The bin of a block whose values are all equal and fall in a zero-width bin.
+    #[cold]
+    #[inline(never)]
+    fn constant_bin(&self, vals: &[u64]) -> Option<u8> {
+        if vals[1..] != vals[..vals.len() - 1] {
+            return None;
+        }
+        let bin = self.lowers[..self.len]
+            .partition_point(|&lo| lo <= vals[0])
+            .saturating_sub(1);
+        (self.ebits[bin] == 0).then_some(bin as u8)
+    }
+
     fn pack(&self, vals: &[u64], syms: &mut [u8], writer: &mut LaneWriter) {
         // On ARM, interleave the wide stores with four independent searches.
         // This avoids a second pass over the block for wide float residuals.
@@ -196,17 +209,14 @@ impl PackTable {
             writer.append(bits);
             return;
         }
-        // Compare adjacent values before doing a lookup per row. A constant
-        // block in a zero-width bin only needs IDs and an empty lane record.
-        if vals[0] == vals[vals.len() - 1] && vals[1..] == vals[..vals.len() - 1] {
-            let bin = self.lowers[..self.len]
-                .partition_point(|&lo| lo <= vals[0])
-                .saturating_sub(1);
-            if self.ebits[bin] == 0 {
-                syms.fill(bin as u8);
-                writer.append([0; 4]);
-                return;
-            }
+        // A constant block in a zero-width bin only needs IDs and an empty
+        // lane record. The cheap test stays inline and the scan out of line.
+        if vals[0] == vals[vals.len() - 1]
+            && let Some(bin) = self.constant_bin(vals)
+        {
+            syms.fill(bin);
+            writer.append([0; 4]);
+            return;
         }
         self.symbols(vals, syms);
         let bits = if self.max_ebits <= 56 {
