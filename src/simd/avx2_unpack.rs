@@ -46,7 +46,7 @@ use super::bmi2;
 use crate::pack::DecodeLuts;
 
 /// Rows per step.
-const STEP: usize = 16;
+pub(super) const STEP: usize = 16;
 /// Bytes of each window.
 const WINDOW: usize = 16;
 
@@ -164,7 +164,8 @@ struct Front {
 }
 
 /// Unpacks a block into `u64` values, or into `i64` bit patterns when `SIGNED`, if the kernel
-/// takes its table. Returns `true` if handled.
+/// takes its table. Returns the rows the vector loop decoded, or `None`, writing nothing, if
+/// the kernel does not take the block.
 ///
 /// # Safety
 ///
@@ -178,14 +179,14 @@ pub(super) unsafe fn unpack_u64<const SIGNED: bool>(
     raw_bits: &[u8],
     luts: &DecodeLuts,
     dst: &mut [u64],
-) -> bool {
+) -> Option<usize> {
     // Byte addresses live in 32-bit lanes.
     if raw_bits.len() >= 1 << 31 || !may_support(luts) {
-        return false;
+        return None;
     }
     let shape = TableShape::of(syms, luts);
     if !supports(shape) {
-        return false;
+        return None;
     }
     let unpack: Unpack<u64> = match (shape.pow2, shape.bins) {
         (true, _) => unpack_u64_with::<SIGNED, LPOW2>,
@@ -194,8 +195,7 @@ pub(super) unsafe fn unpack_u64<const SIGNED: bool>(
     };
     // SAFETY: The caller upholds the block requirements, and `supports` limits the IDs to what
     // each arm's tables cover.
-    unsafe { unpack(syms, lane_byte_offs, raw_bits, luts, dst) };
-    true
+    Some(unsafe { unpack(syms, lane_byte_offs, raw_bits, luts, dst) })
 }
 
 /// # Safety
@@ -213,7 +213,7 @@ unsafe fn unpack_u64_with<const SIGNED: bool, const L: u8>(
     raw_bits: &[u8],
     luts: &DecodeLuts,
     dst: &mut [u64],
-) {
+) -> usize {
     let n = syms.len();
     let ids = syms.as_ptr();
     let bits = raw_bits.as_ptr();
@@ -399,4 +399,5 @@ unsafe fn unpack_u64_with<const SIGNED: bool, const L: u8>(
             |b, e| (b ^ sign).wrapping_add(e),
         );
     }
+    i
 }

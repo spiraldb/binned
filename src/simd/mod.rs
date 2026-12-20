@@ -116,9 +116,10 @@ impl TableShape {
     }
 }
 
-/// One specialisation of a vector unpacker, picked per block.
+/// One specialisation of a vector unpacker, picked per block. Returns the rows its vector loop
+/// decoded.
 #[cfg(all(target_arch = "x86_64", not(miri)))]
-type Unpack<T> = unsafe fn(&[u8], [usize; 4], &[u8], &DecodeLuts, &mut [T]);
+type Unpack<T> = unsafe fn(&[u8], [usize; 4], &[u8], &DecodeLuts, &mut [T]) -> usize;
 
 /// The vector unpackers need at least one chunk to pay off.
 #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -166,6 +167,7 @@ unsafe fn try_vector_u64<const SIGNED: bool>(
     has_avx2()
         && has_bmi2()
         && unsafe { avx2_unpack::unpack_u64::<SIGNED>(syms, lane_byte_offs, raw_bits, luts, dst) }
+            .is_some()
 }
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
