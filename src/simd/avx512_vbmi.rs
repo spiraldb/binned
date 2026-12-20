@@ -162,7 +162,7 @@ static LANE_ORDER: Vector = vector!(1, |k| 4 * (k % 16) + k / 16);
 static CURSORS: Vector = vector!(4, |k| 16 * (k % 4 / 2) + 4 * (k / 4) + 2 * (k % 2));
 /// Broadcast byte 0 of each dword.
 static DWORD_BYTE0: Vector = vector!(1, |k| k / 4 * 4 % 16);
-/// Qwords of the offsets and widths of steps 0 and 2 (`STEP_ROWS[0]`), or 1 and 3.
+/// Qwords of the offsets and widths of steps 0 and 1 (`STEP_ROWS[0]`), or 2 and 3.
 static STEP_ROWS: [Vector; 2] = [vector!(8, |k| 2 * k), vector!(8, |k| 2 * k + 1)];
 /// Output `(u, h)` of a step pair: qword `k` holds the offset (byte 0) and width (byte 2) of
 /// lane `k % 4`, row `4 * u + 2 * h + k / 4`.
@@ -301,7 +301,8 @@ fn cursor_bits(v: __m512i) -> [usize; 4] {
     core::array::from_fn(|lane| q.0[2 * lane] as usize)
 }
 
-/// Unpacks a block into `u64` values, or into `i64` bit patterns when `SIGNED`.
+/// Unpacks a block into `u64` values, or into `i64` bit patterns when `SIGNED`. Returns the
+/// rows the vector loop decoded; the BMI2 reader decoded the rest.
 ///
 /// # Safety
 ///
@@ -315,7 +316,7 @@ pub(super) unsafe fn unpack_u64<const SIGNED: bool>(
     raw_bits: &[u8],
     luts: &DecodeLuts,
     dst: &mut [u64],
-) {
+) -> usize {
     // Scanned here, so the scan runs at AVX-512 width.
     let shape = TableShape::of(syms, luts);
     let unpack: Unpack<u64> = match (shape.pow2, shape.bins) {
@@ -345,7 +346,7 @@ unsafe fn unpack_u64_with<const SIGNED: bool, const T: u8, const L: u8>(
     raw_bits: &[u8],
     luts: &DecodeLuts,
     dst: &mut [u64],
-) {
+) -> usize {
     let n = syms.len();
     let ids = syms.as_ptr();
     let bits = raw_bits.as_ptr();
@@ -450,4 +451,5 @@ unsafe fn unpack_u64_with<const SIGNED: bool, const T: u8, const L: u8>(
             |b, e| (b ^ sign).wrapping_add(e),
         );
     }
+    i
 }
