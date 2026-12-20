@@ -40,10 +40,13 @@ use core::arch::x86_64::_mm256_unpackhi_epi64;
 use core::arch::x86_64::_mm256_unpacklo_epi64;
 use core::arch::x86_64::_mm256_xor_si256;
 
+use super::Kernel;
+use super::PackedBlock;
 use super::TableShape;
 use super::Unpack;
 use super::bmi2;
 use crate::pack::DecodeLuts;
+use crate::pack::decode::MAX_SINGLE_WORD_BITS;
 
 /// Rows per step.
 pub(super) const STEP: usize = 16;
@@ -163,6 +166,33 @@ struct Front {
     right: __m256i,
 }
 
+/// The unpackers for AVX2 with BMI2.
+pub(super) struct Avx2Bmi2;
+
+impl Kernel<u64> for Avx2Bmi2 {
+    #[inline]
+    unsafe fn try_unpack(b: PackedBlock<'_>, luts: &DecodeLuts, dst: &mut [u64]) -> Option<usize> {
+        if !(b.suits_vector(MAX_SINGLE_WORD_BITS) && super::has_avx2() && super::has_bmi2()) {
+            return None;
+        }
+        // SAFETY: The CPU features and widths were checked, and the caller upholds the bounds.
+        unsafe { unpack_u64::<false>(b.syms, b.lane_byte_offs, b.raw_bits, luts, dst) }
+    }
+}
+
+impl Kernel<i64> for Avx2Bmi2 {
+    #[inline]
+    unsafe fn try_unpack(b: PackedBlock<'_>, luts: &DecodeLuts, dst: &mut [i64]) -> Option<usize> {
+        if !(b.suits_vector(MAX_SINGLE_WORD_BITS) && super::has_avx2() && super::has_bmi2()) {
+            return None;
+        }
+        // SAFETY: `i64` and `u64` have the same layout.
+        let bits = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), dst.len()) };
+        // SAFETY: As for `u64`.
+        unsafe { unpack_u64::<true>(b.syms, b.lane_byte_offs, b.raw_bits, luts, bits) }
+    }
+}
+
 /// Unpacks a block into `u64` values, or into `i64` bit patterns when `SIGNED`, if the kernel
 /// takes its table. Returns the rows the vector loop decoded, or `None`, writing nothing, if
 /// the kernel does not take the block.
@@ -173,7 +203,7 @@ struct Front {
 /// bits, and the lanes start at `lane_byte_offs` in `raw_bits` and are followed by 16 bytes of
 /// padding.
 #[target_feature(enable = "avx2,bmi2")]
-pub(super) unsafe fn unpack_u64<const SIGNED: bool>(
+unsafe fn unpack_u64<const SIGNED: bool>(
     syms: &[u8],
     lane_byte_offs: [usize; 4],
     raw_bits: &[u8],
