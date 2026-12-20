@@ -350,7 +350,9 @@ pub unsafe fn unpack_block_4way_u64(
     dst_ordered: &mut [u64],
 ) {
     debug_assert_eq!(dst_ordered.len(), syms.len());
-    if let Some(id) = repeated_id(syms) {
+    if let Some(id) = repeated_id(syms)
+        && (luts.eb[id] == 0 || !crate::simd::vector_takes_repeated())
+    {
         // SAFETY: All IDs match and the caller supplies valid padded lanes.
         unsafe {
             unpack_repeated(
@@ -476,7 +478,9 @@ pub unsafe fn unpack_block_4way_i64(
     dst: &mut [i64],
 ) {
     debug_assert_eq!(dst.len(), syms.len());
-    if let Some(id) = repeated_id(syms) {
+    if let Some(id) = repeated_id(syms)
+        && (luts.eb[id] == 0 || !crate::simd::vector_takes_repeated())
+    {
         // SAFETY: All IDs match and the caller supplies valid padded lanes.
         unsafe {
             // Toggling bit 63 is addition modulo 2^64. Apply it just once.

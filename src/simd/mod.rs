@@ -70,6 +70,20 @@ fn has_avx2() -> bool {
 }
 
 /// AVX-512 F, BW, VBMI and VBMI2 with BMI2, for the integer unpackers.
+/// Whether an integer vector kernel decodes a block of one ID faster than a shared cursor.
+/// The AVX-512 VBMI2 kernels measured faster; the BMI2 and NEON readers slower.
+#[inline]
+pub(crate) fn vector_takes_repeated() -> bool {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        has_avx512_vbmi2()
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+    {
+        false
+    }
+}
+
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
 fn has_avx512_vbmi2() -> bool {
