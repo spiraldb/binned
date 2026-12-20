@@ -6,9 +6,9 @@
 //! On x86-64, AVX-512 with VBMI2 unpacks `u64` and `i64` remainders of up to
 //! 57 bits, AVX2 does so for Pow2 tables and up to 8 bins, and BMI2 extracts
 //! the rest, the `u32` and `u16` outputs, and wide unshifted float remainders.
-//! On aarch64, NEON decodes `u32` and `u16` blocks into a `u64` buffer first. AVX2 and
-//! AVX-512 also vectorize the float conversion when each remainder fits in a
-//! single unaligned word.
+//! AVX2 and AVX-512 also vectorize the float conversion when each remainder
+//! fits in a single unaligned word. On aarch64, NEON decodes `u32` and `u16`
+//! blocks into a `u64` buffer first.
 
 use crate::pack::DecodeLuts;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -74,26 +74,7 @@ fn has_avx2() -> bool {
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
 fn has_avx512_vbmi2() -> bool {
-    #[cfg(all(
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        target_feature = "avx512vbmi",
-        target_feature = "avx512vbmi2",
-        target_feature = "bmi2"
-    ))]
-    {
-        true
-    }
-    #[cfg(all(
-        not(all(
-            target_feature = "avx512f",
-            target_feature = "avx512bw",
-            target_feature = "avx512vbmi",
-            target_feature = "avx512vbmi2",
-            target_feature = "bmi2"
-        )),
-        feature = "std"
-    ))]
+    #[cfg(feature = "std")]
     {
         std::arch::is_x86_feature_detected!("avx512f")
             && std::arch::is_x86_feature_detected!("avx512bw")
@@ -101,18 +82,15 @@ fn has_avx512_vbmi2() -> bool {
             && std::arch::is_x86_feature_detected!("avx512vbmi2")
             && std::arch::is_x86_feature_detected!("bmi2")
     }
-    #[cfg(all(
-        not(all(
+    #[cfg(not(feature = "std"))]
+    {
+        cfg!(all(
             target_feature = "avx512f",
             target_feature = "avx512bw",
             target_feature = "avx512vbmi",
             target_feature = "avx512vbmi2",
             target_feature = "bmi2"
-        )),
-        not(feature = "std")
-    ))]
-    {
-        false
+        ))
     }
 }
 
@@ -140,16 +118,56 @@ impl TableShape {
     }
 }
 
-/// The 64-row chunks of the vector unpackers need at least one chunk to pay off.
+/// One specialisation of a vector unpacker, picked per block.
 #[cfg(all(target_arch = "x86_64", not(miri)))]
-const MIN_VECTOR_ROWS: usize = 64;
+type Unpack<T> = unsafe fn(&[u8], [usize; 4], &[u8], &DecodeLuts, &mut [T]);
 
-/// Whether the first chunk's 32-byte windows can fit. Blocks whose lanes are empty or nearly
-/// so sit at the end of `raw_bits`, and the scalar reader is faster for them.
+/// The vector unpackers need at least one chunk to pay off.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+const MIN_VECTOR_ROWS: usize = avx512_vbmi::CHUNK;
+
+/// Whether every lane's first window fits. Blocks whose lanes are empty or nearly so sit at the
+/// end of `raw_bits`, and the scalar reader is faster for them.
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
 fn has_window_room(lane_byte_offs: [usize; 4], raw_bits: &[u8]) -> bool {
-    lane_byte_offs.into_iter().max().unwrap_or(0) + 32 <= raw_bits.len()
+    lane_byte_offs
+        .iter()
+        .all(|&o| o + avx512_vbmi::WINDOW <= raw_bits.len())
+}
+
+/// Unpacks `u64` values, or `i64` bit patterns when `SIGNED`, with AVX-512 or AVX2 when the CPU
+/// and the block allow it. Returns `true` if handled.
+///
+/// # Safety
+///
+/// Same preconditions as [`crate::pack::unpack_block_4way_u64`].
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline]
+unsafe fn try_vector_u64<const SIGNED: bool>(
+    syms: &[u8],
+    lane_byte_offs: [usize; 4],
+    raw_bits: &[u8],
+    luts: &DecodeLuts,
+    max_ebits: u8,
+    dst: &mut [u64],
+) -> bool {
+    if !(1..=MAX_SINGLE_WORD_BITS).contains(&max_ebits)
+        || syms.len() < MIN_VECTOR_ROWS
+        || !has_window_room(lane_byte_offs, raw_bits)
+    {
+        return false;
+    }
+    if has_avx512_vbmi2() {
+        // SAFETY: The CPU features were checked, every width is at most `max_ebits`, and the
+        // caller upholds the block bounds.
+        unsafe { avx512_vbmi::unpack_u64::<SIGNED>(syms, lane_byte_offs, raw_bits, luts, dst) };
+        return true;
+    }
+    // SAFETY: As above.
+    has_avx2()
+        && has_bmi2()
+        && unsafe { avx2_unpack::unpack_u64::<SIGNED>(syms, lane_byte_offs, raw_bits, luts, dst) }
 }
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -227,52 +245,6 @@ pub(crate) unsafe fn try_pack_pow2(
     }
     let _ = (vals, syms, lanes);
     None
-}
-
-/// Unpacks `u64` values, or `i64` bit patterns when `SIGNED`, with AVX-512 or AVX2 when the CPU
-/// and the block allow it. Returns `true` if handled.
-///
-/// # Safety
-///
-/// Same preconditions as [`crate::pack::unpack_block_4way_u64`].
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-#[inline]
-unsafe fn try_vector_u64<const SIGNED: bool>(
-    syms: &[u8],
-    lane_byte_offs: [usize; 4],
-    raw_bits: &[u8],
-    luts: &DecodeLuts,
-    max_ebits: u8,
-    dst: &mut [u64],
-) -> bool {
-    if !(1..=MAX_SINGLE_WORD_BITS).contains(&max_ebits)
-        || syms.len() < MIN_VECTOR_ROWS
-        || !has_window_room(lane_byte_offs, raw_bits)
-    {
-        return false;
-    }
-    if has_avx512_vbmi2() {
-        let shape = TableShape::of(syms, luts);
-        // SAFETY: The CPU features were checked, every width is at most `max_ebits`, and the
-        // caller upholds the block bounds.
-        unsafe {
-            avx512_vbmi::unpack_u64::<SIGNED>(syms, lane_byte_offs, raw_bits, luts, shape, dst);
-        }
-        return true;
-    }
-    // The AVX2 kernel keeps byte addresses in 32-bit lanes. It takes small and Pow2 tables, so
-    // skip the scan of the IDs when the table is clearly neither.
-    if raw_bits.len() < 1 << 31 && avx2_unpack::may_support(luts) && has_avx2() && has_bmi2() {
-        let shape = TableShape::of(syms, luts);
-        if avx2_unpack::supports(shape) {
-            // SAFETY: As above, and the kernel takes this table.
-            unsafe {
-                avx2_unpack::unpack_u64::<SIGNED>(syms, lane_byte_offs, raw_bits, luts, shape, dst);
-            }
-            return true;
-        }
-    }
-    false
 }
 
 /// Dispatches to an ISA-specific SIMD 4-way `u64` unpacker if available. Returns `true` if handled.
@@ -572,10 +544,10 @@ pub(crate) unsafe fn try_unpack_4way_f64(
 }
 
 #[cfg(test)]
-mod tests;
+mod unpack_tests;
 
 #[cfg(test)]
-mod pack_tests {
+mod tests {
     use super::try_pack_pow2;
 
     #[test]

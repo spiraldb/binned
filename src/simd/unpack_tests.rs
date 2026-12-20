@@ -10,15 +10,11 @@ use rand::Rng;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-use super::TableShape;
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-use super::avx2_unpack;
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-use super::avx512_vbmi;
 use crate::DecodeLuts;
 use crate::POW2_EBITS;
 use crate::POW2_LOWERS;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+use crate::pack::decode::MAX_SINGLE_WORD_BITS;
 use crate::pack::decode::unpack_scalar;
 use crate::unpack_block_4way_i64;
 use crate::unpack_block_4way_u16;
@@ -34,11 +30,7 @@ struct Block {
     max_ebits: u8,
 }
 
-fn block(rng: &mut StdRng, luts: &DecodeLuts, ids: Vec<u8>) -> Block {
-    laid_out(rng, luts, ids, [0, 1, 2, 3])
-}
-
-/// As [`block`], with the lanes stored in `order` instead of lane order.
+/// Lays out a block with its lanes stored in `order`.
 fn laid_out(rng: &mut StdRng, luts: &DecodeLuts, ids: Vec<u8>, order: [usize; 4]) -> Block {
     let full = ids.len() / 4 * 4;
     let mut bits = [0usize; 4];
@@ -101,6 +93,7 @@ fn check(luts: &DecodeLuts, b: &Block) {
         );
     }
     assert_eq!(got, want, "u64, {n} rows, max width {}", b.max_ebits);
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
     check_kernels(luts, b, &want);
     for (s, w) in signed.iter().zip(&want) {
         assert_eq!(*s, (w ^ 1 << 63) as i64);
@@ -110,31 +103,36 @@ fn check(luts: &DecodeLuts, b: &Block) {
 /// The dispatcher picks one kernel per CPU, so also run each kernel this CPU supports.
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 fn check_kernels(luts: &DecodeLuts, b: &Block, want: &[u64]) {
-    if !(1..=57).contains(&b.max_ebits) {
+    if !(1..=MAX_SINGLE_WORD_BITS).contains(&b.max_ebits) {
         return;
     }
     let n = b.ids.len();
-    let shape = TableShape::of(&b.ids, luts);
     let mut got = vec![0u64; n];
     if super::has_avx512_vbmi2() {
         // SAFETY: As in `check`, and the CPU features were checked.
-        unsafe { avx512_vbmi::unpack_u64::<false>(&b.ids, b.starts, &b.raw, luts, shape, &mut got) }
-        assert_eq!(got, want, "AVX-512 u64, {n} rows, {shape:?}");
+        unsafe { super::avx512_vbmi::unpack_u64::<false>(&b.ids, b.starts, &b.raw, luts, &mut got) }
+        assert_eq!(
+            got, want,
+            "AVX-512 u64, {n} rows, max width {}",
+            b.max_ebits
+        );
     }
-    if super::has_avx2() && super::has_bmi2() && avx2_unpack::supports(shape) {
-        // SAFETY: As in `check`, and the CPU features and table were checked.
-        unsafe { avx2_unpack::unpack_u64::<true>(&b.ids, b.starts, &b.raw, luts, shape, &mut got) }
-        for (s, w) in got.iter().zip(want) {
-            assert_eq!(*s, w ^ 1 << 63, "AVX2 i64, {n} rows, {shape:?}");
+    // The signed kernel differs from the unsigned one only in the sign it flips.
+    // SAFETY: As above.
+    if super::has_avx2()
+        && super::has_bmi2()
+        && unsafe {
+            super::avx2_unpack::unpack_u64::<true>(&b.ids, b.starts, &b.raw, luts, &mut got)
         }
-        // SAFETY: As above.
-        unsafe { avx2_unpack::unpack_u64::<false>(&b.ids, b.starts, &b.raw, luts, shape, &mut got) }
-        assert_eq!(got, want, "AVX2 u64, {n} rows, {shape:?}");
+    {
+        let flipped: Vec<u64> = want.iter().map(|w| w ^ 1 << 63).collect();
+        assert_eq!(
+            got, flipped,
+            "AVX2 i64, {n} rows, max width {}",
+            b.max_ebits
+        );
     }
 }
-
-#[cfg(not(all(target_arch = "x86_64", not(miri))))]
-fn check_kernels(_: &DecodeLuts, _: &Block, _: &[u64]) {}
 
 const LENGTHS: [usize; 14] = [
     0, 1, 3, 63, 64, 65, 127, 128, 129, 191, 256, 1000, 4099, 8192,
@@ -154,6 +152,14 @@ fn ids(rng: &mut StdRng, n: usize, bins: usize) -> Vec<u8> {
         .collect()
 }
 
+/// Checks blocks of every length in [`LENGTHS`], with IDs below `bins` and lanes in `order`.
+fn check_lengths(rng: &mut StdRng, luts: &DecodeLuts, bins: usize, order: [usize; 4]) {
+    for n in LENGTHS {
+        let ids = ids(rng, n, bins);
+        check(luts, &laid_out(rng, luts, ids, order));
+    }
+}
+
 #[test]
 fn explicit_tables_match_scalar() {
     let mut rng = StdRng::seed_from_u64(1);
@@ -161,11 +167,12 @@ fn explicit_tables_match_scalar() {
         for max_width in [0, 1, 7, 8, 15, 16, 17, 31, 32, 33, 56, 57, 58, 64] {
             let lowers: Vec<u64> = (0..bins).map(|_| rng.random()).collect();
             let widths: Vec<u8> = (0..bins).map(|_| rng.random_range(0..=max_width)).collect();
-            let luts = DecodeLuts::from_slices(&lowers, &widths);
-            for n in LENGTHS {
-                let ids = ids(&mut rng, n, bins);
-                check(&luts, &block(&mut rng, &luts, ids));
-            }
+            check_lengths(
+                &mut rng,
+                &DecodeLuts::from_slices(&lowers, &widths),
+                bins,
+                [0, 1, 2, 3],
+            );
         }
     }
 }
@@ -176,10 +183,7 @@ fn pow2_tables_match_scalar() {
     let luts = DecodeLuts::from_slices(&POW2_LOWERS, &POW2_EBITS);
     // ID 58 is the widest that fits one word, and 65 covers the whole table.
     for bins in [1, 2, 3, 9, 17, 18, 33, 58, 59, 65] {
-        for n in LENGTHS {
-            let ids = ids(&mut rng, n, bins);
-            check(&luts, &block(&mut rng, &luts, ids));
-        }
+        check_lengths(&mut rng, &luts, bins, [0, 1, 2, 3]);
     }
 }
 
@@ -194,10 +198,7 @@ fn unused_entries_do_not_change_the_result() {
     widths.extend((0..200).map(|_| rng.random_range(0..=64)));
     let luts = DecodeLuts::from_slices(&lowers, &widths);
     for bins in [5, 16, 20, 21, 40, 220] {
-        for n in LENGTHS {
-            let ids = ids(&mut rng, n, bins);
-            check(&luts, &block(&mut rng, &luts, ids));
-        }
+        check_lengths(&mut rng, &luts, bins, [0, 1, 2, 3]);
     }
 }
 
@@ -209,9 +210,6 @@ fn lanes_in_any_order_stay_in_bounds() {
     let lowers: Vec<u64> = (0..8).map(|_| rng.random()).collect();
     let luts = DecodeLuts::from_slices(&lowers, &widths);
     for order in [[3, 2, 1, 0], [0, 3, 1, 2], [1, 0, 3, 2]] {
-        for n in LENGTHS {
-            let ids = ids(&mut rng, n, 8);
-            check(&luts, &laid_out(&mut rng, &luts, ids, order));
-        }
+        check_lengths(&mut rng, &luts, 8, order);
     }
 }
