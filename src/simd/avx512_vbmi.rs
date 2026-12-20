@@ -18,7 +18,6 @@ use core::arch::asm;
 use core::arch::x86_64::__m512i;
 use core::arch::x86_64::_MM_PERM_BBBB;
 use core::arch::x86_64::_MM_PERM_DDDD;
-use core::arch::x86_64::_bzhi_u64;
 use core::arch::x86_64::_mm_loadu_si64;
 use core::arch::x86_64::_mm256_loadu_si256;
 use core::arch::x86_64::_mm256_store_si256;
@@ -67,8 +66,8 @@ use core::arch::x86_64::_mm512_unpacklo_epi32;
 use core::arch::x86_64::_mm512_xor_si512;
 
 use super::TableShape;
+use super::bmi2;
 use crate::pack::DecodeLuts;
-use crate::pack::decode::unpack_fixed;
 
 /// Rows per chunk.
 const CHUNK: usize = 64;
@@ -321,36 +320,6 @@ fn cursor_bits(v: __m512i) -> [usize; 4] {
     core::array::from_fn(|lane| q.0[2 * lane] as usize)
 }
 
-/// Decodes the rows after `start` with the scalar BMI2 reader.
-///
-/// # Safety
-///
-/// `start` is a multiple of 4, `cursors` address the lanes of row `start`, and the block upholds
-/// the [`unpack_u64`] requirements.
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2")]
-unsafe fn finish<const SIGNED: bool>(
-    syms: &[u8],
-    start: usize,
-    mut cursors: [usize; 4],
-    raw_bits: &[u8],
-    luts: &DecodeLuts,
-    dst: &mut [u64],
-) {
-    let sign = if SIGNED { 1 << 63 } else { 0 };
-    // SAFETY: The caller guarantees the cursors and the 16 bytes of padding.
-    unsafe {
-        unpack_fixed::<false, _>(
-            &syms[start..],
-            &mut cursors,
-            raw_bits,
-            &luts.eb,
-            &mut dst[start..],
-            |i, word| (luts.lo[i] ^ sign).wrapping_add(_bzhi_u64(word, u32::from(luts.eb[i]))),
-        );
-    }
-}
-
 /// Unpacks a block into `u64` values, or into `i64` bit patterns when `SIGNED`.
 ///
 /// # Safety
@@ -502,6 +471,6 @@ unsafe fn unpack_u64_with<const SIGNED: bool, const T: u8, const L: u8>(
             done = next;
             i += CHUNK;
         }
-        finish::<SIGNED>(syms, i, cursor_bits(done), raw_bits, luts, dst);
+        bmi2::unpack_rest::<SIGNED>(&syms[i..], cursor_bits(done), raw_bits, luts, &mut dst[i..]);
     }
 }

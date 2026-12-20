@@ -140,6 +140,14 @@ impl TableShape {
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 const MIN_VECTOR_ROWS: usize = 64;
 
+/// Whether the first chunk's 32-byte windows can fit. Blocks whose lanes are empty or nearly
+/// so sit at the end of `raw_bits`, and the scalar reader is faster for them.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline]
+fn has_window_room(lane_byte_offs: [usize; 4], raw_bits: &[u8]) -> bool {
+    lane_byte_offs.into_iter().max().unwrap_or(0) + 32 <= raw_bits.len()
+}
+
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
 fn has_bmi2() -> bool {
@@ -234,6 +242,7 @@ pub(crate) unsafe fn try_unpack_4way_u64(
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     if (1..=MAX_SINGLE_WORD_BITS).contains(&max_ebits)
         && syms.len() >= MIN_VECTOR_ROWS
+        && has_window_room(lane_byte_offs, raw_bits)
         && has_avx512_vbmi2()
     {
         let shape = TableShape::of(syms, luts);
@@ -292,6 +301,7 @@ pub(crate) unsafe fn try_unpack_4way_i64(
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     if (1..=MAX_SINGLE_WORD_BITS).contains(&max_ebits)
         && syms.len() >= MIN_VECTOR_ROWS
+        && has_window_room(lane_byte_offs, raw_bits)
         && has_avx512_vbmi2()
     {
         let shape = TableShape::of(syms, luts);
