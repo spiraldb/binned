@@ -1,0 +1,13 @@
+# binned format v1 test vector. Generated: run `cargo test --test format_v1 -- --ignored bless`.
+value_type 5
+table 1
+layout 0
+block_size 12
+tz 0
+features 0
+lowers 0
+ebits 16
+bin_ids 0000000000000000000000000000000000000000
+raw_lane_offsets 00000000060000000c00000012000000180000001c000000200000002400000028000000
+raw_bits d47e687ffc7ff97e8d7f21801e7fb27f4680437fd77f6b8090802481b5800000da80ffffff80ff7f00000000000000000000000000000000
+values fed4,fef9,ff1e,ff43,ff68,ff8d,ffb2,ffd7,fffc,21,46,6b,90,b5,da,ff,124,8000,7fff,ffff

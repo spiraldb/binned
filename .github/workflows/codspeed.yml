@@ -214,7 +214,8 @@ jobs:
           - features: x86_v4
             family: c7i.metal-24xl
             image: ubuntu24-full-x64
-            rustflags: "-C target-cpu=x86-64-v4 -C force-frame-pointers=yes"
+            # The AVX-512 unpackers also need VBMI and VBMI2.
+            rustflags: "-C target-cpu=x86-64-v4 -C target-feature=+avx512vbmi,+avx512vbmi2 -C force-frame-pointers=yes"
           - features: x86_v3
             family: c7i.metal-24xl
             image: ubuntu24-full-x64
@@ -251,12 +252,22 @@ jobs:
           export CARGO_ENCODED_RUSTFLAGS="${RUSTFLAGS// /$'\x1f'}"
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             git worktree add --detach "$RUNNER_TEMP/base" HEAD^1
-            # Compare the same Binned cases even when the harness changes.
+            build_base() {
+              (
+                cd "$RUNNER_TEMP/base"
+                BINNED_BENCH_SUFFIX="_base" cargo codspeed build --locked -m walltime --profile bench
+              )
+            }
+            # Compare the same Binned cases even when the harness changes. A PR that adds API
+            # has benchmarks the base cannot build, so compare the base's own cases instead.
             cp benches/binned.rs "$RUNNER_TEMP/base/benches/binned.rs"
-            (
-              cd "$RUNNER_TEMP/base"
-              BINNED_BENCH_SUFFIX="_base" cargo codspeed build --locked -m walltime --profile bench
-            )
+            if ! build_base; then
+              echo "::warning::The base cannot build this PR's benchmarks; it runs its own."
+              git -C "$RUNNER_TEMP/base" checkout -- benches/binned.rs
+              build_base
+              # The report flags this run, since changed cases are no longer like for like.
+              echo base > "$RUNNER_TEMP/base-harness"
+            fi
           fi
           cargo codspeed build --locked -m walltime --profile bench
       - name: Build matching Divan binaries
@@ -292,6 +303,8 @@ jobs:
         env:
           BENCH_MAX_CPUS: "1"
         run: |
+          BINNED_BASE_HARNESS="$(cat "$RUNNER_TEMP/base-harness" 2>/dev/null || echo pr)"
+          export BINNED_BASE_HARNESS
           bash scripts/bench-taskset.sh python3 scripts/paired_bench.py \
             "$(cat "$RUNNER_TEMP/base-bin")" "$(cat "$RUNNER_TEMP/pr-bin")" > "$RUNNER_TEMP/paired.json"
       - *save-profiles

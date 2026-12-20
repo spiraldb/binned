@@ -54,7 +54,7 @@ pub(super) fn bench_u64_column(
 
     // binned-raw
     let enc0 = encode_binned(input);
-    let luts0 = if enc0.pow2_table {
+    let luts0 = if enc0.table == binned::TableKind::Pow2 {
         DecodeLuts::from_slices(&POW2_LOWERS, &POW2_EBITS)
     } else {
         DecodeLuts::from_slices(&enc0.lowers, &enc0.ebits)

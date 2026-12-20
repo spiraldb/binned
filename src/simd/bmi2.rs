@@ -103,3 +103,30 @@ pub(super) unsafe fn unpack<T>(
         );
     }
 }
+
+/// As [`unpack`], from bit cursors that need not be byte aligned: the rest of a block after a
+/// vector unpacker.
+///
+/// # Safety
+///
+/// The CPU supports BMI2, `syms` starts at a multiple of 4 rows into the block, `bits` holds the
+/// lanes' bit cursors at that row, every width is at most [`MAX_SINGLE_WORD_BITS`], and the
+/// lanes are followed by 16 bytes of padding.
+// Out of line, so the kernels stay small: this runs once per block.
+#[inline(never)]
+#[target_feature(enable = "bmi2")]
+pub(super) unsafe fn unpack_rest<T>(
+    syms: &[u8],
+    mut bits: [usize; 4],
+    raw_bits: &[u8],
+    luts: &DecodeLuts,
+    dst: &mut [T],
+    convert: impl Fn(u64, u64) -> T,
+) {
+    // SAFETY: The caller guarantees the cursors and the 16 bytes of padding.
+    unsafe {
+        unpack_fixed::<false, _>(syms, &mut bits, raw_bits, &luts.eb, dst, |i, word| {
+            convert(luts.lo[i], _bzhi_u64(word, u32::from(luts.eb[i])))
+        });
+    }
+}
