@@ -369,6 +369,19 @@ pub unsafe fn unpack_block_4way_u64(
         }
         return;
     }
+    // SAFETY: One output slot per ID; every bit pattern is a valid value.
+    if max_ebits == 0
+        && unsafe {
+            crate::simd::try_expand_dictionary(
+                syms,
+                luts,
+                dst_ordered.as_mut_ptr().cast(),
+                core::convert::identity,
+            )
+        }
+    {
+        return;
+    }
     // SAFETY: Caller upholds `unpack_block_4way_u64` preconditions.
     if unsafe {
         crate::simd::try_unpack_4way_u64(
@@ -438,6 +451,16 @@ pub unsafe fn unpack_block_4way_f64(
         }
         return;
     }
+    // SAFETY: One output slot per ID; every bit pattern is a valid value.
+    if max_ebits == 0
+        && unsafe {
+            crate::simd::try_expand_dictionary(syms, luts, dst.as_mut_ptr().cast(), |u| {
+                ordered_quant_to_f64(u, tz, u64::MAX >> tz, 1 << (63 - tz)).to_bits()
+            })
+        }
+    {
+        return;
+    }
     // SAFETY: Caller upholds `unpack_block_4way_f64` preconditions.
     if unsafe {
         crate::simd::try_unpack_4way_f64(syms, lane_byte_offs, raw_bits, luts, max_ebits, tz, dst)
@@ -498,6 +521,16 @@ pub unsafe fn unpack_block_4way_i64(
                 |u| u as i64,
             );
         }
+        return;
+    }
+    // SAFETY: One output slot per ID; every bit pattern is a valid value.
+    if max_ebits == 0
+        && unsafe {
+            crate::simd::try_expand_dictionary(syms, luts, dst.as_mut_ptr().cast(), |u| {
+                u ^ (1 << 63)
+            })
+        }
+    {
         return;
     }
     // SAFETY: Caller upholds `unpack_block_4way_i64` preconditions.

@@ -69,6 +69,30 @@ fn has_avx2() -> bool {
     }
 }
 
+/// Expand a zero-width dictionary block through a register permutation.
+///
+/// # Safety
+///
+/// `dst` must have one writable 64-bit slot per ID.
+#[inline]
+pub(crate) unsafe fn try_expand_dictionary(
+    syms: &[u8],
+    luts: &DecodeLuts,
+    dst: *mut u64,
+    convert: impl Fn(u64) -> u64,
+) -> bool {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        // SAFETY: The caller supplies one slot per ID.
+        unsafe { dictionary::try_expand(syms, luts, dst, convert) }
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+    {
+        let _ = (syms, luts, dst, convert);
+        false
+    }
+}
+
 /// AVX-512 F, BW, VBMI and VBMI2 with BMI2, for the integer unpackers.
 /// Whether an integer vector kernel decodes a block of one ID faster than a shared cursor.
 /// The AVX-512 VBMI2 kernels measured faster; the BMI2 and NEON readers slower.
@@ -264,13 +288,6 @@ pub(crate) unsafe fn try_unpack_4way_u64(
     dst: &mut [u64],
 ) -> bool {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
-    if max_ebits == 0 {
-        // SAFETY: The caller supplies one 64-bit slot per ID and all bit patterns are valid.
-        return unsafe {
-            dictionary::try_expand(syms, luts, dst.as_mut_ptr().cast(), core::convert::identity)
-        };
-    }
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
         let block = PackedBlock {
             syms,
@@ -333,13 +350,6 @@ pub(crate) unsafe fn try_unpack_4way_i64(
     max_ebits: u8,
     dst: &mut [i64],
 ) -> bool {
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
-    if max_ebits == 0 {
-        // SAFETY: The caller supplies one 64-bit slot per ID and all bit patterns are valid.
-        return unsafe {
-            dictionary::try_expand(syms, luts, dst.as_mut_ptr().cast(), |u| u ^ (1 << 63))
-        };
-    }
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
         let block = PackedBlock {
@@ -404,15 +414,6 @@ pub(crate) unsafe fn try_unpack_4way_f64(
     tz: u8,
     dst: &mut [f64],
 ) -> bool {
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
-    if max_ebits == 0 {
-        // SAFETY: The caller supplies one 64-bit slot per ID and all bit patterns are valid.
-        return unsafe {
-            dictionary::try_expand(syms, luts, dst.as_mut_ptr().cast(), |u| {
-                crate::float::ordered_quant_to_f64(u, tz, u64::MAX >> tz, 1 << (63 - tz)).to_bits()
-            })
-        };
-    }
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     if max_ebits > MAX_SINGLE_WORD_BITS && tz == 0 && has_bmi2() {
         // SAFETY: BMI2 was checked and the caller upholds the block bounds.
