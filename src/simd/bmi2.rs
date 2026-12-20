@@ -104,8 +104,8 @@ pub(super) unsafe fn unpack<T>(
     }
 }
 
-/// Finishes a block for the vector unpackers: `u64` values, or `i64` bit patterns when `SIGNED`,
-/// from bit cursors that need not be byte aligned.
+/// As [`unpack`], from bit cursors that need not be byte aligned: the rest of a block after a
+/// vector unpacker.
 ///
 /// # Safety
 ///
@@ -115,18 +115,18 @@ pub(super) unsafe fn unpack<T>(
 // Out of line, so the kernels stay small: this runs once per block.
 #[inline(never)]
 #[target_feature(enable = "bmi2")]
-pub(super) unsafe fn unpack_rest<const SIGNED: bool>(
+pub(super) unsafe fn unpack_rest<T>(
     syms: &[u8],
     mut bits: [usize; 4],
     raw_bits: &[u8],
     luts: &DecodeLuts,
-    dst: &mut [u64],
+    dst: &mut [T],
+    convert: impl Fn(u64, u64) -> T,
 ) {
-    let sign = if SIGNED { 1 << 63 } else { 0 };
     // SAFETY: The caller guarantees the cursors and the 16 bytes of padding.
     unsafe {
         unpack_fixed::<false, _>(syms, &mut bits, raw_bits, &luts.eb, dst, |i, word| {
-            (luts.lo[i] ^ sign).wrapping_add(_bzhi_u64(word, u32::from(luts.eb[i])))
+            convert(luts.lo[i], _bzhi_u64(word, u32::from(luts.eb[i])))
         });
     }
 }

@@ -26,11 +26,7 @@ struct Block {
     max_ebits: u8,
 }
 
-fn block(rng: &mut StdRng, luts: &DecodeLuts, ids: Vec<u8>) -> Block {
-    laid_out(rng, luts, ids, [0, 1, 2, 3])
-}
-
-/// As [`block`], with the lanes stored in `order` instead of lane order.
+/// Lays out a block with its lanes stored in `order`.
 fn laid_out(rng: &mut StdRng, luts: &DecodeLuts, ids: Vec<u8>, order: [usize; 4]) -> Block {
     let full = ids.len() / 4 * 4;
     let mut bits = [0usize; 4];
@@ -101,6 +97,14 @@ fn ids(rng: &mut StdRng, n: usize, bins: usize) -> Vec<u8> {
         .collect()
 }
 
+/// Checks blocks of every length in [`LENGTHS`], with IDs below `bins` and lanes in `order`.
+fn check_lengths(rng: &mut StdRng, luts: &DecodeLuts, bins: usize, order: [usize; 4]) {
+    for n in LENGTHS {
+        let ids = ids(rng, n, bins);
+        check(luts, &laid_out(rng, luts, ids, order));
+    }
+}
+
 #[test]
 fn explicit_tables_match_scalar() {
     let mut rng = StdRng::seed_from_u64(1);
@@ -108,11 +112,12 @@ fn explicit_tables_match_scalar() {
         for max_width in [0, 1, 7, 8, 15, 16, 17, 31, 32, 33, 56, 57, 58, 64] {
             let lowers: Vec<u64> = (0..bins).map(|_| rng.random()).collect();
             let widths: Vec<u8> = (0..bins).map(|_| rng.random_range(0..=max_width)).collect();
-            let luts = DecodeLuts::from_slices(&lowers, &widths);
-            for n in LENGTHS {
-                let ids = ids(&mut rng, n, bins);
-                check(&luts, &block(&mut rng, &luts, ids));
-            }
+            check_lengths(
+                &mut rng,
+                &DecodeLuts::from_slices(&lowers, &widths),
+                bins,
+                [0, 1, 2, 3],
+            );
         }
     }
 }
@@ -123,10 +128,7 @@ fn pow2_tables_match_scalar() {
     let luts = DecodeLuts::from_slices(&POW2_LOWERS, &POW2_EBITS);
     // ID 58 is the widest that fits one word, and 65 covers the whole table.
     for bins in [1, 2, 3, 9, 17, 18, 33, 58, 59, 65] {
-        for n in LENGTHS {
-            let ids = ids(&mut rng, n, bins);
-            check(&luts, &block(&mut rng, &luts, ids));
-        }
+        check_lengths(&mut rng, &luts, bins, [0, 1, 2, 3]);
     }
 }
 
@@ -141,10 +143,7 @@ fn unused_entries_do_not_change_the_result() {
     widths.extend((0..200).map(|_| rng.random_range(0..=64)));
     let luts = DecodeLuts::from_slices(&lowers, &widths);
     for bins in [5, 16, 20, 21, 40, 220] {
-        for n in LENGTHS {
-            let ids = ids(&mut rng, n, bins);
-            check(&luts, &block(&mut rng, &luts, ids));
-        }
+        check_lengths(&mut rng, &luts, bins, [0, 1, 2, 3]);
     }
 }
 
@@ -156,9 +155,6 @@ fn lanes_in_any_order_stay_in_bounds() {
     let lowers: Vec<u64> = (0..8).map(|_| rng.random()).collect();
     let luts = DecodeLuts::from_slices(&lowers, &widths);
     for order in [[3, 2, 1, 0], [0, 3, 1, 2], [1, 0, 3, 2]] {
-        for n in LENGTHS {
-            let ids = ids(&mut rng, n, 8);
-            check(&luts, &laid_out(&mut rng, &luts, ids, order));
-        }
+        check_lengths(&mut rng, &luts, 8, order);
     }
 }

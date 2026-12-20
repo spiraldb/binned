@@ -3,16 +3,11 @@
 
 //! AVX-512 (F, BW, VBMI, VBMI2) 4-way unpackers.
 //!
-//! A 64-row chunk is four steps of 16 rows, four rows per lane. The bin IDs are reordered lane by
-//! lane, so one dword holds a lane's four rows. A byte-wise running total of their widths then
-//! gives every row's bit offset in its lane at once. This needs `4 * 57 + 7 < 256`, so the
-//! widths must be at most 57 bits. Each lane's rows come out of one 32-byte
-//! window per step with `vpermt2q` and the `vpshrdvq` funnel shift; no gathers are needed for
-//! the widths.
-//!
-//! The window addresses of the next chunk are computed before the current chunk is read, which
-//! takes the cursor chain off the critical path. Each chunk checks the last window of every lane
-//! against the end of `raw_bits`, and the remaining rows go to the scalar reader.
+//! A 64-row chunk is four steps of four rows per lane. Byte-wise running totals of the widths
+//! give every row's bit offset at once, which needs widths of at most 57 bits (`4 * 57 + 7 <
+//! 256`). Rows come out of one 32-byte window per lane and step with `vpermt2q` and `vpshrdvq`.
+//! The next chunk's window addresses are computed before this chunk is read, every lane's last
+//! window is checked against the end of `raw_bits`, and the BMI2 reader finishes the block.
 
 use core::arch::asm;
 use core::arch::x86_64::__m512i;
@@ -70,9 +65,9 @@ use super::bmi2;
 use crate::pack::DecodeLuts;
 
 /// Rows per chunk.
-const CHUNK: usize = 64;
+pub(super) const CHUNK: usize = 64;
 /// Bytes of each lane window.
-const WINDOW: usize = 32;
+pub(super) const WINDOW: usize = 32;
 
 /// How [`ByteTable::get`] finds a byte: `<= 64` entries, `<= 128`, `<= 256`, or Pow2 widths.
 const T64: u8 = 0;
@@ -88,7 +83,6 @@ const LPOW2: u8 = 2;
 const L32: u8 = 3;
 
 /// 256 bytes in four registers, looked up 64 at a time.
-#[derive(Clone, Copy)]
 struct ByteTable([__m512i; 4]);
 
 impl ByteTable {
@@ -164,25 +158,11 @@ macro_rules! vector {
 /// IDs in lane order: byte `16 * lane + j` takes row `4 * j + lane`.
 static LANE_ORDER: Vector = vector!(1, |k| 4 * (k % 16) + k / 16);
 /// Dword `4 * lane + s` takes the cursor of step `s`.
-static CURSORS: Vector = vector!(4, |k| {
-    let (lane, s) = (k / 4, k % 4);
-    if s < 2 {
-        4 * lane + 2 * s
-    } else {
-        16 + 4 * lane + 2 * (s - 2)
-    }
-});
+static CURSORS: Vector = vector!(4, |k| 16 * (k % 4 / 2) + 4 * (k / 4) + 2 * (k % 2));
 /// Broadcast byte 0 of each dword.
 static DWORD_BYTE0: Vector = vector!(1, |k| k / 4 * 4 % 16);
 /// Qwords of the offsets and widths of steps 0 and 2 (`STEP_ROWS[0]`), or 1 and 3.
-static STEP_ROWS: [Vector; 2] = [
-    vector!(8, |k| if k < 4 { 2 * k } else { 8 + 2 * (k - 4) }),
-    vector!(8, |k| if k < 4 {
-        2 * k + 1
-    } else {
-        8 + 2 * (k - 4) + 1
-    }),
-];
+static STEP_ROWS: [Vector; 2] = [vector!(8, |k| 2 * k), vector!(8, |k| 2 * k + 1)];
 /// Output `(u, h)` of a step pair: qword `k` holds the offset (byte 0) and width (byte 2) of
 /// lane `k % 4`, row `4 * u + 2 * h + k / 4`.
 macro_rules! row_fields {
@@ -320,46 +300,37 @@ fn cursor_bits(v: __m512i) -> [usize; 4] {
     core::array::from_fn(|lane| q.0[2 * lane] as usize)
 }
 
+/// One kernel specialisation, picked per block.
+type Unpack<T> = unsafe fn(&[u8], [usize; 4], &[u8], &DecodeLuts, &mut [T]);
+
 /// Unpacks a block into `u64` values, or into `i64` bit patterns when `SIGNED`.
 ///
 /// # Safety
 ///
 /// The CPU supports AVX-512 F, BW, VBMI and VBMI2 and BMI2. `dst.len() == syms.len()`, every
-/// ID's width is at most 57 bits, and the lanes start at `lane_byte_offs` in
-/// `raw_bits` and are followed by 16 bytes of padding.
+/// ID's width is at most 57 bits, and the lanes start at `lane_byte_offs` in `raw_bits` and are
+/// followed by 16 bytes of padding.
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2")]
 pub(super) unsafe fn unpack_u64<const SIGNED: bool>(
     syms: &[u8],
     lane_byte_offs: [usize; 4],
     raw_bits: &[u8],
     luts: &DecodeLuts,
-    shape: TableShape,
     dst: &mut [u64],
 ) {
-    // SAFETY: The caller upholds the block requirements; each arm only reads the table entries
-    // that the shape covers.
-    unsafe {
-        match (shape.pow2, shape.bins) {
-            (true, _) => {
-                unpack_u64_with::<SIGNED, TPOW2, LPOW2>(syms, lane_byte_offs, raw_bits, luts, dst);
-            }
-            (_, ..=16) => {
-                unpack_u64_with::<SIGNED, T64, L16>(syms, lane_byte_offs, raw_bits, luts, dst);
-            }
-            (_, ..=32) => {
-                unpack_u64_with::<SIGNED, T64, L32>(syms, lane_byte_offs, raw_bits, luts, dst);
-            }
-            (_, ..=64) => {
-                unpack_u64_with::<SIGNED, T64, LGATHER>(syms, lane_byte_offs, raw_bits, luts, dst);
-            }
-            (_, ..=128) => {
-                unpack_u64_with::<SIGNED, T128, LGATHER>(syms, lane_byte_offs, raw_bits, luts, dst);
-            }
-            _ => {
-                unpack_u64_with::<SIGNED, T256, LGATHER>(syms, lane_byte_offs, raw_bits, luts, dst);
-            }
-        }
-    }
+    // Scanned here, so the scan runs at AVX-512 width.
+    let shape = TableShape::of(syms, luts);
+    let unpack: Unpack<u64> = match (shape.pow2, shape.bins) {
+        (true, _) => unpack_u64_with::<SIGNED, TPOW2, LPOW2>,
+        (_, ..=16) => unpack_u64_with::<SIGNED, T64, L16>,
+        (_, ..=32) => unpack_u64_with::<SIGNED, T64, L32>,
+        (_, ..=64) => unpack_u64_with::<SIGNED, T64, LGATHER>,
+        (_, ..=128) => unpack_u64_with::<SIGNED, T128, LGATHER>,
+        _ => unpack_u64_with::<SIGNED, T256, LGATHER>,
+    };
+    // SAFETY: The caller upholds the block requirements, and each arm only reads the table
+    // entries that the shape covers.
+    unsafe { unpack(syms, lane_byte_offs, raw_bits, luts, dst) }
 }
 
 /// # Safety
@@ -471,6 +442,14 @@ unsafe fn unpack_u64_with<const SIGNED: bool, const T: u8, const L: u8>(
             done = next;
             i += CHUNK;
         }
-        bmi2::unpack_rest::<SIGNED>(&syms[i..], cursor_bits(done), raw_bits, luts, &mut dst[i..]);
+        let sign = if SIGNED { 1 << 63 } else { 0 };
+        bmi2::unpack_rest(
+            &syms[i..],
+            cursor_bits(done),
+            raw_bits,
+            luts,
+            &mut dst[i..],
+            |b, e| (b ^ sign).wrapping_add(e),
+        );
     }
 }
