@@ -319,21 +319,24 @@ pub(crate) unsafe fn try_unpack_4way_i64(
     }
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     if max_ebits > 0 && has_bmi2() {
+        // Flipping the bounds once keeps the XOR out of the per-row loop. A block has thousands
+        // of rows, so the copy is cheap.
+        let flipped = DecodeLuts {
+            lo: luts.lo.map(|lower| lower ^ 1 << 63),
+            eb: luts.eb,
+            mask: luts.mask,
+        };
         // SAFETY: BMI2 was checked and the caller upholds the block bounds.
         unsafe {
             bmi2::unpack(
                 syms,
                 lane_byte_offs,
                 raw_bits,
-                luts,
+                &flipped,
                 max_ebits,
                 dst,
                 |base, extra| base.wrapping_add(extra).cast_signed(),
             );
-        }
-        // Flipping in a separate pass keeps the XOR off each row's dependency chain.
-        for value in dst.iter_mut() {
-            *value ^= i64::MIN;
         }
         return true;
     }
