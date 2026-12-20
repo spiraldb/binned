@@ -3,10 +3,11 @@
 
 //! ISA-specific SIMD kernels for 4-way interleaved packing and unpacking.
 //!
-//! On x86-64, BMI2 extracts integer remainders and wide unshifted float
-//! remainders. AVX2 and AVX-512 also vectorize the float conversion when
-//! each remainder fits in a single unaligned word. Zero-width dictionaries
-//! of at most eight (AVX2) or sixteen (AVX-512F) entries use permutations.
+//! On x86-64, AVX-512 with VBMI2 unpacks integer remainders of up to 57 bits,
+//! and BMI2 extracts the rest and wide unshifted float remainders. AVX2 and
+//! AVX-512 also vectorize the float conversion when each remainder fits in a
+//! single unaligned word. Zero-width dictionaries of at most eight (AVX2) or
+//! sixteen (AVX-512F) entries use permutations.
 
 use crate::pack::DecodeLuts;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -23,6 +24,8 @@ mod arm_encode;
 mod avx2;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 mod avx512;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+mod avx512_vbmi;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 mod bmi2;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -64,6 +67,95 @@ fn has_avx2() -> bool {
     {
         false
     }
+}
+
+/// AVX-512 F, BW, VBMI and VBMI2 with BMI2, for the integer unpackers.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline]
+fn has_avx512_vbmi2() -> bool {
+    #[cfg(feature = "std")]
+    {
+        std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512vbmi")
+            && std::arch::is_x86_feature_detected!("avx512vbmi2")
+            && std::arch::is_x86_feature_detected!("bmi2")
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        cfg!(all(
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512vbmi",
+            target_feature = "avx512vbmi2",
+            target_feature = "bmi2"
+        ))
+    }
+}
+
+/// The part of a block's bin table that its IDs can reach.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TableShape {
+    /// One more than the block's largest ID.
+    pub(crate) bins: usize,
+    /// Whether those entries match the implicit Pow2 table, so they can be computed.
+    pub(crate) pow2: bool,
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+impl TableShape {
+    /// Vector kernels look entries up by the low bits of an ID, so they size their tables by
+    /// the IDs present, not by the table.
+    #[inline]
+    pub(crate) fn of(syms: &[u8], luts: &DecodeLuts) -> Self {
+        let bins = usize::from(syms.iter().fold(0, |a, &b| a.max(b))) + 1;
+        let pow2 = bins <= crate::POW2_LOWERS.len()
+            && luts.lo[..bins] == crate::POW2_LOWERS[..bins]
+            && luts.eb[..bins] == crate::POW2_EBITS[..bins];
+        Self { bins, pow2 }
+    }
+}
+
+/// One block's packed IDs and remainders, as the `unpack_block_4way_*` functions take them.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[derive(Clone, Copy)]
+struct PackedBlock<'a> {
+    syms: &'a [u8],
+    lane_byte_offs: [usize; 4],
+    raw_bits: &'a [u8],
+    max_ebits: u8,
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+impl PackedBlock<'_> {
+    /// Whether a vector kernel for widths of at most `max_bits` should take the block: it has a
+    /// chunk to pay off, and every lane's first window fits. Blocks whose lanes are empty or
+    /// nearly so sit at the end of `raw_bits`, and the scalar reader is faster for them.
+    #[inline]
+    fn suits_vector(&self, max_bits: u8) -> bool {
+        (1..=max_bits).contains(&self.max_ebits)
+            && self.syms.len() >= avx512_vbmi::CHUNK
+            && self
+                .lane_byte_offs
+                .iter()
+                .all(|&o| o + avx512_vbmi::WINDOW <= self.raw_bits.len())
+    }
+}
+
+/// A vector unpacker into `T` for one instruction set. Each kernel checks the CPU and the block
+/// itself, so the dispatchers try them in order.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+trait Kernel<T> {
+    /// Unpacks `block` if the CPU supports the kernel and the kernel takes the block. Returns
+    /// the rows its vector loop decoded, the BMI2 reader having decoded the rest, or `None`,
+    /// writing nothing.
+    ///
+    /// # Safety
+    ///
+    /// Same preconditions as [`crate::pack::unpack_block_4way_u64`].
+    unsafe fn try_unpack(block: PackedBlock<'_>, luts: &DecodeLuts, dst: &mut [T])
+    -> Option<usize>;
 }
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -165,7 +257,20 @@ pub(crate) unsafe fn try_unpack_4way_u64(
         };
     }
     #[cfg(all(target_arch = "x86_64", not(miri)))]
-    if has_bmi2() {
+    {
+        let block = PackedBlock {
+            syms,
+            lane_byte_offs,
+            raw_bits,
+            max_ebits,
+        };
+        // SAFETY: The caller upholds the block bounds.
+        if unsafe { avx512_vbmi::Avx512Vbmi2::try_unpack(block, luts, dst) }.is_some() {
+            return true;
+        }
+    }
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if max_ebits > 0 && has_bmi2() {
         // SAFETY: BMI2 was checked and the caller upholds the block bounds.
         unsafe {
             bmi2::unpack(
@@ -222,7 +327,20 @@ pub(crate) unsafe fn try_unpack_4way_i64(
         };
     }
     #[cfg(all(target_arch = "x86_64", not(miri)))]
-    if has_bmi2() {
+    {
+        let block = PackedBlock {
+            syms,
+            lane_byte_offs,
+            raw_bits,
+            max_ebits,
+        };
+        // SAFETY: The caller upholds the block bounds.
+        if unsafe { avx512_vbmi::Avx512Vbmi2::try_unpack(block, luts, dst) }.is_some() {
+            return true;
+        }
+    }
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if max_ebits > 0 && has_bmi2() {
         // SAFETY: BMI2 was checked and the caller upholds the block bounds.
         unsafe {
             bmi2::unpack(
@@ -342,6 +460,9 @@ pub(crate) unsafe fn try_unpack_4way_f64(
         false
     }
 }
+
+#[cfg(test)]
+mod unpack_tests;
 
 #[cfg(test)]
 mod tests {

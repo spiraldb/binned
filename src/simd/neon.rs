@@ -92,6 +92,9 @@ struct StoreIdentity;
 
 impl QuadStore for StoreIdentity {
     const FLOAT: bool = false;
+    // Integer blocks measured 10-17% slower through the gather than through the
+    // mixed-width loop on Graviton.
+    const GATHER: bool = false;
     #[inline(always)]
     unsafe fn store_quad(&self, dst: *mut u64, u0: u64, u1: u64, u2: u64, u3: u64) {
         // SAFETY: Caller guarantees `dst` has >= 4 writable elements.
