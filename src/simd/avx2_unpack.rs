@@ -16,7 +16,6 @@
 
 use core::arch::asm;
 use core::arch::x86_64::__m256i;
-use core::arch::x86_64::_bzhi_u64;
 use core::arch::x86_64::_mm_loadu_si128;
 use core::arch::x86_64::_mm256_add_epi8;
 use core::arch::x86_64::_mm256_add_epi32;
@@ -49,8 +48,8 @@ use core::arch::x86_64::_mm256_unpacklo_epi64;
 use core::arch::x86_64::_mm256_xor_si256;
 
 use super::TableShape;
+use super::bmi2;
 use crate::pack::DecodeLuts;
-use crate::pack::decode::unpack_fixed;
 
 /// Rows per step.
 const STEP: usize = 16;
@@ -71,6 +70,13 @@ const L8: u8 = 2;
 #[inline]
 pub(super) fn supports(shape: TableShape) -> bool {
     shape.bins <= 8 || (shape.pow2 && shape.bins <= 58)
+}
+
+/// A quick filter before [`TableShape::of`] scans the IDs: tables with an empty 9th entry
+/// usually have at most 8 bins, and Pow2 tables start `0, 1, 2, 4`.
+#[inline]
+pub(super) fn may_support(luts: &DecodeLuts) -> bool {
+    (luts.lo[8] == 0 && luts.eb[8] == 0) || luts.lo[1..4] == crate::POW2_LOWERS[1..4]
 }
 
 /// Stops LLVM from merging shuffles across this point.
@@ -388,18 +394,8 @@ unsafe fn unpack_u64_with<const SIGNED: bool, const W: u8, const L: u8>(
         _mm256_storeu_si256(a.as_mut_ptr().cast(), at_done);
         _mm256_storeu_si256(b.as_mut_ptr().cast(), bit_done);
     }
-    let mut cursors: [usize; 4] = core::array::from_fn(|l| a[l] as usize * 8 + b[l] as usize);
-    let s = if SIGNED { 1 << 63 } else { 0 };
+    let cursors: [usize; 4] = core::array::from_fn(|l| a[l] as usize * 8 + b[l] as usize);
     // SAFETY: `i` is a multiple of 4, the cursors address row `i`, and the caller guarantees
     // the 16 bytes of padding.
-    unsafe {
-        unpack_fixed::<false, _>(
-            &syms[i..],
-            &mut cursors,
-            raw_bits,
-            &luts.eb,
-            &mut dst[i..],
-            |k, word| (luts.lo[k] ^ s).wrapping_add(_bzhi_u64(word, u32::from(luts.eb[k]))),
-        );
-    }
+    unsafe { bmi2::unpack_rest::<SIGNED>(&syms[i..], cursors, raw_bits, luts, &mut dst[i..]) };
 }

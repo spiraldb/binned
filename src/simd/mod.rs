@@ -143,6 +143,14 @@ impl TableShape {
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 const MIN_VECTOR_ROWS: usize = 64;
 
+/// Whether the first chunk's 32-byte windows can fit. Blocks whose lanes are empty or nearly
+/// so sit at the end of `raw_bits`, and the scalar reader is faster for them.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline]
+fn has_window_room(lane_byte_offs: [usize; 4], raw_bits: &[u8]) -> bool {
+    lane_byte_offs.into_iter().max().unwrap_or(0) + 32 <= raw_bits.len()
+}
+
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
 fn has_bmi2() -> bool {
@@ -236,7 +244,10 @@ unsafe fn try_vector_u64<const SIGNED: bool>(
     max_ebits: u8,
     dst: &mut [u64],
 ) -> bool {
-    if !(1..=MAX_SINGLE_WORD_BITS).contains(&max_ebits) || syms.len() < MIN_VECTOR_ROWS {
+    if !(1..=MAX_SINGLE_WORD_BITS).contains(&max_ebits)
+        || syms.len() < MIN_VECTOR_ROWS
+        || !has_window_room(lane_byte_offs, raw_bits)
+    {
         return false;
     }
     if has_avx512_vbmi2() {
@@ -248,8 +259,9 @@ unsafe fn try_vector_u64<const SIGNED: bool>(
         }
         return true;
     }
-    // The AVX2 kernel keeps byte addresses in 32-bit lanes.
-    if raw_bits.len() < 1 << 31 && has_avx2() && has_bmi2() {
+    // The AVX2 kernel keeps byte addresses in 32-bit lanes. It takes small and Pow2 tables, so
+    // skip the scan of the IDs when the table is clearly neither.
+    if raw_bits.len() < 1 << 31 && avx2_unpack::may_support(luts) && has_avx2() && has_bmi2() {
         let shape = TableShape::of(syms, luts);
         if avx2_unpack::supports(shape) {
             // SAFETY: As above, and the kernel takes this table.
