@@ -328,8 +328,12 @@ pub(crate) unsafe fn try_unpack_4way_i64(
                 luts,
                 max_ebits,
                 dst,
-                |base, extra| (base ^ (1u64 << 63)).wrapping_add(extra) as i64,
+                |base, extra| base.wrapping_add(extra).cast_signed(),
             );
+        }
+        // Flipping in a separate pass keeps the XOR off each row's dependency chain.
+        for value in dst.iter_mut() {
+            *value ^= i64::MIN;
         }
         return true;
     }
