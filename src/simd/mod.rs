@@ -3,9 +3,10 @@
 
 //! ISA-specific SIMD kernels for 4-way interleaved packing and unpacking.
 //!
-//! On x86-64, BMI2 extracts integer remainders and wide unshifted float
-//! remainders. AVX2 and AVX-512 also vectorize the float conversion when
-//! each remainder fits in a single unaligned word.
+//! On x86-64, AVX-512 with VBMI2 unpacks integer remainders of up to 57 bits,
+//! and BMI2 extracts the rest and wide unshifted float remainders. AVX2 and
+//! AVX-512 also vectorize the float conversion when each remainder fits in a
+//! single unaligned word.
 
 use crate::pack::DecodeLuts;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -22,6 +23,8 @@ mod arm_encode;
 mod avx2;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 mod avx512;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+mod avx512_vbmi;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 mod bmi2;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
@@ -62,6 +65,80 @@ fn has_avx2() -> bool {
         false
     }
 }
+
+/// AVX-512 F, BW, VBMI and VBMI2 with BMI2, for the integer unpackers.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline]
+fn has_avx512_vbmi2() -> bool {
+    #[cfg(all(
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vbmi",
+        target_feature = "avx512vbmi2",
+        target_feature = "bmi2"
+    ))]
+    {
+        true
+    }
+    #[cfg(all(
+        not(all(
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512vbmi",
+            target_feature = "avx512vbmi2",
+            target_feature = "bmi2"
+        )),
+        feature = "std"
+    ))]
+    {
+        std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512vbmi")
+            && std::arch::is_x86_feature_detected!("avx512vbmi2")
+            && std::arch::is_x86_feature_detected!("bmi2")
+    }
+    #[cfg(all(
+        not(all(
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512vbmi",
+            target_feature = "avx512vbmi2",
+            target_feature = "bmi2"
+        )),
+        not(feature = "std")
+    ))]
+    {
+        false
+    }
+}
+
+/// The part of a block's bin table that its IDs can reach.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TableShape {
+    /// One more than the block's largest ID.
+    pub(crate) bins: usize,
+    /// Whether those entries match the implicit Pow2 table, so they can be computed.
+    pub(crate) pow2: bool,
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+impl TableShape {
+    /// Vector kernels look entries up by the low bits of an ID, so they size their tables by
+    /// the IDs present, not by the table.
+    #[inline]
+    pub(crate) fn of(syms: &[u8], luts: &DecodeLuts) -> Self {
+        let bins = usize::from(syms.iter().fold(0, |a, &b| a.max(b))) + 1;
+        let pow2 = bins <= crate::POW2_LOWERS.len()
+            && luts.lo[..bins] == crate::POW2_LOWERS[..bins]
+            && luts.eb[..bins] == crate::POW2_EBITS[..bins];
+        Self { bins, pow2 }
+    }
+}
+
+/// The 64-row chunks of the vector unpackers need at least one chunk to pay off.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+const MIN_VECTOR_ROWS: usize = 64;
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
@@ -155,6 +232,19 @@ pub(crate) unsafe fn try_unpack_4way_u64(
     dst: &mut [u64],
 ) -> bool {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if (1..=MAX_SINGLE_WORD_BITS).contains(&max_ebits)
+        && syms.len() >= MIN_VECTOR_ROWS
+        && has_avx512_vbmi2()
+    {
+        let shape = TableShape::of(syms, luts);
+        // SAFETY: The CPU features were checked, every width is at most `max_ebits`, and the
+        // caller upholds the block bounds.
+        unsafe {
+            avx512_vbmi::unpack_u64::<false>(syms, lane_byte_offs, raw_bits, luts, shape, dst);
+        }
+        return true;
+    }
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
     if max_ebits > 0 && has_bmi2() {
         // SAFETY: BMI2 was checked and the caller upholds the block bounds.
         unsafe {
@@ -199,6 +289,20 @@ pub(crate) unsafe fn try_unpack_4way_i64(
     max_ebits: u8,
     dst: &mut [i64],
 ) -> bool {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if (1..=MAX_SINGLE_WORD_BITS).contains(&max_ebits)
+        && syms.len() >= MIN_VECTOR_ROWS
+        && has_avx512_vbmi2()
+    {
+        let shape = TableShape::of(syms, luts);
+        // SAFETY: `i64` and `u64` have the same layout.
+        let dst = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), dst.len()) };
+        // SAFETY: As for `try_unpack_4way_u64`.
+        unsafe {
+            avx512_vbmi::unpack_u64::<true>(syms, lane_byte_offs, raw_bits, luts, shape, dst);
+        }
+        return true;
+    }
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     if max_ebits > 0 && has_bmi2() {
         // SAFETY: BMI2 was checked and the caller upholds the block bounds.
@@ -308,7 +412,10 @@ pub(crate) unsafe fn try_unpack_4way_f64(
 }
 
 #[cfg(test)]
-mod tests {
+mod tests;
+
+#[cfg(test)]
+mod pack_tests {
     use super::try_pack_pow2;
 
     #[test]

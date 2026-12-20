@@ -26,7 +26,8 @@ build() {
     if [[ "$side" == base ]]; then cd "$RUNNER_TEMP/base"; fi
     for target in "${targets[@]}"; do
         case "$target" in
-            x86_v4) export RUSTFLAGS="-C target-cpu=x86-64-v4" ;;
+            # The AVX-512 unpackers also need VBMI and VBMI2 (Ice Lake and Zen 4 onward).
+            x86_v4) export RUSTFLAGS="-C target-cpu=x86-64-v4 -C target-feature=+avx512vbmi,+avx512vbmi2" ;;
             x86_v3) export RUSTFLAGS="-C target-cpu=x86-64-v3" ;;
             NEON) export RUSTFLAGS="-C target-feature=+neon,-sve" ;;
             SVE) export RUSTFLAGS="-C target-feature=+sve" ;;
