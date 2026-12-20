@@ -73,26 +73,7 @@ fn has_avx2() -> bool {
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
 fn has_avx512_vbmi2() -> bool {
-    #[cfg(all(
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        target_feature = "avx512vbmi",
-        target_feature = "avx512vbmi2",
-        target_feature = "bmi2"
-    ))]
-    {
-        true
-    }
-    #[cfg(all(
-        not(all(
-            target_feature = "avx512f",
-            target_feature = "avx512bw",
-            target_feature = "avx512vbmi",
-            target_feature = "avx512vbmi2",
-            target_feature = "bmi2"
-        )),
-        feature = "std"
-    ))]
+    #[cfg(feature = "std")]
     {
         std::arch::is_x86_feature_detected!("avx512f")
             && std::arch::is_x86_feature_detected!("avx512bw")
@@ -100,18 +81,15 @@ fn has_avx512_vbmi2() -> bool {
             && std::arch::is_x86_feature_detected!("avx512vbmi2")
             && std::arch::is_x86_feature_detected!("bmi2")
     }
-    #[cfg(all(
-        not(all(
+    #[cfg(not(feature = "std"))]
+    {
+        cfg!(all(
             target_feature = "avx512f",
             target_feature = "avx512bw",
             target_feature = "avx512vbmi",
             target_feature = "avx512vbmi2",
             target_feature = "bmi2"
-        )),
-        not(feature = "std")
-    ))]
-    {
-        false
+        ))
     }
 }
 
@@ -139,16 +117,47 @@ impl TableShape {
     }
 }
 
-/// The 64-row chunks of the vector unpackers need at least one chunk to pay off.
+/// The vector unpackers need at least one chunk to pay off.
 #[cfg(all(target_arch = "x86_64", not(miri)))]
-const MIN_VECTOR_ROWS: usize = 64;
+const MIN_VECTOR_ROWS: usize = avx512_vbmi::CHUNK;
 
-/// Whether the first chunk's 32-byte windows can fit. Blocks whose lanes are empty or nearly
-/// so sit at the end of `raw_bits`, and the scalar reader is faster for them.
+/// Whether every lane's first window fits. Blocks whose lanes are empty or nearly so sit at the
+/// end of `raw_bits`, and the scalar reader is faster for them.
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
 fn has_window_room(lane_byte_offs: [usize; 4], raw_bits: &[u8]) -> bool {
-    lane_byte_offs.into_iter().max().unwrap_or(0) + 32 <= raw_bits.len()
+    lane_byte_offs
+        .iter()
+        .all(|&o| o + avx512_vbmi::WINDOW <= raw_bits.len())
+}
+
+/// Unpacks `u64` values, or `i64` bit patterns when `SIGNED`, with AVX-512 when the CPU and the
+/// block allow it. Returns `true` if handled.
+///
+/// # Safety
+///
+/// Same preconditions as [`crate::pack::unpack_block_4way_u64`].
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline]
+unsafe fn try_vector_u64<const SIGNED: bool>(
+    syms: &[u8],
+    lane_byte_offs: [usize; 4],
+    raw_bits: &[u8],
+    luts: &DecodeLuts,
+    max_ebits: u8,
+    dst: &mut [u64],
+) -> bool {
+    if !(1..=MAX_SINGLE_WORD_BITS).contains(&max_ebits)
+        || syms.len() < MIN_VECTOR_ROWS
+        || !has_window_room(lane_byte_offs, raw_bits)
+        || !has_avx512_vbmi2()
+    {
+        return false;
+    }
+    // SAFETY: The CPU features were checked, every width is at most `max_ebits`, and the caller
+    // upholds the block bounds.
+    unsafe { avx512_vbmi::unpack_u64::<SIGNED>(syms, lane_byte_offs, raw_bits, luts, dst) };
+    true
 }
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -457,10 +466,10 @@ pub(crate) unsafe fn try_unpack_4way_f64(
 }
 
 #[cfg(test)]
-mod tests;
+mod unpack_tests;
 
 #[cfg(test)]
-mod pack_tests {
+mod tests {
     use super::try_pack_pow2;
 
     #[test]
