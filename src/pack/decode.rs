@@ -456,14 +456,20 @@ mod tests {
                     let mut u = vec![0; block.len()];
                     let mut s = vec![0; block.len()];
                     let mut f = vec![0.0; block.len()];
+                    let mut narrow = vec![0u32; block.len()];
+                    let mut short = vec![0u16; block.len()];
                     // SAFETY: The encoder supplied offsets, IDs, and 16 bytes of slack.
                     unsafe {
+                        unpack_block_4way_u32(syms, starts, &raw, &luts, width, &mut narrow);
+                        unpack_block_4way_u16(syms, starts, &raw, &luts, width, &mut short);
                         unpack_block_4way_u64(syms, starts, &raw, &luts, width, &mut u);
                         unpack_block_4way_i64(syms, starts, &raw, &luts, width, &mut s);
                         unpack_block_4way_f64(syms, starts, &raw, &luts, width, 0, &mut f);
                     }
                     assert_eq!(u, block);
                     for (i, &v) in block.iter().enumerate() {
+                        assert_eq!(narrow[i], v as u32);
+                        assert_eq!(short[i], v as u16);
                         assert_eq!(s[i], (v ^ (1u64 << 63)) as i64);
                         assert_eq!(f[i].to_bits(), ordered_to_f64_tz0(v).to_bits());
                     }

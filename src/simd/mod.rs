@@ -3,9 +3,10 @@
 
 //! ISA-specific SIMD kernels for 4-way interleaved packing and unpacking.
 //!
-//! On x86-64, AVX-512 with VBMI2 unpacks integer remainders of up to 57 bits,
-//! AVX2 does so for Pow2 tables and up to 8 bins, and BMI2 extracts the rest
-//! and wide unshifted float remainders. AVX2 and
+//! On x86-64, AVX-512 with VBMI2 unpacks `u64` and `i64` remainders of up to
+//! 57 bits, AVX2 does so for Pow2 tables and up to 8 bins, and BMI2 extracts
+//! the rest, the `u32` and `u16` outputs, and wide unshifted float remainders.
+//! On aarch64, NEON decodes `u32` and `u16` blocks into a `u64` buffer first. AVX2 and
 //! AVX-512 also vectorize the float conversion when each remainder fits in a
 //! single unaligned word.
 
@@ -354,8 +355,31 @@ pub(crate) unsafe fn try_unpack_4way_u32(
         }
         return true;
     }
-    let _ = (syms, lane_byte_offs, raw_bits, luts, max_ebits, dst);
-    false
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        // The NEON reader into a scratch buffer beats the portable one.
+        let mut wide = alloc::vec![0u64; dst.len()];
+        // SAFETY: Target has NEON and caller upholds unpack preconditions.
+        unsafe {
+            neon::unpack_block_4way_u64_neon(
+                syms,
+                lane_byte_offs,
+                raw_bits,
+                luts,
+                max_ebits,
+                &mut wide,
+            );
+        }
+        for (out, value) in dst.iter_mut().zip(wide) {
+            *out = value as u32;
+        }
+        return true;
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = (syms, lane_byte_offs, raw_bits, luts, max_ebits, dst);
+        false
+    }
 }
 
 /// Dispatches to an ISA-specific 4-way `u16` unpacker if available. Returns `true` if handled.
@@ -388,8 +412,31 @@ pub(crate) unsafe fn try_unpack_4way_u16(
         }
         return true;
     }
-    let _ = (syms, lane_byte_offs, raw_bits, luts, max_ebits, dst);
-    false
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        // The NEON reader into a scratch buffer beats the portable one.
+        let mut wide = alloc::vec![0u64; dst.len()];
+        // SAFETY: Target has NEON and caller upholds unpack preconditions.
+        unsafe {
+            neon::unpack_block_4way_u64_neon(
+                syms,
+                lane_byte_offs,
+                raw_bits,
+                luts,
+                max_ebits,
+                &mut wide,
+            );
+        }
+        for (out, value) in dst.iter_mut().zip(wide) {
+            *out = value as u16;
+        }
+        return true;
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = (syms, lane_byte_offs, raw_bits, luts, max_ebits, dst);
+        false
+    }
 }
 
 /// Dispatches to an ISA-specific SIMD 4-way `i64` unpacker if available. Returns `true` if handled.

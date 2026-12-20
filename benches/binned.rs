@@ -160,7 +160,7 @@ fn u32_pow2_decode(bencher: Bencher) {
     let luts = DecodeLuts::from_slices(&POW2_LOWERS, &POW2_EBITS);
     let mut out = vec![0u32; input.len()];
     bencher
-        .counter(divan::counter::BytesCount::new(input.len() * 4))
+        .counter(divan::counter::ItemsCount::new(input.len()))
         .bench_local(|| {
             for (b, (syms, dst)) in enc
                 .bin_ids
@@ -185,7 +185,7 @@ fn u16_learned_decode(bencher: Bencher) {
     let luts = DecodeLuts::from_slices(&enc.lowers, &enc.ebits);
     let mut out = vec![0u16; input.len()];
     bencher
-        .counter(divan::counter::BytesCount::new(input.len() * 2))
+        .counter(divan::counter::ItemsCount::new(input.len()))
         .bench_local(|| {
             for (b, (syms, dst)) in enc
                 .bin_ids
