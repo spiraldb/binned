@@ -61,6 +61,7 @@ use core::arch::x86_64::_mm512_unpacklo_epi32;
 use core::arch::x86_64::_mm512_xor_si512;
 
 use super::TableShape;
+use super::Unpack;
 use super::bmi2;
 use crate::pack::DecodeLuts;
 
@@ -299,9 +300,6 @@ fn cursor_bits(v: __m512i) -> [usize; 4] {
     unsafe { _mm512_store_si512(q.0.as_mut_ptr().cast(), v) };
     core::array::from_fn(|lane| q.0[2 * lane] as usize)
 }
-
-/// One kernel specialisation, picked per block.
-type Unpack<T> = unsafe fn(&[u8], [usize; 4], &[u8], &DecodeLuts, &mut [T]);
 
 /// Unpacks a block into `u64` values, or into `i64` bit patterns when `SIGNED`.
 ///

@@ -5,9 +5,8 @@
 //!
 //! On x86-64, AVX-512 with VBMI2 unpacks integer remainders of up to 57 bits,
 //! AVX2 does so for Pow2 tables and up to 8 bins, and BMI2 extracts the rest
-//! and wide unshifted float remainders. AVX2 and
-//! AVX-512 also vectorize the float conversion when each remainder fits in a
-//! single unaligned word.
+//! and wide unshifted float remainders. AVX2 and AVX-512 also vectorize the
+//! float conversion when each remainder fits in a single unaligned word.
 
 use crate::pack::DecodeLuts;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -117,6 +116,10 @@ impl TableShape {
     }
 }
 
+/// One specialisation of a vector unpacker, picked per block.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+type Unpack<T> = unsafe fn(&[u8], [usize; 4], &[u8], &DecodeLuts, &mut [T]);
+
 /// The vector unpackers need at least one chunk to pay off.
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 const MIN_VECTOR_ROWS: usize = avx512_vbmi::CHUNK;
@@ -159,19 +162,10 @@ unsafe fn try_vector_u64<const SIGNED: bool>(
         unsafe { avx512_vbmi::unpack_u64::<SIGNED>(syms, lane_byte_offs, raw_bits, luts, dst) };
         return true;
     }
-    // The AVX2 kernel keeps byte addresses in 32-bit lanes. It takes small and Pow2 tables, so
-    // skip the scan of the IDs when the table is clearly neither.
-    if raw_bits.len() < 1 << 31 && avx2_unpack::may_support(luts) && has_avx2() && has_bmi2() {
-        let shape = TableShape::of(syms, luts);
-        if avx2_unpack::supports(shape) {
-            // SAFETY: As above, and the kernel takes this table.
-            unsafe {
-                avx2_unpack::unpack_u64::<SIGNED>(syms, lane_byte_offs, raw_bits, luts, shape, dst);
-            }
-            return true;
-        }
-    }
-    false
+    // SAFETY: As above.
+    has_avx2()
+        && has_bmi2()
+        && unsafe { avx2_unpack::unpack_u64::<SIGNED>(syms, lane_byte_offs, raw_bits, luts, dst) }
 }
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]

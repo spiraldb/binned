@@ -3,16 +3,9 @@
 
 //! AVX2 (with BMI2) 4-way unpackers for small and Pow2 tables.
 //!
-//! A step is 16 rows, four per lane. As in the AVX-512 kernel, the bin IDs are reordered lane by
-//! lane and a byte-wise running total of their widths gives each row's bit offset. Each lane
-//! then needs two 16-byte windows per step, one for each pair of its rows (`2 * 57 + 7` bits
-//! fit). A register holds lane `g` in its low half and lane `g + 2` in its high half, so the
-//! rows come out in order with one `vpunpck{l,h}qdq`.
-//!
-//! A field is left-justified and shifted back down, which needs no mask. A Pow2 bound is the
-//! leading one just above the field, which the left shift makes room for. Lower bounds come from
-//! registers, so the kernel takes at most 8 bins, or Pow2 tables up to bin 57; larger tables
-//! need a gather, which costs more than the BMI2 reader.
+//! A 16-row step reads two 16-byte windows per lane, one per pair of rows, with `vpshufb`. Each
+//! field is left-justified and shifted back down, so it needs no mask, and a Pow2 bound is the
+//! leading one just above it. Bounds come from registers: at most 8 bins, or Pow2 up to bin 57.
 
 use core::arch::asm;
 use core::arch::x86_64::__m256i;
@@ -48,6 +41,7 @@ use core::arch::x86_64::_mm256_unpacklo_epi64;
 use core::arch::x86_64::_mm256_xor_si256;
 
 use super::TableShape;
+use super::Unpack;
 use super::bmi2;
 use crate::pack::DecodeLuts;
 
@@ -56,10 +50,8 @@ const STEP: usize = 16;
 /// Bytes of each window.
 const WINDOW: usize = 16;
 
-/// Widths from a 16-entry table, or computed for Pow2.
-const W16: u8 = 0;
-const WPOW2: u8 = 1;
-/// Lower bounds from one register (`<= 4` bins), computed for Pow2, or two registers (`<= 8`).
+/// Widths and lower bounds from one register (`<= 4` bins), computed for Pow2, or two registers
+/// (`<= 8`).
 const L4: u8 = 0;
 const LPOW2: u8 = 1;
 const L8: u8 = 2;
@@ -72,10 +64,10 @@ pub(super) fn supports(shape: TableShape) -> bool {
     shape.bins <= 8 || (shape.pow2 && shape.bins <= 58)
 }
 
-/// A quick filter before [`TableShape::of`] scans the IDs: tables with an empty 9th entry
-/// usually have at most 8 bins, and Pow2 tables start `0, 1, 2, 4`.
+/// A quick filter before the scan of the IDs: tables with an empty 9th entry usually have at
+/// most 8 bins, and Pow2 tables start `0, 1, 2, 4`.
 #[inline]
-pub(super) fn may_support(luts: &DecodeLuts) -> bool {
+fn may_support(luts: &DecodeLuts) -> bool {
     (luts.lo[8] == 0 && luts.eb[8] == 0) || luts.lo[1..4] == crate::POW2_LOWERS[1..4]
 }
 
@@ -162,7 +154,7 @@ struct Addresses([u32; 16]);
 #[derive(Clone, Copy)]
 struct Front {
     /// The step's IDs in row order, in both halves.
-    ids: __m256i,
+    row_order: __m256i,
     /// Byte offset of each row in its window.
     bytes: __m256i,
     /// Left shift that puts the top of each field at bit 63.
@@ -171,46 +163,51 @@ struct Front {
     right: __m256i,
 }
 
-/// Unpacks a block into `u64` values, or into `i64` bit patterns when `SIGNED`.
+/// Unpacks a block into `u64` values, or into `i64` bit patterns when `SIGNED`, if the kernel
+/// takes its table. Returns `true` if handled.
 ///
 /// # Safety
 ///
-/// The CPU supports AVX2 and BMI2, and [`supports`] accepts `shape`. `dst.len() == syms.len()`,
-/// every ID's width is at most 57 bits, `raw_bits` is shorter than 2 GiB, and the lanes start at
-/// `lane_byte_offs` in `raw_bits` and are followed by 16 bytes of padding.
+/// The CPU supports AVX2 and BMI2. `dst.len() == syms.len()`, every ID's width is at most 57
+/// bits, and the lanes start at `lane_byte_offs` in `raw_bits` and are followed by 16 bytes of
+/// padding.
 #[target_feature(enable = "avx2,bmi2")]
 pub(super) unsafe fn unpack_u64<const SIGNED: bool>(
     syms: &[u8],
     lane_byte_offs: [usize; 4],
     raw_bits: &[u8],
     luts: &DecodeLuts,
-    shape: TableShape,
     dst: &mut [u64],
-) {
+) -> bool {
+    // Byte addresses live in 32-bit lanes.
+    if raw_bits.len() >= 1 << 31 || !may_support(luts) {
+        return false;
+    }
+    let shape = TableShape::of(syms, luts);
+    if !supports(shape) {
+        return false;
+    }
+    let unpack: Unpack<u64> = match (shape.pow2, shape.bins) {
+        (true, _) => unpack_u64_with::<SIGNED, LPOW2>,
+        (_, ..=4) => unpack_u64_with::<SIGNED, L4>,
+        _ => unpack_u64_with::<SIGNED, L8>,
+    };
     // SAFETY: The caller upholds the block requirements, and `supports` limits the IDs to what
     // each arm's tables cover.
-    unsafe {
-        match (shape.pow2, shape.bins) {
-            (true, _) => {
-                unpack_u64_with::<SIGNED, WPOW2, LPOW2>(syms, lane_byte_offs, raw_bits, luts, dst);
-            }
-            (_, ..=4) => {
-                unpack_u64_with::<SIGNED, W16, L4>(syms, lane_byte_offs, raw_bits, luts, dst);
-            }
-            _ => unpack_u64_with::<SIGNED, W16, L8>(syms, lane_byte_offs, raw_bits, luts, dst),
-        }
-    }
+    unsafe { unpack(syms, lane_byte_offs, raw_bits, luts, dst) };
+    true
 }
 
 /// # Safety
 ///
-/// As for [`unpack_u64`], and every ID is below the table size that `W` and `L` cover.
+/// As for [`unpack_u64`], `raw_bits` is shorter than 2 GiB, and every ID is below the table
+/// size that `L` covers.
 #[target_feature(enable = "avx2,bmi2")]
 #[expect(
     clippy::many_single_char_names,
     reason = "the names follow the layout notes at the top of the module"
 )]
-unsafe fn unpack_u64_with<const SIGNED: bool, const W: u8, const L: u8>(
+unsafe fn unpack_u64_with<const SIGNED: bool, const L: u8>(
     syms: &[u8],
     lane_byte_offs: [usize; 4],
     raw_bits: &[u8],
@@ -226,13 +223,9 @@ unsafe fn unpack_u64_with<const SIGNED: bool, const W: u8, const L: u8>(
     // Low dwords of the first 8 bounds, then their high dwords. With 4 bins, one register
     // holds both halves of all of them.
     let mut halves = [0u32; 16];
-    for k in 0..8 {
-        let (low, high) = (luts.lo[k] as u32, (luts.lo[k] >> 32) as u32);
-        if L == L8 {
-            (halves[k], halves[8 + k]) = (low, high);
-        } else if k < 4 {
-            (halves[k], halves[4 + k]) = (low, high);
-        }
+    let m = if L == L8 { 8 } else { 4 };
+    for k in 0..m {
+        (halves[k], halves[m + k]) = (luts.lo[k] as u32, (luts.lo[k] >> 32) as u32);
     }
     // SAFETY: `halves` has 16 dwords.
     let (lo0, lo1) = unsafe {
@@ -258,11 +251,8 @@ unsafe fn unpack_u64_with<const SIGNED: bool, const W: u8, const L: u8>(
     let sign = _mm256_set1_epi64x(if SIGNED { i64::MIN } else { 0 });
 
     // Lane cursors as byte addresses and bit offsets, repeated in both halves.
-    let byte_at = lane_byte_offs.map(|o| o as i32);
-    let mut at = _mm256_setr_epi32(
-        byte_at[0], byte_at[1], byte_at[2], byte_at[3], byte_at[0], byte_at[1], byte_at[2],
-        byte_at[3],
-    );
+    let [a, b, c, d] = lane_byte_offs.map(|o| o as i32);
+    let mut at = _mm256_setr_epi32(a, b, c, d, a, b, c, d);
     let mut bit = _mm256_set1_epi32(0);
     let mut addresses = Addresses([0; 16]);
     let slots = addresses.0.as_mut_ptr();
@@ -274,7 +264,7 @@ unsafe fn unpack_u64_with<const SIGNED: bool, const W: u8, const L: u8>(
         let row_order = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(ids.add(i).cast())) };
         let row_order = opaque(row_order);
         let lanes = opaque(_mm256_shuffle_epi8(row_order, lane_order));
-        let w = if W == WPOW2 {
+        let w = if L == LPOW2 {
             _mm256_subs_epu8(lanes, one)
         } else {
             opaque(_mm256_shuffle_epi8(widths, lanes))
@@ -287,7 +277,8 @@ unsafe fn unpack_u64_with<const SIGNED: bool, const W: u8, const L: u8>(
             opaque(_mm256_shuffle_epi8(*bit, dword_byte0)),
             _mm256_sub_epi8(x, w),
         );
-        // The second pair's window starts at the byte of its first row.
+        // The second pair's window starts at the byte of its first row: byte 2's offset, rounded
+        // down to a byte.
         let second = _mm256_and_si256(r, _mm256_set1_epi32(0x00f8_0000));
         let window = _mm256_add_epi32(
             *at,
@@ -304,7 +295,7 @@ unsafe fn unpack_u64_with<const SIGNED: bool, const W: u8, const L: u8>(
         *at = _mm256_add_epi32(*at, _mm256_srli_epi32::<3>(moved));
         *bit = _mm256_and_si256(moved, _mm256_set1_epi32(7));
         Front {
-            ids: row_order,
+            row_order,
             bytes,
             left,
             right,
@@ -325,7 +316,7 @@ unsafe fn unpack_u64_with<const SIGNED: bool, const W: u8, const L: u8>(
                 break;
             }
             let Front {
-                ids: row_order,
+                row_order,
                 bytes,
                 left,
                 right,
