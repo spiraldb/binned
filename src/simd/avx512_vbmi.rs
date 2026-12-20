@@ -60,9 +60,12 @@ use core::arch::x86_64::_mm512_unpackhi_epi32;
 use core::arch::x86_64::_mm512_unpacklo_epi32;
 use core::arch::x86_64::_mm512_xor_si512;
 
+use super::Kernel;
+use super::PackedBlock;
 use super::TableShape;
 use super::bmi2;
 use crate::pack::DecodeLuts;
+use crate::pack::decode::MAX_SINGLE_WORD_BITS;
 
 /// Rows per chunk.
 pub(super) const CHUNK: usize = 64;
@@ -303,6 +306,33 @@ fn cursor_bits(v: __m512i) -> [usize; 4] {
 /// One kernel specialisation, picked per block. Returns the rows its vector loop decoded.
 type Unpack<T> = unsafe fn(&[u8], [usize; 4], &[u8], &DecodeLuts, &mut [T]) -> usize;
 
+/// The unpackers for AVX-512 F, BW, VBMI and VBMI2 with BMI2.
+pub(super) struct Avx512Vbmi2;
+
+impl Kernel<u64> for Avx512Vbmi2 {
+    #[inline]
+    unsafe fn try_unpack(b: PackedBlock<'_>, luts: &DecodeLuts, dst: &mut [u64]) -> Option<usize> {
+        if !b.suits_vector(MAX_SINGLE_WORD_BITS) || !super::has_avx512_vbmi2() {
+            return None;
+        }
+        // SAFETY: The CPU features and widths were checked, and the caller upholds the bounds.
+        Some(unsafe { unpack_u64::<false>(b.syms, b.lane_byte_offs, b.raw_bits, luts, dst) })
+    }
+}
+
+impl Kernel<i64> for Avx512Vbmi2 {
+    #[inline]
+    unsafe fn try_unpack(b: PackedBlock<'_>, luts: &DecodeLuts, dst: &mut [i64]) -> Option<usize> {
+        if !b.suits_vector(MAX_SINGLE_WORD_BITS) || !super::has_avx512_vbmi2() {
+            return None;
+        }
+        // SAFETY: `i64` and `u64` have the same layout.
+        let bits = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), dst.len()) };
+        // SAFETY: As for `u64`.
+        Some(unsafe { unpack_u64::<true>(b.syms, b.lane_byte_offs, b.raw_bits, luts, bits) })
+    }
+}
+
 /// Unpacks a block into `u64` values, or into `i64` bit patterns when `SIGNED`. Returns the
 /// rows the vector loop decoded; the BMI2 reader decoded the rest.
 ///
@@ -312,7 +342,7 @@ type Unpack<T> = unsafe fn(&[u8], [usize; 4], &[u8], &DecodeLuts, &mut [T]) -> u
 /// ID's width is at most 57 bits, and the lanes start at `lane_byte_offs` in `raw_bits` and are
 /// followed by 16 bytes of padding.
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2")]
-pub(super) unsafe fn unpack_u64<const SIGNED: bool>(
+unsafe fn unpack_u64<const SIGNED: bool>(
     syms: &[u8],
     lane_byte_offs: [usize; 4],
     raw_bits: &[u8],

@@ -10,6 +10,10 @@ use rand::Rng;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+use super::Kernel;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+use super::PackedBlock;
 use crate::DecodeLuts;
 use crate::POW2_EBITS;
 use crate::POW2_LOWERS;
@@ -80,36 +84,76 @@ fn check(luts: &DecodeLuts, b: &Block) {
         assert_eq!(*s, (w ^ 1 << 63) as i64);
     }
     #[cfg(all(target_arch = "x86_64", not(miri)))]
-    check_vector_rows(luts, b, &want);
+    check_kernels(luts, b, &want);
 }
 
-/// With room for every window, the AVX-512 loop must decode every whole chunk itself: a kernel
-/// that gives up early still matches the scalar reader, because the BMI2 tail takes over.
+/// A kernel's output type, and the row it must hold for each `u64` value.
 #[cfg(all(target_arch = "x86_64", not(miri)))]
-fn check_vector_rows(luts: &DecodeLuts, b: &Block, want: &[u64]) {
-    use super::avx512_vbmi::CHUNK;
-    use super::avx512_vbmi::WINDOW;
-    use super::avx512_vbmi::unpack_u64;
-    if !(1..=MAX_SINGLE_WORD_BITS).contains(&b.max_ebits) || !super::has_avx512_vbmi2() {
-        return;
+trait Row: Copy + Default + PartialEq + core::fmt::Debug {
+    fn of(value: u64) -> Self;
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+impl Row for u64 {
+    fn of(value: u64) -> Self {
+        value
     }
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+impl Row for i64 {
+    fn of(value: u64) -> Self {
+        (value ^ 1 << 63) as i64
+    }
+}
+
+/// Runs kernel `K`, whose vector loop takes `chunk` rows at a time, on the block, then again
+/// with room for every window. The dispatcher picks one
+/// kernel per CPU, so this covers the others. With room, a kernel that `takes` the block must
+/// also decode every whole chunk in its vector loop: one that gives up early still matches the
+/// scalar reader, because the BMI2 tail takes over.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+fn check_kernel<K: Kernel<T>, T: Row>(
+    luts: &DecodeLuts,
+    b: &Block,
+    want: &[u64],
+    takes: bool,
+    chunk: usize,
+) {
     let n = b.ids.len();
-    let mut raw = b.raw.clone();
-    raw.resize(raw.len() + WINDOW, 0);
-    let mut got = vec![0u64; n];
-    // SAFETY: As in `check`, with more padding, and the CPU features were checked.
-    let rows = unsafe { unpack_u64::<false>(&b.ids, b.starts, &raw, luts, &mut got) };
-    assert_eq!(
-        got, want,
-        "AVX-512 u64, {n} rows, max width {}",
-        b.max_ebits
-    );
-    assert_eq!(
-        rows,
-        n / CHUNK * CHUNK,
-        "AVX-512 rows, max width {}",
-        b.max_ebits
-    );
+    let name = core::any::type_name::<(K, T)>();
+    let want: Vec<T> = want.iter().map(|&v| T::of(v)).collect();
+    let mut padded = b.raw.clone();
+    padded.resize(padded.len() + 64, 0);
+    for (raw_bits, roomy) in [(&b.raw, false), (&padded, true)] {
+        let block = PackedBlock {
+            syms: &b.ids,
+            lane_byte_offs: b.starts,
+            raw_bits,
+            max_ebits: b.max_ebits,
+        };
+        let mut got = vec![T::default(); n];
+        // SAFETY: As in `check`, with at least as much padding.
+        let Some(rows) = (unsafe { K::try_unpack(block, luts, &mut got) }) else {
+            assert!(!(roomy && takes), "{name} declined {n} rows");
+            continue;
+        };
+        assert_eq!(got, want, "{name}, {n} rows, max width {}", b.max_ebits);
+        if roomy {
+            assert_eq!(rows, n / chunk * chunk, "{name} vector rows of {n}");
+        }
+    }
+}
+
+/// Checks each kernel this CPU supports, and says which blocks each must take.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+fn check_kernels(luts: &DecodeLuts, b: &Block, want: &[u64]) {
+    use super::avx512_vbmi::Avx512Vbmi2;
+    use super::avx512_vbmi::CHUNK;
+    let wide = b.ids.len() >= 64 && (1..=MAX_SINGLE_WORD_BITS).contains(&b.max_ebits);
+    let avx512 = wide && super::has_avx512_vbmi2();
+    check_kernel::<Avx512Vbmi2, u64>(luts, b, want, avx512, CHUNK);
+    check_kernel::<Avx512Vbmi2, i64>(luts, b, want, avx512, CHUNK);
 }
 
 const LENGTHS: [usize; 14] = [
