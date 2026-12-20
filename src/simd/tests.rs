@@ -10,6 +10,12 @@ use rand::Rng;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+use super::TableShape;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+use super::avx2_unpack;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+use super::avx512_vbmi;
 use crate::DecodeLuts;
 use crate::POW2_EBITS;
 use crate::POW2_LOWERS;
@@ -78,10 +84,40 @@ fn check(luts: &DecodeLuts, b: &Block) {
         unpack_block_4way_i64(&b.ids, b.starts, &b.raw, luts, b.max_ebits, &mut signed);
     }
     assert_eq!(got, want, "u64, {n} rows, max width {}", b.max_ebits);
+    check_kernels(luts, b, &want);
     for (s, w) in signed.iter().zip(&want) {
         assert_eq!(*s, (w ^ 1 << 63) as i64);
     }
 }
+
+/// The dispatcher picks one kernel per CPU, so also run each kernel this CPU supports.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+fn check_kernels(luts: &DecodeLuts, b: &Block, want: &[u64]) {
+    if !(1..=57).contains(&b.max_ebits) {
+        return;
+    }
+    let n = b.ids.len();
+    let shape = TableShape::of(&b.ids, luts);
+    let mut got = vec![0u64; n];
+    if super::has_avx512_vbmi2() {
+        // SAFETY: As in `check`, and the CPU features were checked.
+        unsafe { avx512_vbmi::unpack_u64::<false>(&b.ids, b.starts, &b.raw, luts, shape, &mut got) }
+        assert_eq!(got, want, "AVX-512 u64, {n} rows, {shape:?}");
+    }
+    if super::has_avx2() && super::has_bmi2() && avx2_unpack::supports(shape) {
+        // SAFETY: As in `check`, and the CPU features and table were checked.
+        unsafe { avx2_unpack::unpack_u64::<true>(&b.ids, b.starts, &b.raw, luts, shape, &mut got) }
+        for (s, w) in got.iter().zip(want) {
+            assert_eq!(*s, w ^ 1 << 63, "AVX2 i64, {n} rows, {shape:?}");
+        }
+        // SAFETY: As above.
+        unsafe { avx2_unpack::unpack_u64::<false>(&b.ids, b.starts, &b.raw, luts, shape, &mut got) }
+        assert_eq!(got, want, "AVX2 u64, {n} rows, {shape:?}");
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", not(miri))))]
+fn check_kernels(_: &DecodeLuts, _: &Block, _: &[u64]) {}
 
 const LENGTHS: [usize; 14] = [
     0, 1, 3, 63, 64, 65, 127, 128, 129, 191, 256, 1000, 4099, 8192,

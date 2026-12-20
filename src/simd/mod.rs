@@ -4,7 +4,8 @@
 //! ISA-specific SIMD kernels for 4-way interleaved packing and unpacking.
 //!
 //! On x86-64, AVX-512 with VBMI2 unpacks integer remainders of up to 57 bits,
-//! and BMI2 extracts the rest and wide unshifted float remainders. AVX2 and
+//! AVX2 does so for Pow2 tables and up to 8 bins, and BMI2 extracts the rest
+//! and wide unshifted float remainders. AVX2 and
 //! AVX-512 also vectorize the float conversion when each remainder fits in a
 //! single unaligned word.
 
@@ -21,6 +22,8 @@ use crate::pack::decode::MAX_SINGLE_WORD_BITS;
 mod arm_encode;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 mod avx2;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+mod avx2_unpack;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 mod avx512;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -217,6 +220,48 @@ pub(crate) unsafe fn try_pack_pow2(
     None
 }
 
+/// Unpacks `u64` values, or `i64` bit patterns when `SIGNED`, with AVX-512 or AVX2 when the CPU
+/// and the block allow it. Returns `true` if handled.
+///
+/// # Safety
+///
+/// Same preconditions as [`crate::pack::unpack_block_4way_u64`].
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline]
+unsafe fn try_vector_u64<const SIGNED: bool>(
+    syms: &[u8],
+    lane_byte_offs: [usize; 4],
+    raw_bits: &[u8],
+    luts: &DecodeLuts,
+    max_ebits: u8,
+    dst: &mut [u64],
+) -> bool {
+    if !(1..=MAX_SINGLE_WORD_BITS).contains(&max_ebits) || syms.len() < MIN_VECTOR_ROWS {
+        return false;
+    }
+    if has_avx512_vbmi2() {
+        let shape = TableShape::of(syms, luts);
+        // SAFETY: The CPU features were checked, every width is at most `max_ebits`, and the
+        // caller upholds the block bounds.
+        unsafe {
+            avx512_vbmi::unpack_u64::<SIGNED>(syms, lane_byte_offs, raw_bits, luts, shape, dst);
+        }
+        return true;
+    }
+    // The AVX2 kernel keeps byte addresses in 32-bit lanes.
+    if raw_bits.len() < 1 << 31 && has_avx2() && has_bmi2() {
+        let shape = TableShape::of(syms, luts);
+        if avx2_unpack::supports(shape) {
+            // SAFETY: As above, and the kernel takes this table.
+            unsafe {
+                avx2_unpack::unpack_u64::<SIGNED>(syms, lane_byte_offs, raw_bits, luts, shape, dst);
+            }
+            return true;
+        }
+    }
+    false
+}
+
 /// Dispatches to an ISA-specific SIMD 4-way `u64` unpacker if available. Returns `true` if handled.
 ///
 /// # Safety
@@ -232,16 +277,8 @@ pub(crate) unsafe fn try_unpack_4way_u64(
     dst: &mut [u64],
 ) -> bool {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
-    if (1..=MAX_SINGLE_WORD_BITS).contains(&max_ebits)
-        && syms.len() >= MIN_VECTOR_ROWS
-        && has_avx512_vbmi2()
-    {
-        let shape = TableShape::of(syms, luts);
-        // SAFETY: The CPU features were checked, every width is at most `max_ebits`, and the
-        // caller upholds the block bounds.
-        unsafe {
-            avx512_vbmi::unpack_u64::<false>(syms, lane_byte_offs, raw_bits, luts, shape, dst);
-        }
+    // SAFETY: The caller upholds the block bounds.
+    if unsafe { try_vector_u64::<false>(syms, lane_byte_offs, raw_bits, luts, max_ebits, dst) } {
         return true;
     }
     #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -290,18 +327,14 @@ pub(crate) unsafe fn try_unpack_4way_i64(
     dst: &mut [i64],
 ) -> bool {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
-    if (1..=MAX_SINGLE_WORD_BITS).contains(&max_ebits)
-        && syms.len() >= MIN_VECTOR_ROWS
-        && has_avx512_vbmi2()
     {
-        let shape = TableShape::of(syms, luts);
         // SAFETY: `i64` and `u64` have the same layout.
-        let dst = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), dst.len()) };
-        // SAFETY: As for `try_unpack_4way_u64`.
-        unsafe {
-            avx512_vbmi::unpack_u64::<true>(syms, lane_byte_offs, raw_bits, luts, shape, dst);
+        let bits = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), dst.len()) };
+        // SAFETY: The caller upholds the block bounds.
+        if unsafe { try_vector_u64::<true>(syms, lane_byte_offs, raw_bits, luts, max_ebits, bits) }
+        {
+            return true;
         }
-        return true;
     }
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     if max_ebits > 0 && has_bmi2() {
