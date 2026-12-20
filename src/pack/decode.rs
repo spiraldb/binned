@@ -144,8 +144,9 @@ pub(crate) unsafe fn unpack_fixed<const WIDE: bool, T>(
     }
 }
 
+/// The portable reader, and the reference for the SIMD tests.
 #[inline]
-unsafe fn unpack_scalar<T>(
+pub(crate) unsafe fn unpack_scalar<T>(
     syms: &[u8],
     lane_byte_offs: [usize; 4],
     raw_bits: &[u8],

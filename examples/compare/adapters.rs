@@ -170,7 +170,7 @@ impl FlForU64 {
 }
 
 pub(super) fn binned_meta_and_raw_bytes(enc: &EncodedBinned) -> usize {
-    let table_bytes = if enc.pow2_table {
+    let table_bytes = if enc.table == binned::TableKind::Pow2 {
         0
     } else {
         enc.lowers.len() * 8 + enc.ebits.len()
