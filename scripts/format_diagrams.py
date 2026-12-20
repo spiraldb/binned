@@ -442,6 +442,34 @@ sections = [
 <p>A new bin table or remainder layout takes a new <code>table</code> or <code>layout</code> value. An addition that combines with any of them takes a <code>features</code> bit. Readers reject what they do not know, so old readers fail loudly instead of decoding wrong values. Format v1 is defined but not frozen yet: until it is, a change updates <code>FORMAT.md</code> and regenerates the 17 test vectors in <code>tests/fixtures/v1</code>.</p>"""),
 ]
 
+TYPE_OPTIONS = "".join(
+    f'<option value="{t}"{" selected" if t == "u64" else ""}>{t}</option>'
+    for t in ["u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64"]
+)
+PRESET_BUTTONS = "".join(
+    f'<button type="button" data-preset="{k}">{escape(v)}</button>'
+    for k, v in [("example", "Seven values"), ("clusters", "Clusters"), ("signed", "Negative integers"),
+                 ("floats", "Floats with tz"), ("specials", "NaN, ±0, ±∞"), ("wide", "64-bit remainders")]
+)
+PLAYGROUND = f"""<div class="pg">
+<form id="pg-form" class="pg-controls" autocomplete="off">
+<label for="pg-values">Values</label>
+<textarea id="pg-values" rows="3" spellcheck="false">13, 5, 8, 0, 3, 2, 6</textarea>
+<div class="pg-row">
+<div><label for="pg-type">Type</label><select id="pg-type">{TYPE_OPTIONS}</select></div>
+<div><label for="pg-table">Bin table</label><select id="pg-table"><option value="pow2">Pow2</option><option value="explicit">Explicit</option></select></div>
+<div><label for="pg-block">Block size</label><input id="pg-block" type="number" min="4" step="4" value="8"></div>
+</div>
+<div id="pg-lowers-wrap" hidden>
+<label for="pg-lowers">Bin lower bounds, as ordered values q</label>
+<input id="pg-lowers" spellcheck="false">
+<label class="check"><input type="checkbox" id="pg-auto" checked> Split at unusually wide gaps (a demo rule, not the crate's learner)</label>
+</div>
+<div class="presets" aria-label="Examples">{PRESET_BUTTONS}</div>
+</form>
+<div id="pg-out" class="pg-out" aria-live="polite"><noscript>The playground needs JavaScript.</noscript></div>
+</div>"""
+
 nav = "".join(f'<a href="#{sid}">{escape(h.split(":")[0].split(",")[0])}</a>' for sid, h, _, _ in sections)
 body = "".join(
     f'<section class="band" id="{sid}"><div class="wrap"><h2>{escape(h)}</h2>{fig}{txt}</div></section>'
@@ -469,6 +497,7 @@ p{{max-width:70ch}}code{{font-family:"Red Hat Mono",ui-monospace,monospace;font-
 .wrap{{max-width:1240px;margin:0 auto}}
 .hero{{background:var(--band);color:#fff;--ink:#fff;--mute:#c7d2ee;--panel:#16306b;--line:#5a72b0;--l0:#ff4d8d;--l1:#2cc4c6;--l2:#f2a93b;--l3:#8f8fff;--acc:#ff4d8d}}
 .hero p{{color:var(--mute);font-size:17px}}
+.why p{{color:#e8ecf5;max-width:72ch}}.why code{{color:#fff}}.try{{margin-top:28px;border-top:1px solid #34446e;padding-top:20px}}
 section:nth-child(even of .band){{background:var(--panel)}}
 nav{{display:flex;gap:6px 18px;flex-wrap:wrap;margin-top:18px}}nav a{{color:#fff;font-weight:600;text-decoration:none;border-bottom:2px solid var(--l0)}}
 .fig{{overflow-x:auto;margin:8px 0 18px}}.fig svg{{display:block;width:100%;min-width:640px;height:auto;color:var(--ink)}}
@@ -486,15 +515,58 @@ svg .acc{{fill:var(--acc)}}svg .pos-t{{fill:var(--pos)}}svg .neg-t{{fill:var(--n
 table{{border-collapse:collapse;margin-top:8px}}th,td{{text-align:left;padding:8px 14px 8px 0;border-bottom:1px solid var(--line);vertical-align:top}}
 .scroll{{overflow-x:auto}}
 footer{{color:var(--mute);font-size:14px}}
+.pg{{display:grid;grid-template-columns:minmax(0,320px) minmax(0,1fr);gap:28px;margin:18px 0 8px}}
+@media(max-width:860px){{.pg{{grid-template-columns:minmax(0,1fr)}}}}
+.pg label{{display:block;font-weight:600;font-size:14px;margin:12px 0 6px}}
+.pg textarea,.pg input,.pg select{{width:100%;font:16px "Red Hat Mono",ui-monospace,monospace;color:#fff;background:#16306b;border:1px solid #5a72b0;border-radius:6px;padding:10px;min-height:44px}}
+.pg select{{font-family:"Red Hat Text",system-ui,sans-serif}}
+.pg :focus-visible{{outline:3px solid var(--l0);outline-offset:2px}}
+.pg-row{{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}}
+.pg label.check{{display:flex;gap:8px;align-items:center;font-weight:400;color:var(--mute)}}.pg label.check input{{width:20px;min-height:20px}}
+.pg input[readonly]{{opacity:.7}}
+.presets{{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}}
+.presets button{{font:600 14px "Red Hat Text",system-ui,sans-serif;color:#fff;background:transparent;border:1px solid #5a72b0;border-radius:22px;padding:10px 14px;min-height:44px;cursor:pointer}}
+.presets button:hover{{background:#16306b}}
+.pg-out h3{{font:600 15px "Red Hat Text",system-ui,sans-serif;color:var(--mute);margin:16px 0 8px}}
+.pg-sum{{margin:0 0 4px;font-size:17px;color:#fff!important}}
+.pg-err{{background:var(--l0);color:#fff!important;padding:12px 14px;border-radius:6px}}
+.pg-grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:0 28px}}
+.rows{{list-style:none;margin:0;padding:0;font:14px "Red Hat Mono",ui-monospace,monospace}}
+.rows li{{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr) 50px minmax(0,2fr) 48px;gap:8px;align-items:center;padding:4px 6px;border-radius:5px}}
+.rows .q,.rows .lane,.none{{color:var(--mute);font-size:12px;overflow:hidden;text-overflow:ellipsis}}
+.rows .v{{overflow:hidden;text-overflow:ellipsis}}
+.bits{{display:flex;flex-wrap:wrap;gap:2px}}.bits b{{display:inline-block;min-width:16px;text-align:center;border-radius:3px;font-weight:500;color:#fff}}
+.l0{{background:var(--l0)}}.l1{{background:var(--l1)}}.l2{{background:var(--l2)}}.l3{{background:var(--l3)}}.lend{{background:#6b7385}}
+.blk{{margin-bottom:10px}}.ln{{display:flex;flex-wrap:wrap;align-items:center;gap:4px;margin:3px 0}}.ln .small{{width:52px}}
+.sw{{width:12px;height:12px;border-radius:3px;display:inline-block}}
+.chip{{font:13px "Red Hat Mono",ui-monospace,monospace;color:#fff;padding:2px 6px;border-radius:4px;min-width:26px;text-align:center}}.l-none{{background:transparent;border:1px solid #5a72b0}}
+.bins td,.bins th{{padding:4px 14px 4px 0;font:13px "Red Hat Mono",ui-monospace,monospace;border-color:#34446e}}
+.pg .small,.pg-out .small{{color:var(--mute);font-size:13px}}
+.pg-out .mono{{font-family:"Red Hat Mono",ui-monospace,monospace}}
+.lbl{{font-size:13px;color:var(--mute);margin:12px 0 4px}}
+.bytes{{display:flex;flex-wrap:wrap;gap:4px;font:13px "Red Hat Mono",ui-monospace,monospace}}
+.byte{{border:1px solid #5a72b0;border-radius:4px;padding:3px 6px;min-width:30px;text-align:center}}.byte.wide{{min-width:44px;color:#fff;border-color:transparent}}
+.rb{{display:inline-flex;flex-direction:column;align-items:center;gap:2px}}
+.bitrow{{display:flex;border:1px solid #5a72b0;border-radius:4px;overflow:hidden}}
+.bitrow i{{font-style:normal;width:15px;text-align:center;color:#fff;font-size:12px;line-height:20px}}.bitrow i.pad{{color:var(--mute);background:transparent}}
+.slackbox{{justify-content:center;border:1px dashed #5a72b0;border-radius:4px;padding:3px 8px}}
+.hl{{outline:2px solid #fff;outline-offset:1px;position:relative;z-index:1}}li.hl{{outline:none;background:#16306b}}
+@media(prefers-reduced-motion:no-preference){{.hl{{transition:outline-color .1s}}}}
 </style></head><body>
 <header class="band hero"><div class="wrap">
 <h1>binned format v1</h1>
-<p>A numeric column becomes one byte per row naming its bin, plus each row's remainder within that bin, packed into four interleaved lanes. Every byte below is the real output for seven u64 values under the Pow2 table with block size 8.</p>
-{HERO}
+<div class="why">
+<p>Most numeric columns aren't spread evenly. Values cluster: prices near a few price points, latencies mostly small with a long tail, IDs in a few ranges. Plain bit-packing ignores that. Take a <code>u32</code> column whose values sit near 100 or near 5,000, such as <code>100, 101, 103, 5000, 5003, 5001, 102, 5007</code>. The largest value, 5,007, needs 13 bits. Frame-of-reference doesn't help, because the gap between the clusters still spans about 4,900, which is also 13 bits. So you pay 13 bits for every value, even though each one is really "near 100" or "near 5,000" plus a tiny offset.</p>
+<p>Binning stores those two parts separately. The table here has two bins: bin 0 starts at 100 and is 2 bits wide, and bin 1 starts at 5,000 and is 3 bits wide. Each row becomes a <strong>bin ID</strong> plus a <strong>remainder</strong>: 103 is (bin 0, remainder 3) and 5,007 is (bin 1, remainder 7). The remainders are just 2 or 3 raw bits, bit-packed. The bin IDs are one byte per row in the stored format, but they're meant to go through an entropy coder like rANS or Zstd. With two roughly equally common bins, that costs about 1 bit per row. So each value costs roughly 3.5 to 4 bits instead of 13, or 32 uncompressed. The split works because the two parts behave differently. The bin ID carries the predictable structure, which an entropy coder squeezes well. The remainder is close to random noise, so raw bits are already the best you can do. The explicit table is learned from a sample so the bins match where the data actually sits. The Pow2 table (bins for 0, 1, 2–3, 4–7, …) needs no learning and fits skewed small integers, such as counts and sizes.</p>
+<p>The layout also pays off for speed and queries. Bins are sorted, and floats and signed integers are first mapped to unsigned values that sort the same way. So a filter like <code>value &lt; 1000</code> can be answered mostly from the bin IDs: any row in bin 0 passes and any row in bin 1 fails, without unpacking a single remainder. Only a bin that straddles the threshold needs decoding. When you do decode, the remainders are dealt across four interleaved lanes per block. A decoder then reads four rows at a time with four independent bit cursors and no branches, and each block can be decoded on its own for random access.</p>
+</div>
+<p class="try"><strong>Try it.</strong> Type your own values below, or press <em>Clusters</em> for the example above. The page encodes them in your browser, byte for byte as the crate does. Hover a row to find its bits.</p>
+{PLAYGROUND}
 <nav class="scroll">{nav}</nav>
 </div></header>
 {body}
 <footer class="band"><div class="wrap">Source of truth: <code>FORMAT.md</code> and <code>tests/fixtures/v1</code> in spiraldb/binned. Generated by <code>scripts/format_diagrams.py</code>. The worked example is the crate's <code>seven_rows_put_the_last_three_remainders_in_lane_zero</code> test.</div></footer>
+<script src="format-v1.js"></script>
 </body></html>
 """
 SVG_DIR.mkdir(parents=True, exist_ok=True)

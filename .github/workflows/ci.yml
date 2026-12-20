@@ -43,6 +43,7 @@ jobs:
         run: |
             python3 scripts/format_diagrams.py
             git diff --exit-code -- docs/
+            node scripts/check_format_js.mjs
 
       - name: Rust Build
         run: |
