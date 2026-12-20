@@ -521,7 +521,9 @@ unsafe fn unpack_block<const ZERO_CHUNKS: bool, S: QuadStore>(
     // SAFETY: The caller guarantees valid lanes, padding and one output per symbol.
     unsafe {
         if max_ebits == 0 {
-            if cfg!(target_endian = "little") && ids_below(syms, 8) {
+            // Integer dictionaries measured slower through the permutation than the
+            // singleton loop on Graviton.
+            if S::FLOAT && cfg!(target_endian = "little") && ids_below(syms, 8) {
                 expand_eight_bins(syms, lo, dst, store);
             } else if S::FLOAT && syms.len() >= 1024 {
                 expand_transformed(syms, lo, dst, store);
