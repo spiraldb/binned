@@ -156,10 +156,11 @@ fn check_kernels(luts: &DecodeLuts, b: &Block, want: &[u64]) {
     let avx512 = wide && super::has_avx512_vbmi2();
     check_kernel::<Avx512Vbmi2, u64>(luts, b, want, avx512, CHUNK);
     check_kernel::<Avx512Vbmi2, i64>(luts, b, want, avx512, CHUNK);
-    let avx2 = wide
-        && super::has_avx2()
-        && super::has_bmi2()
-        && super::avx2_unpack::supports(super::TableShape::of(&b.ids, luts));
+    let avx2 = wide && super::has_avx2() && super::has_bmi2() && {
+        // Pow2 up to bin 57, restated here so that a change to the kernel's rule fails.
+        let shape = super::TableShape::of(&b.ids, luts);
+        shape.pow2 && shape.bins <= 58
+    };
     check_kernel::<Avx2Bmi2, u64>(luts, b, want, avx2, STEP);
     check_kernel::<Avx2Bmi2, i64>(luts, b, want, avx2, STEP);
 }

@@ -1,27 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 SpiralDB, Inc. and the Vortex contributors
 
-//! AVX2 (with BMI2) 4-way unpackers for small and Pow2 tables.
+//! AVX2 (with BMI2) 4-way unpacker for Pow2 tables.
 //!
 //! A 16-row step reads two 16-byte windows per lane, one per pair of rows, with `vpshufb`. Each
-//! field is left-justified and shifted back down, so it needs no mask, and a Pow2 bound is the
-//! leading one just above it. Bounds come from registers: at most 8 bins, or Pow2 up to bin 57.
+//! field is left-justified and shifted back down, so it needs no mask, and its Pow2 bound is the
+//! leading one just above it, so it needs no table. With explicit tables, even of 4 or 8 bins in
+//! registers, the kernel measured no faster than the BMI2 reader.
 
 use core::arch::asm;
 use core::arch::x86_64::__m256i;
 use core::arch::x86_64::_mm_loadu_si128;
 use core::arch::x86_64::_mm256_add_epi8;
 use core::arch::x86_64::_mm256_add_epi32;
-use core::arch::x86_64::_mm256_add_epi64;
 use core::arch::x86_64::_mm256_and_si256;
-use core::arch::x86_64::_mm256_blend_epi32;
 use core::arch::x86_64::_mm256_broadcastsi128_si256;
 use core::arch::x86_64::_mm256_castsi128_si256;
 use core::arch::x86_64::_mm256_inserti128_si256;
 use core::arch::x86_64::_mm256_load_si256;
-use core::arch::x86_64::_mm256_loadu_si256;
 use core::arch::x86_64::_mm256_or_si256;
-use core::arch::x86_64::_mm256_permutevar8x32_epi32;
 use core::arch::x86_64::_mm256_set1_epi8;
 use core::arch::x86_64::_mm256_set1_epi32;
 use core::arch::x86_64::_mm256_set1_epi64x;
@@ -43,7 +40,6 @@ use core::arch::x86_64::_mm256_xor_si256;
 use super::Kernel;
 use super::PackedBlock;
 use super::TableShape;
-use super::Unpack;
 use super::bmi2;
 use crate::pack::DecodeLuts;
 use crate::pack::decode::MAX_SINGLE_WORD_BITS;
@@ -53,25 +49,17 @@ pub(super) const STEP: usize = 16;
 /// Bytes of each window.
 const WINDOW: usize = 16;
 
-/// Widths and lower bounds from one register (`<= 4` bins), computed for Pow2, or two registers
-/// (`<= 8`).
-const L4: u8 = 0;
-const LPOW2: u8 = 1;
-const L8: u8 = 2;
-
-/// Whether the kernel takes this table. Larger tables need gathers, which cost more than the
-/// BMI2 reader. A Pow2 field also needs room for its leading one after up to 7 bits of offset,
-/// so its widths stop at 56 bits (bin 57).
+/// Whether the kernel takes this table. A Pow2 field needs room for its leading one after up to
+/// 7 bits of offset, so its widths stop at 56 bits (bin 57).
 #[inline]
 pub(super) fn supports(shape: TableShape) -> bool {
-    shape.bins <= 8 || (shape.pow2 && shape.bins <= 58)
+    shape.pow2 && shape.bins <= 58
 }
 
-/// A quick filter before the scan of the IDs: tables with an empty 9th entry usually have at
-/// most 8 bins, and Pow2 tables start `0, 1, 2, 4`.
+/// A quick filter before the scan of the IDs: Pow2 tables start `0, 1, 2, 4`.
 #[inline]
 fn may_support(luts: &DecodeLuts) -> bool {
-    (luts.lo[8] == 0 && luts.eb[8] == 0) || luts.lo[1..4] == crate::POW2_LOWERS[1..4]
+    luts.lo[1..4] == crate::POW2_LOWERS[1..4]
 }
 
 /// Stops LLVM from merging shuffles across this point.
@@ -141,13 +129,6 @@ static PAIR_COUNTS: [[Vector; 2]; 2] = [
     [pair_rows!(0, 0, true), pair_rows!(0, 1, true)],
     [pair_rows!(1, 0, true), pair_rows!(1, 1, true)],
 ];
-/// Both dwords of qword `k` take the ID of row `4 * c + k`.
-macro_rules! row_ids {
-    ($c:expr) => {
-        bytes!(|b| if b % 4 == 0 { 4 * $c + b / 8 } else { 0x80 })
-    };
-}
-static ROW_IDS: [Vector; 4] = [row_ids!(0), row_ids!(1), row_ids!(2), row_ids!(3)];
 
 /// Two address buffers: lane `l`'s window for pair `p` at `8 * slot + 4 * p + l`.
 #[repr(C, align(32))]
@@ -156,8 +137,6 @@ struct Addresses([u32; 16]);
 /// What a step's prologue leaves for the step.
 #[derive(Clone, Copy)]
 struct Front {
-    /// The step's IDs in row order, in both halves.
-    row_order: __m256i,
     /// Byte offset of each row in its window.
     bytes: __m256i,
     /// Left shift that puts the top of each field at bit 63.
@@ -218,26 +197,20 @@ unsafe fn unpack_u64<const SIGNED: bool>(
     if !supports(shape) {
         return None;
     }
-    let unpack: Unpack<u64> = match (shape.pow2, shape.bins) {
-        (true, _) => unpack_u64_with::<SIGNED, LPOW2>,
-        (_, ..=4) => unpack_u64_with::<SIGNED, L4>,
-        _ => unpack_u64_with::<SIGNED, L8>,
-    };
-    // SAFETY: The caller upholds the block requirements, and `supports` limits the IDs to what
-    // each arm's tables cover.
-    Some(unsafe { unpack(syms, lane_byte_offs, raw_bits, luts, dst) })
+    // SAFETY: The caller upholds the block requirements, and `supports` checked the table.
+    Some(unsafe { unpack_u64_pow2::<SIGNED>(syms, lane_byte_offs, raw_bits, luts, dst) })
 }
 
 /// # Safety
 ///
-/// As for [`unpack_u64`], `raw_bits` is shorter than 2 GiB, and every ID is below the table
-/// size that `L` covers.
+/// As for [`unpack_u64`], `raw_bits` is shorter than 2 GiB, and the IDs index a Pow2 table up
+/// to bin 57.
 #[target_feature(enable = "avx2,bmi2")]
 #[expect(
     clippy::many_single_char_names,
     reason = "the names follow the layout notes at the top of the module"
 )]
-unsafe fn unpack_u64_with<const SIGNED: bool, const L: u8>(
+unsafe fn unpack_u64_pow2<const SIGNED: bool>(
     syms: &[u8],
     lane_byte_offs: [usize; 4],
     raw_bits: &[u8],
@@ -248,22 +221,6 @@ unsafe fn unpack_u64_with<const SIGNED: bool, const L: u8>(
     let ids = syms.as_ptr();
     let bits = raw_bits.as_ptr();
     let out = dst.as_mut_ptr();
-    // SAFETY: Both tables are at least 16 entries long.
-    let widths = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(luts.eb.as_ptr().cast())) };
-    // Low dwords of the first 8 bounds, then their high dwords. With 4 bins, one register
-    // holds both halves of all of them.
-    let mut halves = [0u32; 16];
-    let m = if L == L8 { 8 } else { 4 };
-    for k in 0..m {
-        (halves[k], halves[m + k]) = (luts.lo[k] as u32, (luts.lo[k] >> 32) as u32);
-    }
-    // SAFETY: `halves` has 16 dwords.
-    let (lo0, lo1) = unsafe {
-        (
-            _mm256_loadu_si256(halves.as_ptr().cast()),
-            _mm256_loadu_si256(halves.as_ptr().add(8).cast()),
-        )
-    };
     let lane_order = LANE_ORDER.load();
     let dword_byte0 = DWORD_BYTE0.load();
     let qword_bytes = QWORD_BYTES.load();
@@ -271,8 +228,6 @@ unsafe fn unpack_u64_with<const SIGNED: bool, const L: u8>(
     let pair_counts = PAIR_COUNTS
         .each_ref()
         .map(|r| r.each_ref().map(|v| v.load()));
-    let row_ids = ROW_IDS.each_ref().map(|v| v.load());
-    let high_dword = _mm256_setr_epi32(0, 4, 0, 4, 0, 4, 0, 4);
     let upper_half = _mm256_setr_epi32(0, 0, 0, 0, -1, -1, -1, -1);
     let one = _mm256_set1_epi8(1);
     let seven = _mm256_set1_epi8(7);
@@ -294,11 +249,7 @@ unsafe fn unpack_u64_with<const SIGNED: bool, const L: u8>(
         let row_order = unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(ids.add(i).cast())) };
         let row_order = opaque(row_order);
         let lanes = opaque(_mm256_shuffle_epi8(row_order, lane_order));
-        let w = if L == LPOW2 {
-            _mm256_subs_epu8(lanes, one)
-        } else {
-            opaque(_mm256_shuffle_epi8(widths, lanes))
-        };
+        let w = _mm256_subs_epu8(lanes, one);
         let x = _mm256_add_epi8(w, _mm256_slli_epi32::<8>(w));
         let x = _mm256_add_epi8(x, _mm256_slli_epi32::<16>(x));
         let total = _mm256_srli_epi32::<24>(x);
@@ -319,17 +270,12 @@ unsafe fn unpack_u64_with<const SIGNED: bool, const L: u8>(
         let o = _mm256_sub_epi8(r, _mm256_or_si256(second, _mm256_slli_epi32::<8>(second)));
         let bytes = _mm256_and_si256(_mm256_srli_epi16::<3>(o), _mm256_set1_epi8(0x1f));
         // Pow2 fields are `64 - id` from the top, so ID 0 shifts everything out.
-        let right = _mm256_sub_epi8(sixty_four, if L == LPOW2 { lanes } else { w });
+        let right = _mm256_sub_epi8(sixty_four, lanes);
         let left = _mm256_sub_epi8(right, _mm256_and_si256(o, seven));
         let moved = _mm256_add_epi32(*bit, total);
         *at = _mm256_add_epi32(*at, _mm256_srli_epi32::<3>(moved));
         *bit = _mm256_and_si256(moved, _mm256_set1_epi32(7));
-        Front {
-            row_order,
-            bytes,
-            left,
-            right,
-        }
+        Front { bytes, left, right }
     };
 
     let mut i = 0;
@@ -345,12 +291,7 @@ unsafe fn unpack_u64_with<const SIGNED: bool, const L: u8>(
             if (4..8).map(a).fold(0, usize::max) + WINDOW > raw_bits.len() {
                 break;
             }
-            let Front {
-                row_order,
-                bytes,
-                left,
-                right,
-            } = f;
+            let Front { bytes, left, right } = f;
             let (at_next, bit_next) = (at, bit);
             if i + 2 * STEP <= n {
                 f = front(i + STEP, &mut at, &mut bit);
@@ -371,11 +312,7 @@ unsafe fn unpack_u64_with<const SIGNED: bool, const L: u8>(
                     let d = _mm256_shuffle_epi8(win, take);
                     let u =
                         _mm256_sllv_epi64(d, opaque(_mm256_shuffle_epi8(left, pair_counts[p][g])));
-                    let u = if L == LPOW2 {
-                        _mm256_or_si256(u, leading_one)
-                    } else {
-                        u
-                    };
+                    let u = _mm256_or_si256(u, leading_one);
                     _mm256_srlv_epi64(u, opaque(_mm256_shuffle_epi8(right, pair_counts[p][g])))
                 });
                 let rows = [
@@ -384,20 +321,6 @@ unsafe fn unpack_u64_with<const SIGNED: bool, const L: u8>(
                 ];
                 for (h, value) in rows.into_iter().enumerate() {
                     let row = i + 8 * p + 4 * h;
-                    let value = if L == LPOW2 {
-                        value
-                    } else {
-                        let id = opaque(_mm256_shuffle_epi8(row_order, row_ids[2 * p + h]));
-                        let base = if L == L8 {
-                            _mm256_blend_epi32::<0xaa>(
-                                _mm256_permutevar8x32_epi32(lo0, id),
-                                _mm256_permutevar8x32_epi32(lo1, id),
-                            )
-                        } else {
-                            _mm256_permutevar8x32_epi32(lo0, _mm256_add_epi32(id, high_dword))
-                        };
-                        _mm256_add_epi64(value, base)
-                    };
                     // SAFETY: Rows `row..row + 4` are in the block.
                     unsafe {
                         _mm256_storeu_si256(out.add(row).cast(), _mm256_xor_si256(value, sign));

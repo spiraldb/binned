@@ -4,7 +4,7 @@
 //! ISA-specific SIMD kernels for 4-way interleaved packing and unpacking.
 //!
 //! On x86-64, AVX-512 with VBMI2 unpacks integer remainders of up to 57 bits,
-//! AVX2 does so for Pow2 tables and up to 8 bins, and BMI2 extracts the rest
+//! AVX2 does so for Pow2 tables, and BMI2 extracts the rest
 //! and wide unshifted float remainders. AVX2 and AVX-512 also vectorize the
 //! float conversion when each remainder fits in a single unaligned word.
 
