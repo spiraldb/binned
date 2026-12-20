@@ -252,12 +252,20 @@ jobs:
           export CARGO_ENCODED_RUSTFLAGS="${RUSTFLAGS// /$'\x1f'}"
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             git worktree add --detach "$RUNNER_TEMP/base" HEAD^1
-            # Compare the same Binned cases even when the harness changes.
+            build_base() {
+              (
+                cd "$RUNNER_TEMP/base"
+                BINNED_BENCH_SUFFIX="_base" cargo codspeed build --locked -m walltime --profile bench
+              )
+            }
+            # Compare the same Binned cases even when the harness changes. A PR that adds API
+            # has benchmarks the base cannot build, so compare the base's own cases instead.
             cp benches/binned.rs "$RUNNER_TEMP/base/benches/binned.rs"
-            (
-              cd "$RUNNER_TEMP/base"
-              BINNED_BENCH_SUFFIX="_base" cargo codspeed build --locked -m walltime --profile bench
-            )
+            if ! build_base; then
+              echo "::notice::The base cannot build this PR's benchmarks; it runs its own."
+              git -C "$RUNNER_TEMP/base" checkout -- benches/binned.rs
+              build_base
+            fi
           fi
           cargo codspeed build --locked -m walltime --profile bench
       - name: Build matching Divan binaries

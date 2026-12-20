@@ -48,16 +48,25 @@ def run(base, pr):
         raise RuntimeError(f"Expected one benchmark CPU, got {cpus}")
     binaries = {"A": base, "B": pr}
     # Warm filesystem caches before collecting any samples.
-    names = measure(base).keys()
-    if names != measure(pr).keys():
-        raise ValueError("Base and PR have different benchmark names")
+    base_names, pr_names = measure(base).keys(), measure(pr).keys()
+    # A PR that adds benchmarks the base cannot build compares the ones they share.
+    names = base_names & pr_names
+    if not names:
+        raise ValueError("Base and PR share no benchmark names")
     groups = []
     for order in ORDERS:
         runs = [measure(binaries[side]) for side in order]
-        if any(run.keys() != names for run in runs):
+        if any(run.keys() != (base_names if side == "A" else pr_names)
+               for side, run in zip(order, runs, strict=True)):
             raise ValueError("Incomplete paired benchmark group")
+        runs = [{name: run[name] for name in sorted(names)} for run in runs]
         groups.append({"order": order, "runs_us": runs})
-    return {"cpu": next(iter(cpus)), "samples": SAMPLES, "groups": groups}
+    return {
+        "cpu": next(iter(cpus)),
+        "samples": SAMPLES,
+        "groups": groups,
+        "pr_only": sorted(pr_names - base_names),
+    }
 
 
 def paired_medians(data):
