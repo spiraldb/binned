@@ -262,9 +262,11 @@ jobs:
             # has benchmarks the base cannot build, so compare the base's own cases instead.
             cp benches/binned.rs "$RUNNER_TEMP/base/benches/binned.rs"
             if ! build_base; then
-              echo "::notice::The base cannot build this PR's benchmarks; it runs its own."
+              echo "::warning::The base cannot build this PR's benchmarks; it runs its own."
               git -C "$RUNNER_TEMP/base" checkout -- benches/binned.rs
               build_base
+              # The report flags this run, since changed cases are no longer like for like.
+              echo base > "$RUNNER_TEMP/base-harness"
             fi
           fi
           cargo codspeed build --locked -m walltime --profile bench
@@ -301,6 +303,8 @@ jobs:
         env:
           BENCH_MAX_CPUS: "1"
         run: |
+          BINNED_BASE_HARNESS="$(cat "$RUNNER_TEMP/base-harness" 2>/dev/null || echo pr)"
+          export BINNED_BASE_HARNESS
           bash scripts/bench-taskset.sh python3 scripts/paired_bench.py \
             "$(cat "$RUNNER_TEMP/base-bin")" "$(cat "$RUNNER_TEMP/pr-bin")" > "$RUNNER_TEMP/paired.json"
       - *save-profiles

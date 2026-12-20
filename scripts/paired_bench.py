@@ -54,18 +54,27 @@ def run(base, pr):
     if not names:
         raise ValueError("Base and PR share no benchmark names")
     groups = []
+    # Benchmarks on one side only, reported without a comparison.
+    unpaired = {"A": {name: [] for name in base_names - names},
+                "B": {name: [] for name in pr_names - names}}
     for order in ORDERS:
         runs = [measure(binaries[side]) for side in order]
         if any(run.keys() != (base_names if side == "A" else pr_names)
                for side, run in zip(order, runs, strict=True)):
             raise ValueError("Incomplete paired benchmark group")
+        for side, run in zip(order, runs, strict=True):
+            for name, times in unpaired[side].items():
+                times.append(run[name])
         runs = [{name: run[name] for name in sorted(names)} for run in runs]
         groups.append({"order": order, "runs_us": runs})
     return {
         "cpu": next(iter(cpus)),
         "samples": SAMPLES,
         "groups": groups,
-        "pr_only": sorted(pr_names - base_names),
+        # "base" when the base could not build the PR's benchmarks and ran its own.
+        "base_harness": os.environ.get("BINNED_BASE_HARNESS", "pr"),
+        "base_only_us": {name: median(t) for name, t in sorted(unpaired["A"].items())},
+        "pr_only_us": {name: median(t) for name, t in sorted(unpaired["B"].items())},
     }
 
 
