@@ -65,11 +65,15 @@ Host container (e.g. Vortex `vortex.binned`)
 │   Otherwise `4 * num_blocks + 1` entries (`(4 * num_blocks + 1) * 4` B) │
 │   [b0_l0, b0_l1, b0_l2, b0_l3, b1_l0, ..., end_off]                     │
 ├─────────────────────────────────────────────────────────────────────────┤
-│ Buffer 1 — `raw_bits` (byte buffer)                                     │
+│ Stream 1 — `raw_bits` (host-encoded `u8` child)                         │
 │   Empty when `N == 0` or `max_ebits == 0`.                              │
 │   Concatenated 4-lane per-block remainder bytes, followed by 16 zero B. │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
+
+`bin_ids` and `raw_bits` are child arrays of the host, so the host may store either one with a
+further encoding (for example, compress the remainder bytes). The format defines only the bytes
+they decode to. `raw_lane_offsets` is a plain buffer, read directly for block seeking.
 
 ## Metadata
 
@@ -170,7 +174,7 @@ final block can end in a partial quad. `num_blocks = ceil(N / block_size)`. A ro
 
 ![23 rows in blocks of 8: rows go round lanes 0 to 3, and rows after the last full quad go to lane 0](docs/format-v1/blocks-and-lanes.svg)
 
-### Remainder buffers: empty or present
+### Remainder streams: empty or present
 
 `raw_lane_offsets` and `raw_bits` are either both empty or both present.
 
@@ -179,12 +183,12 @@ final block can end in a partial quad. `num_blocks = ceil(N / block_size)`. A ro
 - **Present**: `N > 0`, with the layout below. Allowed even when every row has `w(i) == 0`.
 
 Writers may choose either form whenever every row has width `0`. The crate's `Pow2` writer
-omits the buffers when no row has remainder bits. Its `Explicit` writer omits them only when
+omits the streams when no row has remainder bits. Its `Explicit` writer omits them only when
 every bin in the table has width `0`.
 
-![Remainder buffers are both empty or both present](docs/format-v1/buffers.svg)
+![Remainder streams are both empty or both present](docs/format-v1/buffers.svg)
 
-### Present buffers
+### Present streams
 
 - `raw_lane_offsets` contains `4 * num_blocks + 1` little-endian `u32` byte offsets into
   `raw_bits`:
@@ -225,7 +229,7 @@ Readers MUST reject a column if any structural rule fails. These rules need one 
 7. Any bin ID outside the table, or above the `Pow2` limit for the type.
 8. Exactly one of `raw_lane_offsets` and `raw_bits` is empty; or both are present with `N == 0`;
    or both are empty while some row has `w(i) > 0`.
-9. Present buffers with `raw_lane_offsets.len() != (4 * num_blocks + 1) * 4`, any lane offset or
+9. Present streams with `raw_lane_offsets.len() != (4 * num_blocks + 1) * 4`, any lane offset or
    length that differs from the rules above, or `raw_bits.len() < end_off + 16`.
 
 A column that passes these rules is safe to decode: no read leaves `raw_bits`. The per-row rules

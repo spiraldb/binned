@@ -179,7 +179,7 @@
 
     const n = raws.length;
     const widths = binIds.map((b) => tableEbits[b]);
-    // The crate's Pow2 writer drops the buffers when no row has bits; its explicit writer when no bin has.
+    // The crate's Pow2 writer drops both remainder streams when no row has bits; its explicit writer when no bin has.
     const present = n > 0 && (table === "pow2" ? Math.max(0, ...widths) : Math.max(...tableEbits)) > 0;
     const rows = qs.map((q, i) => ({ raw: raws[i], q, bin: binIds[i], rem: q - tableLowers[binIds[i]], width: widths[i] }));
     const offsets = [];
@@ -392,9 +392,9 @@ Stored: ${enc.binIds.length} B of bin IDs before entropy coding, ${offBytes} B o
 <p class="mono small">value_type ${type.id} (${type.name}) · table ${enc.table === "pow2" ? "0 (Pow2)" : "1 (Explicit)"} · layout 0 · block_size ${enc.blockSize} · tz ${enc.tz} · features 0${
       enc.table === "explicit" ? ` · ${enc.lowers.length} bins` : ""
     }</p>
-<div class="lbl">bin_ids</div><div class="bytes">${idHtml}</div>
-<div class="lbl">raw_lane_offsets (u32)</div><div class="bytes">${offHtml}</div>
-<div class="lbl">raw_bits: bit 0 on the left of each byte${dataBytes > shownBytes ? `, first ${shownBytes} of ${dataBytes} bytes` : ""}</div><div class="bytes">${rawHtml}</div>`;
+<div class="lbl">bin_ids (u8 child)</div><div class="bytes">${idHtml}</div>
+<div class="lbl">raw_lane_offsets (u32 buffer)</div><div class="bytes">${offHtml}</div>
+<div class="lbl">raw_bits (u8 child): bit 0 on the left of each byte${dataBytes > shownBytes ? `, first ${shownBytes} of ${dataBytes} bytes` : ""}</div><div class="bytes">${rawHtml}</div>`;
   }
 
   // Hovering or focusing a row highlights it everywhere.
