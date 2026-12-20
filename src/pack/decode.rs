@@ -350,8 +350,10 @@ pub unsafe fn unpack_block_4way_u64(
     dst_ordered: &mut [u64],
 ) {
     debug_assert_eq!(dst_ordered.len(), syms.len());
-    if let Some(id) = repeated_id(syms)
-        && (luts.eb[id] == 0 || !crate::simd::vector_takes_repeated())
+    // Where AVX-512 decodes one-ID blocks faster, only zero-width fills skip it, so the scan
+    // runs only when it can pay off.
+    if (max_ebits == 0 || !crate::simd::vector_takes_repeated())
+        && let Some(id) = repeated_id(syms)
     {
         // SAFETY: All IDs match and the caller supplies valid padded lanes.
         unsafe {
@@ -478,8 +480,10 @@ pub unsafe fn unpack_block_4way_i64(
     dst: &mut [i64],
 ) {
     debug_assert_eq!(dst.len(), syms.len());
-    if let Some(id) = repeated_id(syms)
-        && (luts.eb[id] == 0 || !crate::simd::vector_takes_repeated())
+    // Where AVX-512 decodes one-ID blocks faster, only zero-width fills skip it, so the scan
+    // runs only when it can pay off.
+    if (max_ebits == 0 || !crate::simd::vector_takes_repeated())
+        && let Some(id) = repeated_id(syms)
     {
         // SAFETY: All IDs match and the caller supplies valid padded lanes.
         unsafe {
