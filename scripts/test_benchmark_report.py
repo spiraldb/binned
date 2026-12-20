@@ -104,3 +104,23 @@ class PairedTests(unittest.TestCase):
                 table,
             )
             self.assertNotIn("1.00 → 1.50", table)
+
+
+class UnpairedTests(unittest.TestCase):
+    def test_one_sided_benchmarks_and_base_harness_are_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for feature in ("x86_v4", "x86_v3", "neon", "sve"):
+                directory = root / f"codspeed-{feature}"
+                write_profile(directory, "base", {"decode": 1000})
+                write_profile(directory, feature, {"decode": 1000})
+                data = PairedTests.groups([0] * 12)
+                data["pr_only_us"] = {"narrow": 30.0}
+                data["base_only_us"] = {"gone": 20.0}
+                if feature == "neon":
+                    data["base_harness"] = "base"
+                (directory / "paired.json").write_text(json.dumps(data))
+            table = report(root)
+            self.assertIn("| `narrow` | 30.00 (new) |", table)
+            self.assertIn("| `gone` | 20.00 (removed) |", table)
+            self.assertIn("on neon and ran its own", table)
