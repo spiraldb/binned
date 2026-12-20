@@ -20,9 +20,7 @@ use crate::pack::DecodeLuts;
 use crate::pack::decode::ids_below;
 
 /// Caller guarantees one writable 64-bit output slot per ID.
-// Out of line, so the BMI2 reader in the same dispatcher keeps its layout: inlined, it measured
-// 2-4% slower on x86-64-v3.
-#[inline(never)]
+#[inline]
 pub(super) unsafe fn try_expand(
     ids: &[u8],
     luts: &DecodeLuts,
