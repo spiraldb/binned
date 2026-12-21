@@ -108,10 +108,10 @@ impl Row for i64 {
 }
 
 /// Runs kernel `K`, whose vector loop takes `chunk` rows at a time, on the block, then again
-/// with room for every window. The dispatcher picks one
-/// kernel per CPU, so this covers the others. With room, a kernel that `takes` the block must
-/// also decode every whole chunk in its vector loop: one that gives up early still matches the
-/// scalar reader, because the BMI2 tail takes over.
+/// with room for every window. The dispatcher picks one kernel per CPU, so this covers the
+/// others. With room, a kernel that `takes` the block must also decode every whole chunk in its
+/// vector loop: one that gives up early still matches the scalar reader, because the BMI2 tail
+/// takes over.
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 fn check_kernel<K: Kernel<T>, T: Row>(
     luts: &DecodeLuts,
@@ -148,12 +148,21 @@ fn check_kernel<K: Kernel<T>, T: Row>(
 /// Checks each kernel this CPU supports, and says which blocks each must take.
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 fn check_kernels(luts: &DecodeLuts, b: &Block, want: &[u64]) {
+    use super::avx2_unpack::Avx2Bmi2;
+    use super::avx2_unpack::STEP;
     use super::avx512_vbmi::Avx512Vbmi2;
     use super::avx512_vbmi::CHUNK;
     let wide = b.ids.len() >= 64 && (1..=MAX_SINGLE_WORD_BITS).contains(&b.max_ebits);
     let avx512 = wide && super::has_avx512_vbmi2();
     check_kernel::<Avx512Vbmi2, u64>(luts, b, want, avx512, CHUNK);
     check_kernel::<Avx512Vbmi2, i64>(luts, b, want, avx512, CHUNK);
+    let avx2 = wide && super::has_avx2() && super::has_bmi2() && {
+        // Pow2 up to bin 57, restated here so that a change to the kernel's rule fails.
+        let shape = super::TableShape::of(&b.ids, luts);
+        shape.pow2 && shape.bins <= 58
+    };
+    check_kernel::<Avx2Bmi2, u64>(luts, b, want, avx2, STEP);
+    check_kernel::<Avx2Bmi2, i64>(luts, b, want, avx2, STEP);
 }
 
 const LENGTHS: [usize; 14] = [

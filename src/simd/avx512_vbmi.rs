@@ -63,6 +63,7 @@ use core::arch::x86_64::_mm512_xor_si512;
 use super::Kernel;
 use super::PackedBlock;
 use super::TableShape;
+use super::Unpack;
 use super::bmi2;
 use crate::pack::DecodeLuts;
 use crate::pack::decode::MAX_SINGLE_WORD_BITS;
@@ -303,16 +304,13 @@ fn cursor_bits(v: __m512i) -> [usize; 4] {
     core::array::from_fn(|lane| q.0[2 * lane] as usize)
 }
 
-/// One kernel specialisation, picked per block. Returns the rows its vector loop decoded.
-type Unpack<T> = unsafe fn(&[u8], [usize; 4], &[u8], &DecodeLuts, &mut [T]) -> usize;
-
 /// The unpackers for AVX-512 F, BW, VBMI and VBMI2 with BMI2.
 pub(super) struct Avx512Vbmi2;
 
 impl Kernel<u64> for Avx512Vbmi2 {
     #[inline]
     unsafe fn try_unpack(b: PackedBlock<'_>, luts: &DecodeLuts, dst: &mut [u64]) -> Option<usize> {
-        if !b.suits_vector(MAX_SINGLE_WORD_BITS) || !super::has_avx512_vbmi2() {
+        if !(b.suits_vector(MAX_SINGLE_WORD_BITS) && super::has_avx512_vbmi2()) {
             return None;
         }
         // SAFETY: The CPU features and widths were checked, and the caller upholds the bounds.
@@ -323,7 +321,7 @@ impl Kernel<u64> for Avx512Vbmi2 {
 impl Kernel<i64> for Avx512Vbmi2 {
     #[inline]
     unsafe fn try_unpack(b: PackedBlock<'_>, luts: &DecodeLuts, dst: &mut [i64]) -> Option<usize> {
-        if !b.suits_vector(MAX_SINGLE_WORD_BITS) || !super::has_avx512_vbmi2() {
+        if !(b.suits_vector(MAX_SINGLE_WORD_BITS) && super::has_avx512_vbmi2()) {
             return None;
         }
         // SAFETY: `i64` and `u64` have the same layout.
