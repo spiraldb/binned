@@ -3,11 +3,13 @@
 
 //! ISA-specific SIMD kernels for 4-way interleaved packing and unpacking.
 //!
-//! On x86-64, AVX-512 with VBMI2 unpacks integer remainders of up to 57 bits,
-//! AVX2 does so for Pow2 tables, and BMI2 extracts the rest and wide unshifted
-//! float remainders. AVX2 and AVX-512 also vectorize the float conversion when
-//! each remainder fits in a single unaligned word. Zero-width dictionaries of
-//! at most eight (AVX2) or sixteen (AVX-512F) entries use permutations.
+//! On x86-64, AVX-512 with VBMI2 unpacks `u64` and `i64` remainders of up to
+//! 57 bits, and 32- and 16-bit outputs whose remainders fit them. AVX2 does so
+//! for `u64` and `i64` with Pow2 tables, and BMI2 extracts the rest and wide
+//! unshifted float remainders. AVX2 and AVX-512 also vectorize the float
+//! conversion when each remainder fits in a single unaligned word. Zero-width
+//! dictionaries of at most eight (AVX2) or sixteen (AVX-512F) entries use
+//! permutations.
 
 use crate::pack::DecodeLuts;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -346,15 +348,155 @@ pub(crate) unsafe fn try_unpack_4way_u64(
     }
 }
 
+/// An output narrower than `u64`: the low bits of each decoded value, with the top bit flipped
+/// for signed outputs, whose values are ordered by flipping their sign bit.
+pub(crate) trait Narrow: Copy {
+    /// The bit that signed outputs flip, or 0.
+    const SIGN: u64;
+
+    /// The low bits of `value`.
+    fn truncate(value: u64) -> Self;
+
+    /// The row for a decoded `u64` value.
+    #[inline]
+    fn narrow(value: u64) -> Self {
+        Self::truncate(value ^ Self::SIGN)
+    }
+}
+
+impl Narrow for u32 {
+    const SIGN: u64 = 0;
+
+    #[inline]
+    fn truncate(value: u64) -> Self {
+        value as u32
+    }
+}
+
+impl Narrow for i32 {
+    const SIGN: u64 = 1 << 31;
+
+    #[inline]
+    fn truncate(value: u64) -> Self {
+        (value as u32).cast_signed()
+    }
+}
+
+impl Narrow for u16 {
+    const SIGN: u64 = 0;
+
+    #[inline]
+    fn truncate(value: u64) -> Self {
+        value as u16
+    }
+}
+
+impl Narrow for i16 {
+    const SIGN: u64 = 1 << 15;
+
+    #[inline]
+    fn truncate(value: u64) -> Self {
+        (value as u16).cast_signed()
+    }
+}
+
+/// Rows from which flipping a copy of the 4 KiB bounds table beats an XOR per row.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+const FLIP_COPY_ROWS: usize = 512;
+
+/// Dispatches to an ISA-specific 4-way unpacker into a narrow output if available. Returns
+/// `true` if handled.
+///
+/// # Safety
+///
+/// Same preconditions as [`crate::pack::unpack_block_4way_u64`].
+#[inline]
+pub(crate) unsafe fn try_unpack_4way_narrow<T: Narrow>(
+    syms: &[u8],
+    lane_byte_offs: [usize; 4],
+    raw_bits: &[u8],
+    luts: &DecodeLuts,
+    max_ebits: u8,
+    dst: &mut [T],
+) -> bool {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        let block = PackedBlock {
+            syms,
+            lane_byte_offs,
+            raw_bits,
+            max_ebits,
+        };
+        // SAFETY: The caller upholds the block bounds.
+        if unsafe { avx512_vbmi::Avx512Vbmi2::try_unpack(block, luts, dst) }.is_some() {
+            return true;
+        }
+    }
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if max_ebits > 0 && has_bmi2() {
+        if T::SIGN != 0 && syms.len() >= FLIP_COPY_ROWS {
+            // Flipping a copy of the bounds keeps the XOR out of the per-row loop: the low bits
+            // of `(lower ^ sign) + extra` are those of `(lower + extra) ^ sign`.
+            let flipped = DecodeLuts {
+                lo: luts.lo.map(|lower| lower ^ T::SIGN),
+                eb: luts.eb,
+                mask: luts.mask,
+            };
+            // SAFETY: BMI2 was checked and the caller upholds the block bounds.
+            unsafe {
+                bmi2::unpack(
+                    syms,
+                    lane_byte_offs,
+                    raw_bits,
+                    &flipped,
+                    max_ebits,
+                    dst,
+                    |base, extra| T::truncate(base.wrapping_add(extra)),
+                );
+            }
+        } else {
+            // SAFETY: As above.
+            unsafe {
+                bmi2::unpack(
+                    syms,
+                    lane_byte_offs,
+                    raw_bits,
+                    luts,
+                    max_ebits,
+                    dst,
+                    |base, extra| T::narrow(base.wrapping_add(extra)),
+                );
+            }
+        }
+        return true;
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        // SAFETY: Target has NEON and caller upholds unpack preconditions.
+        unsafe {
+            neon::unpack_block_4way_narrow_neon(
+                syms,
+                lane_byte_offs,
+                raw_bits,
+                luts,
+                max_ebits,
+                dst,
+            );
+        }
+        return true;
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = (syms, lane_byte_offs, raw_bits, luts, max_ebits, dst);
+        false
+    }
+}
+
 /// Dispatches to an ISA-specific SIMD 4-way `i64` unpacker if available. Returns `true` if handled.
 ///
 /// # Safety
 ///
 /// Same preconditions as [`crate::pack::unpack_block_4way_i64`].
-/// Rows from which flipping a copy of the 4 KiB bounds table beats an XOR per row.
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-const FLIP_COPY_ROWS: usize = 512;
-
 #[inline]
 pub(crate) unsafe fn try_unpack_4way_i64(
     syms: &[u8],

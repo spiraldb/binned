@@ -62,6 +62,7 @@ use core::arch::aarch64::vst1q_u64;
 use core::arch::aarch64::vsubq_u8;
 use core::arch::aarch64::vtstq_u64;
 
+use super::Narrow;
 use crate::float::ordered_quant_to_f64;
 use crate::float::ordered_to_f64_tz0;
 use crate::pack::DecodeLuts;
@@ -83,14 +84,34 @@ trait QuadStore {
         ordered
     }
 
-    unsafe fn store_quad(&self, dst: *mut u64, u0: u64, u1: u64, u2: u64, u3: u64);
-    fn transform_scalar(&self, u: u64) -> u64;
+    /// The output row type. Only stores with `FLOAT` or `GATHER` set write
+    /// vectors, and those output `u64` bit patterns.
+    type Out;
+
+    unsafe fn store_quad(&self, dst: *mut Self::Out, u0: u64, u1: u64, u2: u64, u3: u64);
+    fn transform_scalar(&self, u: u64) -> Self::Out;
+
+    /// The output bits of `u`, for the stores that output `u64` words.
+    #[inline(always)]
+    fn transform_bits(&self, u: u64) -> u64 {
+        u
+    }
+}
+
+/// The output as `u64` words, for the vector stores that only `FLOAT` and
+/// `GATHER` stores reach. Those output `u64` bit patterns.
+#[inline(always)]
+fn as_words<S: QuadStore>(dst: *mut S::Out) -> *mut u64 {
+    debug_assert!((S::FLOAT || S::GATHER) && size_of::<S::Out>() == 8);
+    dst.cast()
 }
 
 /// Direct `u64` store (also used for `i64` with pre-XORed `lo` table).
 struct StoreIdentity;
 
 impl QuadStore for StoreIdentity {
+    type Out = u64;
+
     const FLOAT: bool = false;
     // Integer blocks measured 10-17% slower through the gather than through the
     // mixed-width loop on Graviton.
@@ -112,10 +133,37 @@ impl QuadStore for StoreIdentity {
     }
 }
 
+/// Truncation to a narrow output, whose sign the caller flipped in the bounds.
+struct StoreNarrow<T>(core::marker::PhantomData<T>);
+
+impl<T: Narrow> QuadStore for StoreNarrow<T> {
+    type Out = T;
+    const FLOAT: bool = false;
+    const GATHER: bool = false;
+
+    #[inline(always)]
+    unsafe fn store_quad(&self, dst: *mut T, u0: u64, u1: u64, u2: u64, u3: u64) {
+        // SAFETY: Caller guarantees `dst` has >= 4 writable elements.
+        unsafe {
+            *dst = T::truncate(u0);
+            *dst.add(1) = T::truncate(u1);
+            *dst.add(2) = T::truncate(u2);
+            *dst.add(3) = T::truncate(u3);
+        }
+    }
+
+    #[inline(always)]
+    fn transform_scalar(&self, u: u64) -> T {
+        T::truncate(u)
+    }
+}
+
 /// Inverse ordering for unshifted floats.
 struct StoreF64Tz0;
 
 impl QuadStore for StoreF64Tz0 {
+    type Out = u64;
+
     #[inline(always)]
     unsafe fn transform_pair(&self, ordered: uint64x2_t) -> uint64x2_t {
         // SAFETY: NEON is enabled. Ordered positives have their sign
@@ -142,6 +190,11 @@ impl QuadStore for StoreF64Tz0 {
     fn transform_scalar(&self, u: u64) -> u64 {
         ordered_to_f64_tz0(u).to_bits()
     }
+
+    #[inline(always)]
+    fn transform_bits(&self, u: u64) -> u64 {
+        ordered_to_f64_tz0(u).to_bits()
+    }
 }
 
 /// NEON `f64` (`tz > 0`) inverse bijection.
@@ -155,6 +208,8 @@ struct StoreF64Quant {
 }
 
 impl QuadStore for StoreF64Quant {
+    type Out = u64;
+
     // The extra mask and shift leave too few free vector registers for the gather.
     const GATHER: bool = false;
 
@@ -180,6 +235,11 @@ impl QuadStore for StoreF64Quant {
 
     #[inline(always)]
     fn transform_scalar(&self, u: u64) -> u64 {
+        ordered_quant_to_f64(u, self.tz, self.width_mask, self.top_bit).to_bits()
+    }
+
+    #[inline(always)]
+    fn transform_bits(&self, u: u64) -> u64 {
         ordered_quant_to_f64(u, self.tz, self.width_mask, self.top_bit).to_bits()
     }
 }
@@ -213,7 +273,7 @@ unsafe fn unpack_quad_u64<const SHIFT: u32, const SPARSE: bool, S: QuadStore>(
     eb_word: u64,
     raw_ptr: *const u8,
     lo_ptr: *const u64,
-    dst_ptr: *mut u64,
+    dst_ptr: *mut S::Out,
     bits: &mut [usize; 4],
     store: &S,
 ) {
@@ -262,7 +322,7 @@ unsafe fn unpack_quad_u64<const SHIFT: u32, const SPARSE: bool, S: QuadStore>(
             let base = vcombine_u64(vcreate_u64(lo[i]), vcreate_u64(lo[i + 1]));
             let extra = vcombine_u64(vcreate_u64(delta[i]), vcreate_u64(delta[i + 1]));
             let ordered = vaddq_u64(base, extra);
-            vst1q_u64(dst_ptr.add(i), store.transform_pair(ordered));
+            vst1q_u64(as_words::<S>(dst_ptr).add(i), store.transform_pair(ordered));
         }
     }
 }
@@ -275,7 +335,7 @@ unsafe fn unpack_quad_u128<const SHIFT: u32, S: QuadStore>(
     raw_ptr: *const u8,
     lo_ptr: *const u64,
     luts: &DecodeLuts,
-    dst_ptr: *mut u64,
+    dst_ptr: *mut S::Out,
     bits: &mut [usize; 4],
     store: &S,
 ) {
@@ -323,7 +383,7 @@ unsafe fn unpack_u32x16<S: QuadStore>(
     bits: &mut [usize; 4],
     raw: *const u8,
     lo: *const u64,
-    dst: *mut u64,
+    dst: *mut S::Out,
 ) {
     // SAFETY: Each cursor is within its lane or just past its last field.
     // Even an empty lane has 16 readable bytes at that position. The caller
@@ -381,11 +441,11 @@ unsafe fn unpack_u32x16<S: QuadStore>(
             let first = vcombine_u64(lower(0), lower(1));
             let last = vcombine_u64(lower(2), lower(3));
             vst1q_u64(
-                dst.add(q * 4),
+                as_words::<S>(dst).add(q * 4),
                 store.transform_pair(vaddw_u32(first, vget_low_u32(deltas))),
             );
             vst1q_u64(
-                dst.add(q * 4 + 2),
+                as_words::<S>(dst).add(q * 4 + 2),
                 store.transform_pair(vaddw_high_u32(last, deltas)),
             );
         }
@@ -406,7 +466,7 @@ unsafe fn unpack_chunk16<
     raw_ptr: *const u8,
     lo_ptr: *const u64,
     luts: &DecodeLuts,
-    dst_ptr: *mut u64,
+    dst_ptr: *mut S::Out,
     bits: &mut [usize; 4],
     store: &S,
 ) {
@@ -470,14 +530,16 @@ unsafe fn unpack_chunk16<
 }
 
 #[inline(always)]
-unsafe fn unpack_integer(
+#[allow(clippy::too_many_arguments)]
+unsafe fn unpack_integer<S: QuadStore>(
     syms: &[u8],
     lane_byte_offs: [usize; 4],
     raw_bits: &[u8],
     lo: &[u64; 256],
     luts: &DecodeLuts,
     max_ebits: u8,
-    dst: *mut u64,
+    dst: *mut S::Out,
+    store: &S,
 ) {
     // SAFETY: Both variants use the caller's buffers and a full lookup table.
     unsafe {
@@ -490,7 +552,7 @@ unsafe fn unpack_integer(
                 luts,
                 max_ebits,
                 dst,
-                &StoreIdentity,
+                store,
             );
         } else {
             unpack_block::<false, _>(
@@ -501,7 +563,7 @@ unsafe fn unpack_integer(
                 luts,
                 max_ebits,
                 dst,
-                &StoreIdentity,
+                store,
             );
         }
     }
@@ -516,7 +578,7 @@ unsafe fn unpack_block<const ZERO_CHUNKS: bool, S: QuadStore>(
     lo: &[u64; 256],
     luts: &DecodeLuts,
     max_ebits: u8,
-    dst: *mut u64,
+    dst: *mut S::Out,
     store: &S,
 ) {
     // SAFETY: The caller guarantees valid lanes, padding and one output per symbol.
@@ -525,9 +587,9 @@ unsafe fn unpack_block<const ZERO_CHUNKS: bool, S: QuadStore>(
             // Integer dictionaries measured slower through the permutation than the
             // singleton loop on Graviton.
             if S::FLOAT && cfg!(target_endian = "little") && ids_below(syms, 8) {
-                expand_eight_bins(syms, lo, dst, store);
+                expand_eight_bins(syms, lo, as_words::<S>(dst), store);
             } else if S::FLOAT && syms.len() >= 1024 {
-                expand_transformed(syms, lo, dst, store);
+                expand_transformed(syms, lo, as_words::<S>(dst), store);
             } else {
                 unpack_zero_ebits(syms, lo.as_ptr(), dst, store);
             }
@@ -586,7 +648,7 @@ unsafe fn unpack_wide<S: QuadStore>(
     raw_bits: &[u8],
     lo: &[u64; 256],
     luts: &DecodeLuts,
-    dst: *mut u64,
+    dst: *mut S::Out,
     store: &S,
 ) {
     let mut bits = lane_byte_offs.map(|off| off * 8);
@@ -624,7 +686,7 @@ unsafe fn unpack_block_core<
     lo_ptr: *const u64,
     luts: &DecodeLuts,
     max_ebits: u8,
-    dst_ptr: *mut u64,
+    dst_ptr: *mut S::Out,
     store: &S,
 ) {
     let blen = syms.len();
@@ -707,7 +769,12 @@ unsafe fn unpack_block_core<
 
 /// Expand eight zero-width symbols without touching the lane cursors.
 #[inline(always)]
-unsafe fn store_singletons<S: QuadStore>(symbols: u64, lo: *const u64, dst: *mut u64, store: &S) {
+unsafe fn store_singletons<S: QuadStore>(
+    symbols: u64,
+    lo: *const u64,
+    dst: *mut S::Out,
+    store: &S,
+) {
     // SAFETY: Each byte indexes a 256-entry table and the caller provides eight slots.
     unsafe {
         let [v0, v1, v2, v3, v4, v5, v6, v7] =
@@ -727,7 +794,7 @@ unsafe fn unpack_uniform<S: QuadStore>(
     raw: &[u8],
     lo: &[u64; 256],
     eb: u8,
-    dst: *mut u64,
+    dst: *mut S::Out,
     store: &S,
 ) {
     let width = usize::from(eb);
@@ -751,12 +818,16 @@ unsafe fn unpack_uniform<S: QuadStore>(
                     let lower = vcombine_u64(vcreate_u64(base(i)), vcreate_u64(base(i + 1)));
                     let words = vcombine_u64(vcreate_u64(read(i)), vcreate_u64(read(i + 1)));
                     let extra = vandq_u64(vshlq_u64(words, shift), vdupq_n_u64(mask));
-                    vst1q_u64(p.add(i), store.transform_pair(vaddq_u64(lower, extra)));
+                    vst1q_u64(
+                        as_words::<S>(p).add(i),
+                        store.transform_pair(vaddq_u64(lower, extra)),
+                    );
                 }
             } else {
-                for lane in 0..4 {
-                    *p.add(lane) = base(lane).wrapping_add((read(lane) >> (bit & 7)) & mask);
-                }
+                let [u0, u1, u2, u3] = core::array::from_fn(|lane| {
+                    base(lane).wrapping_add((read(lane) >> (bit & 7)) & mask)
+                });
+                store.store_quad(p, u0, u1, u2, u3);
             }
             bit += width;
         }
@@ -779,7 +850,7 @@ unsafe fn expand_eight_bins<S: QuadStore>(syms: &[u8], lo: &[u64; 256], dst: *mu
     // SAFETY: All IDs are below eight. Each 16-ID chunk has 16
     // writable words. The deinterleaving load reads exactly eight u64s.
     unsafe {
-        let data: [u64; 8] = core::array::from_fn(|i| store.transform_scalar(lo[i]));
+        let data: [u64; 8] = core::array::from_fn(|i| store.transform_bits(lo[i]));
         let (chunks, tail) = syms.as_chunks::<16>();
         let mut p = dst;
 
@@ -815,7 +886,7 @@ unsafe fn expand_eight_bins<S: QuadStore>(syms: &[u8], lo: &[u64; 256], dst: *mu
 
 #[inline(never)]
 unsafe fn expand_transformed<S: QuadStore>(syms: &[u8], lo: &[u64; 256], dst: *mut u64, store: &S) {
-    let table: [u64; 256] = core::array::from_fn(|i| store.transform_scalar(lo[i]));
+    let table: [u64; 256] = core::array::from_fn(|i| store.transform_bits(lo[i]));
     // SAFETY: The transformed table retains all 256 entries and the
     // caller supplies one slot per symbol. No remainder reads are needed.
     unsafe { unpack_zero_ebits(syms, table.as_ptr(), dst, &StoreIdentity) }
@@ -826,7 +897,7 @@ unsafe fn expand_transformed<S: QuadStore>(syms: &[u8], lo: &[u64; 256], dst: *m
 unsafe fn unpack_zero_ebits<S: QuadStore>(
     syms: &[u8],
     lo_ptr: *const u64,
-    dst_ptr: *mut u64,
+    dst_ptr: *mut S::Out,
     store: &S,
 ) {
     let blen = syms.len();
@@ -882,6 +953,7 @@ pub(crate) unsafe fn unpack_block_4way_u64_neon(
             luts,
             max_ebits,
             dst.as_mut_ptr(),
+            &StoreIdentity,
         );
     }
 }
@@ -931,6 +1003,41 @@ pub(crate) unsafe fn unpack_block_4way_i64_neon(
             luts,
             max_ebits,
             dst_ptr,
+            &StoreIdentity,
+        );
+    }
+}
+
+/// NEON-accelerated 4-way unpack directly into a narrow output for all `max_ebits`. Signed
+/// outputs flip a copy of the bounds, as [`unpack_block_4way_i64_neon`] does.
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn unpack_block_4way_narrow_neon<T: Narrow>(
+    syms: &[u8],
+    lane_byte_offs: [usize; 4],
+    raw_bits: &[u8],
+    luts: &DecodeLuts,
+    max_ebits: u8,
+    dst: &mut [T],
+) {
+    let flipped;
+    let lo = if T::SIGN == 0 {
+        &luts.lo
+    } else {
+        flipped = luts.lo.map(|lower| lower ^ T::SIGN);
+        &flipped
+    };
+    let store = StoreNarrow::<T>(core::marker::PhantomData);
+    // SAFETY: The caller supplies one slot per symbol and valid padded lanes.
+    unsafe {
+        unpack_integer(
+            syms,
+            lane_byte_offs,
+            raw_bits,
+            lo,
+            luts,
+            max_ebits,
+            dst.as_mut_ptr(),
+            &store,
         );
     }
 }

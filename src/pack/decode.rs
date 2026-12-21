@@ -5,6 +5,7 @@
 
 use crate::float::ordered_quant_to_f64;
 use crate::float::ordered_to_f64_tz0;
+use crate::simd::Narrow;
 
 /// Precomputed 256-entry lookup tables `(lowers, ebits, masks)` for branchless 4-way unpacking.
 pub struct DecodeLuts {
@@ -489,6 +490,113 @@ pub unsafe fn unpack_block_4way_f64(
     }
 }
 
+/// Decode a four-lane block into `u32` values. Each row is the low 32 bits of its `u64` value,
+/// as if decoded with [`unpack_block_4way_u64`] and truncated.
+///
+/// # Safety
+///
+/// Same preconditions as [`unpack_block_4way_u64`].
+pub unsafe fn unpack_block_4way_u32(
+    syms: &[u8],
+    lane_byte_offs: [usize; 4],
+    raw_bits: &[u8],
+    luts: &DecodeLuts,
+    max_ebits: u8,
+    dst: &mut [u32],
+) {
+    // SAFETY: Caller upholds `unpack_block_4way_u64` preconditions.
+    unsafe { unpack_narrow(syms, lane_byte_offs, raw_bits, luts, max_ebits, dst) }
+}
+
+/// Decode a four-lane block into `i32` values. Each row is the low 32 bits of its `u64` value
+/// with bit 31 flipped, which undoes ordering signed values by flipping their sign bit.
+///
+/// # Safety
+///
+/// Same preconditions as [`unpack_block_4way_u64`].
+pub unsafe fn unpack_block_4way_i32(
+    syms: &[u8],
+    lane_byte_offs: [usize; 4],
+    raw_bits: &[u8],
+    luts: &DecodeLuts,
+    max_ebits: u8,
+    dst: &mut [i32],
+) {
+    // SAFETY: Caller upholds `unpack_block_4way_u64` preconditions.
+    unsafe { unpack_narrow(syms, lane_byte_offs, raw_bits, luts, max_ebits, dst) }
+}
+
+/// Decode a four-lane block into `u16` values. Each row is the low 16 bits of its `u64` value,
+/// as if decoded with [`unpack_block_4way_u64`] and truncated.
+///
+/// # Safety
+///
+/// Same preconditions as [`unpack_block_4way_u64`].
+pub unsafe fn unpack_block_4way_u16(
+    syms: &[u8],
+    lane_byte_offs: [usize; 4],
+    raw_bits: &[u8],
+    luts: &DecodeLuts,
+    max_ebits: u8,
+    dst: &mut [u16],
+) {
+    // SAFETY: Caller upholds `unpack_block_4way_u64` preconditions.
+    unsafe { unpack_narrow(syms, lane_byte_offs, raw_bits, luts, max_ebits, dst) }
+}
+
+/// Decode a four-lane block into `i16` values. Each row is the low 16 bits of its `u64` value
+/// with bit 15 flipped, which undoes ordering signed values by flipping their sign bit.
+///
+/// # Safety
+///
+/// Same preconditions as [`unpack_block_4way_u64`].
+pub unsafe fn unpack_block_4way_i16(
+    syms: &[u8],
+    lane_byte_offs: [usize; 4],
+    raw_bits: &[u8],
+    luts: &DecodeLuts,
+    max_ebits: u8,
+    dst: &mut [i16],
+) {
+    // SAFETY: Caller upholds `unpack_block_4way_u64` preconditions.
+    unsafe { unpack_narrow(syms, lane_byte_offs, raw_bits, luts, max_ebits, dst) }
+}
+
+/// Decodes a block into a narrow output, with a vector kernel where the CPU has one.
+///
+/// # Safety
+///
+/// Same preconditions as [`unpack_block_4way_u64`].
+#[inline]
+unsafe fn unpack_narrow<T: Narrow>(
+    syms: &[u8],
+    lane_byte_offs: [usize; 4],
+    raw_bits: &[u8],
+    luts: &DecodeLuts,
+    max_ebits: u8,
+    dst: &mut [T],
+) {
+    debug_assert_eq!(dst.len(), syms.len());
+    // SAFETY: Caller upholds `unpack_block_4way_u64` preconditions.
+    if unsafe {
+        crate::simd::try_unpack_4way_narrow(syms, lane_byte_offs, raw_bits, luts, max_ebits, dst)
+    } {
+        return;
+    }
+    // SAFETY: The same lane and output bounds apply to the scalar fallback.
+    unsafe {
+        unpack_scalar(
+            syms,
+            lane_byte_offs,
+            raw_bits,
+            luts,
+            max_ebits,
+            dst,
+            T::narrow,
+        );
+    }
+}
+
 /// Decode a four-lane block directly into `i64` values, undoing the sign-bit bias.
 ///
 /// # Safety
@@ -645,15 +753,21 @@ mod tests {
         let mut u = vec![0; values.len()];
         let mut s = vec![0; values.len()];
         let mut f = vec![0.0; values.len()];
+        let mut narrow = vec![0u32; values.len()];
+        let mut short = vec![0u16; values.len()];
         // SAFETY: The packer supplied valid lanes and 16 bytes of padding
-        // when max is nonzero. All three outputs have one slot per ID.
+        // when max is nonzero. Every output has one slot per ID.
         unsafe {
+            unpack_block_4way_u32(ids, starts, raw, luts, max, &mut narrow);
+            unpack_block_4way_u16(ids, starts, raw, luts, max, &mut short);
             unpack_block_4way_u64(ids, starts, raw, luts, max, &mut u);
             unpack_block_4way_i64(ids, starts, raw, luts, max, &mut s);
             unpack_block_4way_f64(ids, starts, raw, luts, max, tz, &mut f);
         }
         assert_eq!(u, values);
         for (i, &v) in values.iter().enumerate() {
+            assert_eq!(narrow[i], v as u32);
+            assert_eq!(short[i], v as u16);
             assert_eq!(s[i], (v ^ (1 << 63)) as i64);
             let expected = ordered_quant_to_f64(v, tz, u64::MAX >> tz, 1 << (63 - tz));
             assert_eq!(f[i].to_bits(), expected.to_bits());
