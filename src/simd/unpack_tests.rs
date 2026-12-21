@@ -20,7 +20,11 @@ use crate::POW2_LOWERS;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 use crate::pack::decode::MAX_SINGLE_WORD_BITS;
 use crate::pack::decode::unpack_scalar;
+use crate::unpack_block_4way_i16;
+use crate::unpack_block_4way_i32;
 use crate::unpack_block_4way_i64;
+use crate::unpack_block_4way_u16;
+use crate::unpack_block_4way_u32;
 use crate::unpack_block_4way_u64;
 
 /// One block: IDs, lane starts, and random residual bytes that end with exactly 16 bytes of
@@ -62,9 +66,7 @@ fn laid_out(rng: &mut StdRng, luts: &DecodeLuts, ids: Vec<u8>, order: [usize; 4]
 }
 
 fn check(luts: &DecodeLuts, b: &Block) {
-    let n = b.ids.len();
-    let (mut want, mut got) = (vec![0u64; n], vec![0u64; n]);
-    let mut signed = vec![0i64; n];
+    let mut want = vec![0u64; b.ids.len()];
     // SAFETY: `block` sized the lanes from the IDs' widths and added 16 bytes of padding.
     unsafe {
         unpack_scalar(
@@ -76,31 +78,71 @@ fn check(luts: &DecodeLuts, b: &Block) {
             &mut want,
             core::convert::identity,
         );
-        unpack_block_4way_u64(&b.ids, b.starts, &b.raw, luts, b.max_ebits, &mut got);
-        unpack_block_4way_i64(&b.ids, b.starts, &b.raw, luts, b.max_ebits, &mut signed);
     }
-    assert_eq!(got, want, "u64, {n} rows, max width {}", b.max_ebits);
-    for (s, w) in signed.iter().zip(&want) {
-        assert_eq!(*s, (w ^ 1 << 63) as i64);
-    }
+    check_output::<u64>("u64", unpack_block_4way_u64, luts, b, &want);
+    check_output::<i64>("i64", unpack_block_4way_i64, luts, b, &want);
+    check_output::<u32>("u32", unpack_block_4way_u32, luts, b, &want);
+    check_output::<i32>("i32", unpack_block_4way_i32, luts, b, &want);
+    check_output::<u16>("u16", unpack_block_4way_u16, luts, b, &want);
+    check_output::<i16>("i16", unpack_block_4way_i16, luts, b, &want);
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     check_kernels(luts, b, &want);
 }
 
+/// One of the public `unpack_block_4way_*` functions.
+type Decode<T> = unsafe fn(&[u8], [usize; 4], &[u8], &DecodeLuts, u8, &mut [T]);
+
+/// Checks that `decode` returns the row of each scalar-decoded value.
+fn check_output<T: Row>(name: &str, decode: Decode<T>, luts: &DecodeLuts, b: &Block, want: &[u64]) {
+    let mut got = vec![T::default(); want.len()];
+    // SAFETY: As in `check`.
+    unsafe { decode(&b.ids, b.starts, &b.raw, luts, b.max_ebits, &mut got) };
+    for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+        assert_eq!(
+            g,
+            T::of(w),
+            "{name} row {i} of {}, max width {}",
+            want.len(),
+            b.max_ebits
+        );
+    }
+}
+
 /// A kernel's output type, and the row it must hold for each `u64` value.
-#[cfg(all(target_arch = "x86_64", not(miri)))]
 trait Row: Copy + Default + PartialEq + core::fmt::Debug {
     fn of(value: u64) -> Self;
 }
 
-#[cfg(all(target_arch = "x86_64", not(miri)))]
 impl Row for u64 {
     fn of(value: u64) -> Self {
         value
     }
 }
 
-#[cfg(all(target_arch = "x86_64", not(miri)))]
+impl Row for u32 {
+    fn of(value: u64) -> Self {
+        value as u32
+    }
+}
+
+impl Row for u16 {
+    fn of(value: u64) -> Self {
+        value as u16
+    }
+}
+
+impl Row for i32 {
+    fn of(value: u64) -> Self {
+        (value as u32 ^ 1 << 31).cast_signed()
+    }
+}
+
+impl Row for i16 {
+    fn of(value: u64) -> Self {
+        (value as u16 ^ 1 << 15).cast_signed()
+    }
+}
+
 impl Row for i64 {
     fn of(value: u64) -> Self {
         (value ^ 1 << 63) as i64
@@ -156,6 +198,10 @@ fn check_kernels(luts: &DecodeLuts, b: &Block, want: &[u64]) {
     let avx512 = wide && super::has_avx512_vbmi2();
     check_kernel::<Avx512Vbmi2, u64>(luts, b, want, avx512, CHUNK);
     check_kernel::<Avx512Vbmi2, i64>(luts, b, want, avx512, CHUNK);
+    check_kernel::<Avx512Vbmi2, u32>(luts, b, want, avx512 && b.max_ebits <= 32, CHUNK);
+    check_kernel::<Avx512Vbmi2, i32>(luts, b, want, avx512 && b.max_ebits <= 32, CHUNK);
+    check_kernel::<Avx512Vbmi2, u16>(luts, b, want, avx512 && b.max_ebits <= 16, CHUNK);
+    check_kernel::<Avx512Vbmi2, i16>(luts, b, want, avx512 && b.max_ebits <= 16, CHUNK);
     let avx2 = wide && super::has_avx2() && super::has_bmi2() && {
         // Pow2 up to bin 57, restated here so that a change to the kernel's rule fails.
         let shape = super::TableShape::of(&b.ids, luts);
