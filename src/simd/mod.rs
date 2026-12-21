@@ -4,9 +4,9 @@
 //! ISA-specific SIMD kernels for 4-way interleaved packing and unpacking.
 //!
 //! On x86-64, AVX-512 with VBMI2 unpacks integer remainders of up to 57 bits,
-//! and BMI2 extracts the rest and wide unshifted float remainders. AVX2 and
-//! AVX-512 also vectorize the float conversion when each remainder fits in a
-//! single unaligned word.
+//! AVX2 does so for Pow2 tables, and BMI2 extracts the rest
+//! and wide unshifted float remainders. AVX2 and AVX-512 also vectorize the
+//! float conversion when each remainder fits in a single unaligned word.
 
 use crate::pack::DecodeLuts;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -21,6 +21,8 @@ use crate::pack::decode::MAX_SINGLE_WORD_BITS;
 mod arm_encode;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 mod avx2;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+mod avx2_unpack;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 mod avx512;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -113,6 +115,11 @@ impl TableShape {
         Self { bins, pow2 }
     }
 }
+
+/// One specialisation of a vector unpacker, picked per block. Returns the rows its vector loop
+/// decoded.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+type Unpack<T> = unsafe fn(&[u8], [usize; 4], &[u8], &DecodeLuts, &mut [T]) -> usize;
 
 /// One block's packed IDs and remainders, as the `unpack_block_4way_*` functions take them.
 #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -255,7 +262,10 @@ pub(crate) unsafe fn try_unpack_4way_u64(
             max_ebits,
         };
         // SAFETY: The caller upholds the block bounds.
-        if unsafe { avx512_vbmi::Avx512Vbmi2::try_unpack(block, luts, dst) }.is_some() {
+        let taken = unsafe { avx512_vbmi::Avx512Vbmi2::try_unpack(block, luts, dst) }
+            // SAFETY: As above.
+            .or_else(|| unsafe { avx2_unpack::Avx2Bmi2::try_unpack(block, luts, dst) });
+        if taken.is_some() {
             return true;
         }
     }
@@ -317,7 +327,10 @@ pub(crate) unsafe fn try_unpack_4way_i64(
             max_ebits,
         };
         // SAFETY: The caller upholds the block bounds.
-        if unsafe { avx512_vbmi::Avx512Vbmi2::try_unpack(block, luts, dst) }.is_some() {
+        let taken = unsafe { avx512_vbmi::Avx512Vbmi2::try_unpack(block, luts, dst) }
+            // SAFETY: As above.
+            .or_else(|| unsafe { avx2_unpack::Avx2Bmi2::try_unpack(block, luts, dst) });
+        if taken.is_some() {
             return true;
         }
     }
