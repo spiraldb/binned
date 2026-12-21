@@ -243,9 +243,10 @@ unsafe fn unpack_quad_u64<const SHIFT: u32, const SPARSE: bool, S: QuadStore>(
         let r2 = (w2 >> (b2 & 7)) & !(!0u64 << eb2);
         let r3 = (w3 >> (b3 & 7)) & !(!0u64 << eb3);
 
-        // The singleton branch already consumes vector registers. Keep the
-        // nonzero quads in that integer-only loop on scalar registers.
-        if SPARSE {
+        // Integers gain nothing from the vector add below, and the singleton
+        // branch already consumes vector registers, so they stay on scalar
+        // registers.
+        if SPARSE || !S::FLOAT {
             let u0 = (*lo_ptr.add(s0)).wrapping_add(r0);
             let u1 = (*lo_ptr.add(s1)).wrapping_add(r1);
             let u2 = (*lo_ptr.add(s2)).wrapping_add(r2);
