@@ -209,7 +209,13 @@ pub(crate) unsafe fn unpack_scalar<T>(
 
 // A prefix can reject a block cheaply. Always verify the full ID range
 // before using a register table that omits any upper entries.
-#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+#[cfg(all(
+    not(miri),
+    any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_feature = "neon")
+    )
+))]
 #[inline]
 pub(crate) fn ids_below(ids: &[u8], limit: u8) -> bool {
     ids.len() >= 256
@@ -364,6 +370,19 @@ pub unsafe fn unpack_block_4way_u64(
         }
         return;
     }
+    // SAFETY: One output slot per ID; every bit pattern is a valid value.
+    if max_ebits == 0
+        && unsafe {
+            crate::simd::try_expand_dictionary(
+                syms,
+                luts,
+                dst_ordered.as_mut_ptr().cast(),
+                core::convert::identity,
+            )
+        }
+    {
+        return;
+    }
     // SAFETY: Caller upholds `unpack_block_4way_u64` preconditions.
     if unsafe {
         crate::simd::try_unpack_4way_u64(
@@ -431,6 +450,16 @@ pub unsafe fn unpack_block_4way_f64(
                 );
             }
         }
+        return;
+    }
+    // SAFETY: One output slot per ID; every bit pattern is a valid value.
+    if max_ebits == 0
+        && unsafe {
+            crate::simd::try_expand_dictionary(syms, luts, dst.as_mut_ptr().cast(), |u| {
+                ordered_quant_to_f64(u, tz, u64::MAX >> tz, 1 << (63 - tz)).to_bits()
+            })
+        }
+    {
         return;
     }
     // SAFETY: Caller upholds `unpack_block_4way_f64` preconditions.
@@ -600,6 +629,16 @@ pub unsafe fn unpack_block_4way_i64(
                 |u| u as i64,
             );
         }
+        return;
+    }
+    // SAFETY: One output slot per ID; every bit pattern is a valid value.
+    if max_ebits == 0
+        && unsafe {
+            crate::simd::try_expand_dictionary(syms, luts, dst.as_mut_ptr().cast(), |u| {
+                u ^ (1 << 63)
+            })
+        }
+    {
         return;
     }
     // SAFETY: Caller upholds `unpack_block_4way_i64` preconditions.
@@ -851,6 +890,33 @@ mod tests {
                 ids[247] = id;
                 let values = ids.map(|s| lo[usize::from(s)]);
                 check_block(&values, &ids, [0; 4], &[], &luts, 0, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn register_float_tables_keep_four_independent_cursors() {
+        let widths = [7, 57, 0, 39, 25, 0, 31, 3, 17];
+        let lowers: [u64; 9] = core::array::from_fn(|i| (i as u64) << 59);
+        let luts = DecodeLuts::from_slices(&lowers, &widths);
+        for count in [4, 8, 9] {
+            let values: [u64; 263] = core::array::from_fn(|i| {
+                let id = (i * 11 + i / 3 + i / 7) % count;
+                lowers[id] + ((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) & luts.mask[id])
+            });
+            for n in 256..264 {
+                let (ids, offsets, raw) = pack_4way_from_ordered(&values[..n], &lowers, &widths, n);
+                for tz in [0, 1] {
+                    check_block(
+                        &values[..n],
+                        &ids,
+                        read_lane_offsets(&offsets, 0),
+                        &raw,
+                        &luts,
+                        57,
+                        tz,
+                    );
+                }
             }
         }
     }

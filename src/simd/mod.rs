@@ -7,7 +7,9 @@
 //! 57 bits, and 32- and 16-bit outputs whose remainders fit them. AVX2 does so
 //! for `u64` and `i64` with Pow2 tables, and BMI2 extracts the rest and wide
 //! unshifted float remainders. AVX2 and AVX-512 also vectorize the float
-//! conversion when each remainder fits in a single unaligned word.
+//! conversion when each remainder fits in a single unaligned word. Zero-width
+//! dictionaries of at most eight (AVX2) or sixteen (AVX-512F) entries use
+//! permutations.
 
 use crate::pack::DecodeLuts;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -30,6 +32,8 @@ mod avx512;
 mod avx512_vbmi;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 mod bmi2;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+mod dictionary;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
 mod neon;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -65,6 +69,30 @@ fn has_avx2() -> bool {
     }
     #[cfg(all(not(target_feature = "avx2"), not(feature = "std")))]
     {
+        false
+    }
+}
+
+/// Expand a zero-width dictionary block through a register permutation.
+///
+/// # Safety
+///
+/// `dst` must have one writable 64-bit slot per ID.
+#[inline]
+pub(crate) unsafe fn try_expand_dictionary(
+    syms: &[u8],
+    luts: &DecodeLuts,
+    dst: *mut u64,
+    convert: impl Fn(u64) -> u64,
+) -> bool {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        // SAFETY: The caller supplies one slot per ID.
+        unsafe { dictionary::try_expand(syms, luts, dst, convert) }
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+    {
+        let _ = (syms, luts, dst, convert);
         false
     }
 }

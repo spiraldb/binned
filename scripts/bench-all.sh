@@ -32,6 +32,9 @@ build() {
             NEON) export RUSTFLAGS="-C target-feature=+neon,-sve" ;;
             SVE) export RUSTFLAGS="-C target-feature=+sve" ;;
         esac
+        if [[ "$side" == head ]]; then
+            cargo test --locked --release --no-default-features --lib pack::decode::tests
+        fi
         cargo build --locked --release --no-default-features --example compare
         cp target/release/examples/compare "$RUNNER_TEMP/$side-$target"
     done
