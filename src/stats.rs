@@ -9,8 +9,8 @@ use crate::POW2_EBITS;
 use crate::dp::BIN_META_BITS;
 use crate::dp::MAX_DP_BINS;
 use crate::dp::MAX_PREFIXES;
-use crate::dp::candidate_offsets;
 use crate::dp::log2_f64;
+use crate::dp::sample_intervals;
 use crate::learn_bins_dp;
 use crate::pow2_sym;
 
@@ -102,7 +102,7 @@ impl BinStats {
         }
         sample.sort_unstable();
         let mut offsets = [0; MAX_PREFIXES];
-        let m = candidate_offsets(sample, &mut offsets);
+        let (m, _) = sample_intervals(sample, &mut offsets);
         let mut edges = offsets[..=m].to_vec();
         let width = |l: usize, r: usize| u64::BITS - (sample[r - 1] - sample[l]).leading_zeros();
 
