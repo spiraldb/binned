@@ -168,6 +168,23 @@ impl PackTable {
         );
     }
 
+    /// The bin of a block whose values are all equal and fall in a zero-width bin.
+    #[cold]
+    #[inline(never)]
+    fn constant_bin(&self, vals: &[u64]) -> Option<u8> {
+        // Sorted columns have long runs, so a block can start and end on one
+        // value yet differ in the middle. Spot checks reject those before the
+        // full scan.
+        let n = vals.len();
+        if (1..16).any(|k| vals[k * n / 16] != vals[0]) || vals[1..] != vals[..n - 1] {
+            return None;
+        }
+        let bin = self.lowers[..self.len]
+            .partition_point(|&lo| lo <= vals[0])
+            .saturating_sub(1);
+        (self.ebits[bin] == 0).then_some(bin as u8)
+    }
+
     fn pack(&self, vals: &[u64], syms: &mut [u8], writer: &mut LaneWriter) {
         // On ARM, interleave the wide stores with four independent searches.
         // This avoids a second pass over the block for wide float residuals.
@@ -196,12 +213,17 @@ impl PackTable {
             writer.append(bits);
             return;
         }
+        // A constant block in a zero-width bin only needs IDs and an empty
+        // lane record. The cheap test stays inline and the scan out of line.
+        if vals[0] == vals[vals.len() - 1]
+            && let Some(bin) = self.constant_bin(vals)
+        {
+            syms.fill(bin);
+            writer.append([0; 4]);
+            return;
+        }
         self.symbols(vals, syms);
-        // A constant block may have no remainders even if other blocks do.
-        let first = syms[0];
-        let bits = if self.ebits[usize::from(first)] == 0 && syms.iter().all(|&id| id == first) {
-            [0; 4]
-        } else if self.max_ebits <= 56 {
+        let bits = if self.max_ebits <= 56 {
             pack_remainders::<false>(
                 vals,
                 syms,
@@ -305,6 +327,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn constant_blocks_skip_only_zero_width_remainders() {
+        // Constant, mixed with equal endpoints, constant with remainders,
+        // and a short final block. Only the middle two write any bytes.
+        let values = [8, 8, 8, 8, 8, 3, 8, 8, 5, 5, 5, 5, 8];
+        let packed = pack_4way_from_ordered(&values, &[0, 8], &[3, 0], 4);
+        assert_eq!(packed.0, [1, 1, 1, 1, 1, 0, 1, 1, 0, 0, 0, 0, 1]);
+        let offsets = [0, 0, 0, 0, 0, 0, 1, 1, 1, 2, 3, 4, 5, 5, 5, 5, 5];
+        assert_eq!(
+            packed.1,
+            offsets
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(&packed.2[..5], &[3, 5, 5, 5, 5]);
+        let streamed = pack_4way_streaming(values.len(), &[0, 8], &[3, 0], 4, |i, dst| {
+            dst.copy_from_slice(&values[i..i + dst.len()]);
+        });
+        assert_eq!(streamed, packed);
     }
 
     #[test]

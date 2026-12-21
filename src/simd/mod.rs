@@ -428,7 +428,11 @@ pub(crate) unsafe fn try_unpack_4way_narrow<T: Narrow>(
             max_ebits,
         };
         // SAFETY: The caller upholds the block bounds.
-        if unsafe { avx512_vbmi::Avx512Vbmi2::try_unpack(block, luts, dst) }.is_some() {
+        if unsafe { avx512_vbmi::Avx512Vbmi2::try_unpack(block, luts, dst) }
+            // SAFETY: As above.
+            .or_else(|| unsafe { avx2_unpack::Avx2Bmi2::try_unpack(block, luts, dst) })
+            .is_some()
+        {
             return true;
         }
     }

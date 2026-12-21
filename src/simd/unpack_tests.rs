@@ -209,6 +209,12 @@ fn check_kernels(luts: &DecodeLuts, b: &Block, want: &[u64]) {
     };
     check_kernel::<Avx2Bmi2, u64>(luts, b, want, avx2, STEP);
     check_kernel::<Avx2Bmi2, i64>(luts, b, want, avx2, STEP);
+    let avx2_u16 = b.ids.len() >= 64
+        && (1..=16).contains(&b.max_ebits)
+        && super::has_avx2()
+        && super::has_bmi2();
+    check_kernel::<Avx2Bmi2, u16>(luts, b, want, avx2_u16, STEP);
+    check_kernel::<Avx2Bmi2, i16>(luts, b, want, avx2_u16, STEP);
 }
 
 const LENGTHS: [usize; 14] = [
