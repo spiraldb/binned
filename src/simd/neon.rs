@@ -3,11 +3,12 @@
 
 //! `aarch64` NEON-accelerated 4-way interleaved unpackers.
 //!
-//! Uses NEON `vld1q_u8` + `vqtbl4q_u8` to batch-load 16 symbols and look up all 16 per-bin bit
-//! widths (`eb`) in registers with zero `luts.eb` memory loads, computes bit masks in registers via
-//! `!(!0u64 << eb)` (zero `luts.mask` loads for `eb <= 57`), pre-XORs `luts.lo` for `i64`
-//! (`(lo + r) ^ sign == (lo ^ sign) + r`), offloads `f64` bijection to NEON pipes, and dynamically
-//! fast-paths `max_ebits > 57` blocks whenever a 16-element chunk has `vmaxvq_u8(eb16) <= 57`.
+//! NEON table lookups expand 16 symbol widths at a time. Narrow fields
+//! use a second set of lookups to gather four quads of packed remainders.
+//! Larger fields use unaligned words. Mixed-width blocks check each
+//! chunk for fields wider than 57 bits. Blocks with frequent wide fields
+//! use 128-bit reads throughout. For equal widths the four lane cursors
+//! coincide. Small zero-width dictionaries fit in four vector registers.
 
 #![expect(
     clippy::inline_always,
@@ -18,27 +19,45 @@ use core::arch::aarch64::int64x2_t;
 use core::arch::aarch64::uint8x16_t;
 use core::arch::aarch64::uint8x16x4_t;
 use core::arch::aarch64::uint64x2_t;
+use core::arch::aarch64::vaddq_u8;
+use core::arch::aarch64::vaddq_u64;
+use core::arch::aarch64::vaddw_high_u32;
+use core::arch::aarch64::vaddw_u32;
 use core::arch::aarch64::vandq_u8;
+use core::arch::aarch64::vandq_u64;
 use core::arch::aarch64::vbslq_u64;
 use core::arch::aarch64::vcgtq_u8;
 use core::arch::aarch64::vcleq_u8;
+use core::arch::aarch64::vcltzq_s64;
 use core::arch::aarch64::vcombine_u64;
 use core::arch::aarch64::vcreate_u64;
 use core::arch::aarch64::vdupq_n_s64;
 use core::arch::aarch64::vdupq_n_u8;
+use core::arch::aarch64::vdupq_n_u32;
 use core::arch::aarch64::vdupq_n_u64;
 use core::arch::aarch64::veorq_u64;
+use core::arch::aarch64::vextq_u8;
+use core::arch::aarch64::vget_low_u32;
+use core::arch::aarch64::vgetq_lane_u32;
 use core::arch::aarch64::vgetq_lane_u64;
 use core::arch::aarch64::vld1q_u8;
+use core::arch::aarch64::vld1q_u8_x2;
 use core::arch::aarch64::vld1q_u8_x4;
 use core::arch::aarch64::vld1q_u64;
 use core::arch::aarch64::vmaxvq_u8;
 use core::arch::aarch64::vmaxvq_u32;
 use core::arch::aarch64::vorrq_u8;
+use core::arch::aarch64::vqtbl1q_u8;
+use core::arch::aarch64::vqtbl2q_u8;
 use core::arch::aarch64::vqtbl4q_u8;
+use core::arch::aarch64::vreinterpretq_s32_u8;
+use core::arch::aarch64::vreinterpretq_s64_u64;
+use core::arch::aarch64::vreinterpretq_u8_u32;
 use core::arch::aarch64::vreinterpretq_u32_u8;
 use core::arch::aarch64::vreinterpretq_u64_u8;
+use core::arch::aarch64::vshlq_u32;
 use core::arch::aarch64::vshlq_u64;
+use core::arch::aarch64::vshrq_n_u8;
 use core::arch::aarch64::vst1q_u64;
 use core::arch::aarch64::vsubq_u8;
 use core::arch::aarch64::vtstq_u64;
@@ -47,9 +66,23 @@ use crate::float::ordered_quant_to_f64;
 use crate::float::ordered_to_f64_tz0;
 use crate::pack::DecodeLuts;
 use crate::pack::decode::MAX_SINGLE_WORD_BITS;
+use crate::pack::decode::MAX_U32_BITS;
+use crate::pack::decode::ids_below;
+use crate::pack::decode::prefer_singleton_loop;
+use crate::pack::decode::prefer_wide_loop;
+use crate::pack::decode::uniform_width;
+use crate::pack::decode::unpack_fixed;
 
 /// Output store strategy for a decoded quad `(u0, u1, u2, u3)`.
 trait QuadStore {
+    const FLOAT: bool = true;
+    const GATHER: bool = true;
+
+    #[inline(always)]
+    unsafe fn transform_pair(&self, ordered: uint64x2_t) -> uint64x2_t {
+        ordered
+    }
+
     unsafe fn store_quad(&self, dst: *mut u64, u0: u64, u1: u64, u2: u64, u3: u64);
     fn transform_scalar(&self, u: u64) -> u64;
 }
@@ -58,6 +91,10 @@ trait QuadStore {
 struct StoreIdentity;
 
 impl QuadStore for StoreIdentity {
+    const FLOAT: bool = false;
+    // Integer blocks measured 10-17% slower through the gather than through the
+    // mixed-width loop on Graviton.
+    const GATHER: bool = false;
     #[inline(always)]
     unsafe fn store_quad(&self, dst: *mut u64, u0: u64, u1: u64, u2: u64, u3: u64) {
         // SAFETY: Caller guarantees `dst` has >= 4 writable elements.
@@ -75,10 +112,21 @@ impl QuadStore for StoreIdentity {
     }
 }
 
-/// Scalar GPR `f64` (`tz == 0`) inverse bijection (avoids GPR->SIMD cross-domain moves).
+/// Inverse ordering for unshifted floats.
 struct StoreF64Tz0;
 
 impl QuadStore for StoreF64Tz0 {
+    #[inline(always)]
+    unsafe fn transform_pair(&self, ordered: uint64x2_t) -> uint64x2_t {
+        // SAFETY: NEON is enabled. Ordered positives have their sign
+        // bit flipped. Ordered negatives have all their bits flipped.
+        unsafe {
+            let positive = vcltzq_s64(vreinterpretq_s64_u64(ordered));
+            let mask = vbslq_u64(positive, vdupq_n_u64(1 << 63), vdupq_n_u64(u64::MAX));
+            veorq_u64(ordered, mask)
+        }
+    }
+
     #[inline(always)]
     unsafe fn store_quad(&self, dst: *mut u64, u0: u64, u1: u64, u2: u64, u3: u64) {
         // SAFETY: Caller guarantees `dst` has >= 4 writable elements.
@@ -107,16 +155,26 @@ struct StoreF64Quant {
 }
 
 impl QuadStore for StoreF64Quant {
+    // The extra mask and shift leave too few free vector registers for the gather.
+    const GATHER: bool = false;
+
+    #[inline(always)]
+    unsafe fn transform_pair(&self, ordered: uint64x2_t) -> uint64x2_t {
+        // SAFETY: NEON is enabled.
+        unsafe {
+            let mask = vbslq_u64(vtstq_u64(ordered, self.tb_v), self.tb_v, self.wm_v);
+            vshlq_u64(veorq_u64(ordered, mask), self.shift_v)
+        }
+    }
+
     #[inline(always)]
     unsafe fn store_quad(&self, dst: *mut u64, u0: u64, u1: u64, u2: u64, u3: u64) {
         // SAFETY: Caller guarantees `dst` has >= 4 writable elements and NEON is enabled.
         unsafe {
             let v01 = vcombine_u64(vcreate_u64(u0), vcreate_u64(u1));
             let v23 = vcombine_u64(vcreate_u64(u2), vcreate_u64(u3));
-            let m01 = vbslq_u64(vtstq_u64(v01, self.tb_v), self.tb_v, self.wm_v);
-            let m23 = vbslq_u64(vtstq_u64(v23, self.tb_v), self.tb_v, self.wm_v);
-            vst1q_u64(dst, vshlq_u64(veorq_u64(v01, m01), self.shift_v));
-            vst1q_u64(dst.add(2), vshlq_u64(veorq_u64(v23, m23), self.shift_v));
+            vst1q_u64(dst, self.transform_pair(v01));
+            vst1q_u64(dst.add(2), self.transform_pair(v23));
         }
     }
 
@@ -150,16 +208,13 @@ unsafe fn eb_tail_is_zero(eb: &[u8; 256], max_ebits: u8) -> bool {
 /// Unpacks one quad (4 elements) using 64-bit unaligned reads and in-register mask (`eb <= 57`).
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn unpack_quad_u64<const SHIFT: u32, S: QuadStore>(
+unsafe fn unpack_quad_u64<const SHIFT: u32, const SPARSE: bool, S: QuadStore>(
     s_word: u64,
     eb_word: u64,
     raw_ptr: *const u8,
     lo_ptr: *const u64,
     dst_ptr: *mut u64,
-    bo0: &mut usize,
-    bo1: &mut usize,
-    bo2: &mut usize,
-    bo3: &mut usize,
+    bits: &mut [usize; 4],
     store: &S,
 ) {
     // SAFETY: Caller guarantees `raw_ptr` has >= 16B slack, `lo_ptr` has 256 entries,
@@ -175,14 +230,8 @@ unsafe fn unpack_quad_u64<const SHIFT: u32, S: QuadStore>(
         let eb2 = ((eb_word >> (SHIFT + 16)) & 0xff) as usize;
         let eb3 = ((eb_word >> (SHIFT + 24)) & 0xff) as usize;
 
-        let b0 = *bo0;
-        let b1 = *bo1;
-        let b2 = *bo2;
-        let b3 = *bo3;
-        *bo0 = b0 + eb0;
-        *bo1 = b1 + eb1;
-        *bo2 = b2 + eb2;
-        *bo3 = b3 + eb3;
+        let [b0, b1, b2, b3] = *bits;
+        *bits = [b0 + eb0, b1 + eb1, b2 + eb2, b3 + eb3];
 
         let w0 = raw_ptr.add(b0 >> 3).cast::<u64>().read_unaligned();
         let w1 = raw_ptr.add(b1 >> 3).cast::<u64>().read_unaligned();
@@ -194,12 +243,27 @@ unsafe fn unpack_quad_u64<const SHIFT: u32, S: QuadStore>(
         let r2 = (w2 >> (b2 & 7)) & !(!0u64 << eb2);
         let r3 = (w3 >> (b3 & 7)) & !(!0u64 << eb3);
 
-        let u0 = (*lo_ptr.add(s0)).wrapping_add(r0);
-        let u1 = (*lo_ptr.add(s1)).wrapping_add(r1);
-        let u2 = (*lo_ptr.add(s2)).wrapping_add(r2);
-        let u3 = (*lo_ptr.add(s3)).wrapping_add(r3);
-
-        store.store_quad(dst_ptr, u0, u1, u2, u3);
+        // Integers gain nothing from the vector add below, and the singleton
+        // branch already consumes vector registers, so they stay on scalar
+        // registers.
+        if SPARSE || !S::FLOAT {
+            let u0 = (*lo_ptr.add(s0)).wrapping_add(r0);
+            let u1 = (*lo_ptr.add(s1)).wrapping_add(r1);
+            let u2 = (*lo_ptr.add(s2)).wrapping_add(r2);
+            let u3 = (*lo_ptr.add(s3)).wrapping_add(r3);
+            store.store_quad(dst_ptr, u0, u1, u2, u3);
+            return;
+        }
+        // Do the final addition and output conversion on the vector units,
+        // independent of the shifts and masks in the integer registers.
+        let lo = [s0, s1, s2, s3].map(|id| *lo_ptr.add(id));
+        let delta = [r0, r1, r2, r3];
+        for i in [0, 2] {
+            let base = vcombine_u64(vcreate_u64(lo[i]), vcreate_u64(lo[i + 1]));
+            let extra = vcombine_u64(vcreate_u64(delta[i]), vcreate_u64(delta[i + 1]));
+            let ordered = vaddq_u64(base, extra);
+            vst1q_u64(dst_ptr.add(i), store.transform_pair(ordered));
+        }
     }
 }
 
@@ -208,18 +272,14 @@ unsafe fn unpack_quad_u64<const SHIFT: u32, S: QuadStore>(
 #[allow(clippy::too_many_arguments)]
 unsafe fn unpack_quad_u128<const SHIFT: u32, S: QuadStore>(
     s_word: u64,
-    eb_word: u64,
     raw_ptr: *const u8,
     lo_ptr: *const u64,
-    mask_ptr: *const u64,
+    luts: &DecodeLuts,
     dst_ptr: *mut u64,
-    bo0: &mut usize,
-    bo1: &mut usize,
-    bo2: &mut usize,
-    bo3: &mut usize,
+    bits: &mut [usize; 4],
     store: &S,
 ) {
-    // SAFETY: Caller guarantees `raw_ptr` has >= 16B slack, `lo_ptr`/`mask_ptr` have 256 entries,
+    // SAFETY: Caller guarantees `raw_ptr` has >= 16B slack, `lo_ptr` has 256 entries,
     // and `dst_ptr` has >= 4 writable elements.
     unsafe {
         let s0 = ((s_word >> SHIFT) & 0xff) as usize;
@@ -227,29 +287,22 @@ unsafe fn unpack_quad_u128<const SHIFT: u32, S: QuadStore>(
         let s2 = ((s_word >> (SHIFT + 16)) & 0xff) as usize;
         let s3 = ((s_word >> (SHIFT + 24)) & 0xff) as usize;
 
-        let eb0 = ((eb_word >> SHIFT) & 0xff) as usize;
-        let eb1 = ((eb_word >> (SHIFT + 8)) & 0xff) as usize;
-        let eb2 = ((eb_word >> (SHIFT + 16)) & 0xff) as usize;
-        let eb3 = ((eb_word >> (SHIFT + 24)) & 0xff) as usize;
+        // Look widths up here so the compiler can keep the common
+        // single-word path's extracted widths out of the wide branch.
+        let [eb0, eb1, eb2, eb3] = [s0, s1, s2, s3].map(|id| usize::from(luts.eb[id]));
 
-        let b0 = *bo0;
-        let b1 = *bo1;
-        let b2 = *bo2;
-        let b3 = *bo3;
-        *bo0 = b0 + eb0;
-        *bo1 = b1 + eb1;
-        *bo2 = b2 + eb2;
-        *bo3 = b3 + eb3;
+        let [b0, b1, b2, b3] = *bits;
+        *bits = [b0 + eb0, b1 + eb1, b2 + eb2, b3 + eb3];
 
         let w0 = raw_ptr.add(b0 >> 3).cast::<u128>().read_unaligned();
         let w1 = raw_ptr.add(b1 >> 3).cast::<u128>().read_unaligned();
         let w2 = raw_ptr.add(b2 >> 3).cast::<u128>().read_unaligned();
         let w3 = raw_ptr.add(b3 >> 3).cast::<u128>().read_unaligned();
 
-        let r0 = ((w0 >> (b0 & 7)) as u64) & *mask_ptr.add(s0);
-        let r1 = ((w1 >> (b1 & 7)) as u64) & *mask_ptr.add(s1);
-        let r2 = ((w2 >> (b2 & 7)) as u64) & *mask_ptr.add(s2);
-        let r3 = ((w3 >> (b3 & 7)) as u64) & *mask_ptr.add(s3);
+        let r0 = ((w0 >> (b0 & 7)) as u64) & luts.mask[s0];
+        let r1 = ((w1 >> (b1 & 7)) as u64) & luts.mask[s1];
+        let r2 = ((w2 >> (b2 & 7)) as u64) & luts.mask[s2];
+        let r3 = ((w3 >> (b3 & 7)) as u64) & luts.mask[s3];
 
         let u0 = (*lo_ptr.add(s0)).wrapping_add(r0);
         let u1 = (*lo_ptr.add(s1)).wrapping_add(r1);
@@ -260,20 +313,101 @@ unsafe fn unpack_quad_u128<const SHIFT: u32, S: QuadStore>(
     }
 }
 
+/// Decode four quads at once. The four 16-byte windows form one 64-byte
+/// lookup table. Each TBL picks four unaligned little-endian u32s from it.
+#[inline(always)]
+unsafe fn unpack_u32x16<S: QuadStore>(
+    store: &S,
+    symbols: [u64; 2],
+    widths: uint8x16_t,
+    bits: &mut [usize; 4],
+    raw: *const u8,
+    lo: *const u64,
+    dst: *mut u64,
+) {
+    // SAFETY: Each cursor is within its lane or just past its last field.
+    // Even an empty lane has 16 readable bytes at that position. The caller
+    // supplies all 256 lower bounds, 16 output slots, and widths <= 25.
+    unsafe {
+        let windows = uint8x16x4_t(
+            vld1q_u8(raw.add(bits[0] >> 3)),
+            vld1q_u8(raw.add(bits[1] >> 3)),
+            vld1q_u8(raw.add(bits[2] >> 3)),
+            vld1q_u8(raw.add(bits[3] >> 3)),
+        );
+
+        // Prefix sums with stride four, independently for each lane. Each
+        // total fits in one byte (4 * 25). Include the old sub-byte cursor
+        // in the start positions, but not in the distance to advance.
+        let zero = vdupq_n_u8(0);
+        let pairs = vaddq_u8(widths, vextq_u8::<12>(zero, widths));
+        let sums = vaddq_u8(pairs, vextq_u8::<8>(zero, pairs));
+        let starts = u32::from_le_bytes(bits.map(|b| (b & 7) as u8));
+        let positions = vaddq_u8(
+            vreinterpretq_u8_u32(vdupq_n_u32(starts)),
+            vextq_u8::<12>(zero, sums),
+        );
+        let advance = vgetq_lane_u32::<3>(vreinterpretq_u32_u8(sums)).to_le_bytes();
+        for lane in 0..4 {
+            bits[lane] += usize::from(advance[lane]);
+        }
+
+        // The fourth field starts at most 7 + 3 * 25 = 82 bits in,
+        // so even the last u32 stays within its own 16-byte window.
+        let lanes = vdupq_n_u32(u32::from_le_bytes([0, 16, 32, 48]));
+        let indices = vaddq_u8(vshrq_n_u8::<3>(positions), vreinterpretq_u8_u32(lanes));
+        let byte_offsets = vdupq_n_u32(u32::from_le_bytes([0, 1, 2, 3]));
+
+        // USHL uses the signed low byte of each count. Shift unwanted high
+        // bits out, then shift back logically. A width of zero shifts the
+        // whole word out. The left count is nonnegative since 25 + 7 <= 32.
+        let right = vsubq_u8(widths, vdupq_n_u8(32));
+        let left = vsubq_u8(vsubq_u8(zero, right), vandq_u8(positions, vdupq_n_u8(7)));
+        for q in 0..4 {
+            // Replicate each byte of this quad four times.
+            let pattern: [u8; 16] = core::array::from_fn(|i| (4 * q + i / 4) as u8);
+            let repeat = vld1q_u8(pattern.as_ptr());
+            let offsets = vaddq_u8(
+                vqtbl1q_u8(indices, repeat),
+                vreinterpretq_u8_u32(byte_offsets),
+            );
+            let words = vreinterpretq_u32_u8(vqtbl4q_u8(windows, offsets));
+            let l = vreinterpretq_s32_u8(vqtbl1q_u8(left, repeat));
+            let r = vreinterpretq_s32_u8(vqtbl1q_u8(right, repeat));
+            let deltas = vshlq_u32(vshlq_u32(words, l), r);
+
+            let ids = symbols[q / 2] >> (32 * (q % 2));
+            let lower = |lane: usize| vcreate_u64(*lo.add(usize::from((ids >> (8 * lane)) as u8)));
+            let first = vcombine_u64(lower(0), lower(1));
+            let last = vcombine_u64(lower(2), lower(3));
+            vst1q_u64(
+                dst.add(q * 4),
+                store.transform_pair(vaddw_u32(first, vget_low_u32(deltas))),
+            );
+            vst1q_u64(
+                dst.add(q * 4 + 2),
+                store.transform_pair(vaddw_high_u32(last, deltas)),
+            );
+        }
+    }
+}
+
 /// Unpacks 16 elements (4 quads) given preloaded `s16` and `eb16`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn unpack_chunk16<const CHECK_WIDE: bool, const ZERO_CHUNKS: bool, S: QuadStore>(
+unsafe fn unpack_chunk16<
+    const CHECK_WIDE: bool,
+    const ZERO_CHUNKS: bool,
+    const NARROW: bool,
+    S: QuadStore,
+>(
     s16: uint8x16_t,
     eb16: uint8x16_t,
     raw_ptr: *const u8,
     lo_ptr: *const u64,
-    mask_ptr: *const u64,
+    luts: &DecodeLuts,
     dst_ptr: *mut u64,
-    bo0: &mut usize,
-    bo1: &mut usize,
-    bo2: &mut usize,
-    bo3: &mut usize,
+    bits: &mut [usize; 4],
     store: &S,
 ) {
     // SAFETY: Caller guarantees buffer bounds and slack.
@@ -290,111 +424,49 @@ unsafe fn unpack_chunk16<const CHECK_WIDE: bool, const ZERO_CHUNKS: bool, S: Qua
             return;
         }
 
+        if NARROW {
+            unpack_u32x16(store, [s_lo, s_hi], eb16, bits, raw_ptr, lo_ptr, dst_ptr);
+            return;
+        }
+
         if !CHECK_WIDE || vmaxvq_u8(eb16) <= MAX_SINGLE_WORD_BITS {
-            unpack_quad_u64::<0, _>(
-                s_lo, eb_lo, raw_ptr, lo_ptr, dst_ptr, bo0, bo1, bo2, bo3, store,
+            unpack_quad_u64::<0, ZERO_CHUNKS, _>(
+                s_lo, eb_lo, raw_ptr, lo_ptr, dst_ptr, bits, store,
             );
-            unpack_quad_u64::<32, _>(
+            unpack_quad_u64::<32, ZERO_CHUNKS, _>(
                 s_lo,
                 eb_lo,
                 raw_ptr,
                 lo_ptr,
                 dst_ptr.add(4),
-                bo0,
-                bo1,
-                bo2,
-                bo3,
+                bits,
                 store,
             );
-            unpack_quad_u64::<0, _>(
+            unpack_quad_u64::<0, ZERO_CHUNKS, _>(
                 s_hi,
                 eb_hi,
                 raw_ptr,
                 lo_ptr,
                 dst_ptr.add(8),
-                bo0,
-                bo1,
-                bo2,
-                bo3,
+                bits,
                 store,
             );
-            unpack_quad_u64::<32, _>(
+            unpack_quad_u64::<32, ZERO_CHUNKS, _>(
                 s_hi,
                 eb_hi,
                 raw_ptr,
                 lo_ptr,
                 dst_ptr.add(12),
-                bo0,
-                bo1,
-                bo2,
-                bo3,
+                bits,
                 store,
             );
         } else {
-            unpack_quad_u128::<0, _>(
-                s_lo, eb_lo, raw_ptr, lo_ptr, mask_ptr, dst_ptr, bo0, bo1, bo2, bo3, store,
-            );
-            unpack_quad_u128::<32, _>(
-                s_lo,
-                eb_lo,
-                raw_ptr,
-                lo_ptr,
-                mask_ptr,
-                dst_ptr.add(4),
-                bo0,
-                bo1,
-                bo2,
-                bo3,
-                store,
-            );
-            unpack_quad_u128::<0, _>(
-                s_hi,
-                eb_hi,
-                raw_ptr,
-                lo_ptr,
-                mask_ptr,
-                dst_ptr.add(8),
-                bo0,
-                bo1,
-                bo2,
-                bo3,
-                store,
-            );
-            unpack_quad_u128::<32, _>(
-                s_hi,
-                eb_hi,
-                raw_ptr,
-                lo_ptr,
-                mask_ptr,
-                dst_ptr.add(12),
-                bo0,
-                bo1,
-                bo2,
-                bo3,
-                store,
-            );
+            unpack_quad_u128::<0, _>(s_lo, raw_ptr, lo_ptr, luts, dst_ptr, bits, store);
+            unpack_quad_u128::<32, _>(s_lo, raw_ptr, lo_ptr, luts, dst_ptr.add(4), bits, store);
+            unpack_quad_u128::<0, _>(s_hi, raw_ptr, lo_ptr, luts, dst_ptr.add(8), bits, store);
+            unpack_quad_u128::<32, _>(s_hi, raw_ptr, lo_ptr, luts, dst_ptr.add(12), bits, store);
         }
     }
-}
-
-// Only choose the sparse loop when at least half of four evenly spaced
-// probes are singleton runs. It still checks each chunk before skipping reads.
-#[inline]
-fn prefer_singleton_loop(syms: &[u8], luts: &DecodeLuts) -> bool {
-    if syms.len() < 128 {
-        return false;
-    }
-    let (chunks, _) = syms.as_chunks::<16>();
-    let last = syms.len() - 16;
-    [0, last / 3, 2 * last / 3, last]
-        .iter()
-        .filter(|&&at| {
-            chunks[at / 16]
-                .iter()
-                .all(|&s| luts.eb[usize::from(s)] == 0)
-        })
-        .count()
-        >= 2
 }
 
 #[inline(always)]
@@ -407,38 +479,31 @@ unsafe fn unpack_integer(
     max_ebits: u8,
     dst: *mut u64,
 ) {
-    let decode = if max_ebits != 0 && prefer_singleton_loop(syms, luts) {
-        unpack_integer_loop::<true>
-    } else {
-        unpack_integer_loop::<false>
-    };
     // SAFETY: Both variants use the caller's buffers and a full lookup table.
-    unsafe { decode(syms, lane_byte_offs, raw_bits, lo, luts, max_ebits, dst) }
-}
-
-// Keep the dense integer loop separate so it never tests for singleton chunks.
-#[inline(never)]
-unsafe fn unpack_integer_loop<const ZERO_CHUNKS: bool>(
-    syms: &[u8],
-    lane_byte_offs: [usize; 4],
-    raw_bits: &[u8],
-    lo: &[u64; 256],
-    luts: &DecodeLuts,
-    max_ebits: u8,
-    dst: *mut u64,
-) {
-    // SAFETY: The caller supplies a full lookup table, valid lanes and one slot per symbol.
     unsafe {
-        unpack_block::<ZERO_CHUNKS, _>(
-            syms,
-            lane_byte_offs,
-            raw_bits,
-            lo,
-            luts,
-            max_ebits,
-            dst,
-            &StoreIdentity,
-        );
+        if max_ebits != 0 && prefer_singleton_loop(syms, &luts.eb) {
+            unpack_block::<true, _>(
+                syms,
+                lane_byte_offs,
+                raw_bits,
+                lo,
+                luts,
+                max_ebits,
+                dst,
+                &StoreIdentity,
+            );
+        } else {
+            unpack_block::<false, _>(
+                syms,
+                lane_byte_offs,
+                raw_bits,
+                lo,
+                luts,
+                max_ebits,
+                dst,
+                &StoreIdentity,
+            );
+        }
     }
 }
 
@@ -457,9 +522,23 @@ unsafe fn unpack_block<const ZERO_CHUNKS: bool, S: QuadStore>(
     // SAFETY: The caller guarantees valid lanes, padding and one output per symbol.
     unsafe {
         if max_ebits == 0 {
-            unpack_zero_ebits(syms, lo.as_ptr(), dst, store);
-        } else if max_ebits <= MAX_SINGLE_WORD_BITS {
-            unpack_block_core::<false, ZERO_CHUNKS, _>(
+            // Integer dictionaries measured slower through the permutation than the
+            // singleton loop on Graviton.
+            if S::FLOAT && cfg!(target_endian = "little") && ids_below(syms, 8) {
+                expand_eight_bins(syms, lo, dst, store);
+            } else if S::FLOAT && syms.len() >= 1024 {
+                expand_transformed(syms, lo, dst, store);
+            } else {
+                unpack_zero_ebits(syms, lo.as_ptr(), dst, store);
+            }
+        } else if S::FLOAT && uniform_width(syms, &luts.eb, max_ebits, true) {
+            unpack_uniform(syms, lane_byte_offs, raw_bits, lo, max_ebits, dst, store);
+        } else if S::GATHER
+            && cfg!(target_endian = "little")
+            && max_ebits <= MAX_U32_BITS
+            && syms.len() >= 16
+        {
+            unpack_block_core::<false, ZERO_CHUNKS, true, _>(
                 syms,
                 lane_byte_offs,
                 raw_bits,
@@ -469,8 +548,21 @@ unsafe fn unpack_block<const ZERO_CHUNKS: bool, S: QuadStore>(
                 dst,
                 store,
             );
+        } else if max_ebits <= MAX_SINGLE_WORD_BITS {
+            unpack_block_core::<false, ZERO_CHUNKS, false, _>(
+                syms,
+                lane_byte_offs,
+                raw_bits,
+                lo.as_ptr(),
+                luts,
+                max_ebits,
+                dst,
+                store,
+            );
+        } else if !ZERO_CHUNKS && prefer_wide_loop(syms, &luts.eb) {
+            unpack_wide(syms, lane_byte_offs, raw_bits, lo, luts, dst, store);
         } else {
-            unpack_block_core::<true, ZERO_CHUNKS, _>(
+            unpack_block_core::<true, ZERO_CHUNKS, false, _>(
                 syms,
                 lane_byte_offs,
                 raw_bits,
@@ -484,9 +576,48 @@ unsafe fn unpack_block<const ZERO_CHUNKS: bool, S: QuadStore>(
     }
 }
 
-#[inline(always)]
+// Once wide fields dominate, a direct loop can skip both the width
+// tables and the per-chunk maximum checks. Keep this separate from the
+// mixed-width loop to avoid spills on the common single-word path.
+#[inline(never)]
+unsafe fn unpack_wide<S: QuadStore>(
+    syms: &[u8],
+    lane_byte_offs: [usize; 4],
+    raw_bits: &[u8],
+    lo: &[u64; 256],
+    luts: &DecodeLuts,
+    dst: *mut u64,
+    store: &S,
+) {
+    let mut bits = lane_byte_offs.map(|off| off * 8);
+    let raw = raw_bits.as_ptr();
+    let (groups, tail) = syms.as_chunks::<8>();
+    // SAFETY: The caller supplies one slot per ID, padded lanes and a full LUT.
+    unsafe {
+        let mut out = dst;
+        for ids in groups {
+            let sw = u64::from_le_bytes(*ids);
+            unpack_quad_u128::<0, _>(sw, raw, lo.as_ptr(), luts, out, &mut bits, store);
+            unpack_quad_u128::<32, _>(sw, raw, lo.as_ptr(), luts, out.add(4), &mut bits, store);
+            out = out.add(8);
+        }
+        let rest = core::slice::from_raw_parts_mut(out, tail.len());
+        unpack_fixed::<true, _>(tail, &mut bits, raw_bits, &luts.eb, rest, |i, word| {
+            store.transform_scalar(lo[i].wrapping_add(word & luts.mask[i]))
+        });
+    }
+}
+
+// Keep the different widths in separate loops so their lookup tables and
+// shift constants do not compete for registers.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn unpack_block_core<const CHECK_WIDE: bool, const ZERO_CHUNKS: bool, S: QuadStore>(
+unsafe fn unpack_block_core<
+    const CHECK_WIDE: bool,
+    const ZERO_CHUNKS: bool,
+    const NARROW: bool,
+    S: QuadStore,
+>(
     syms: &[u8],
     lane_byte_offs: [usize; 4],
     raw_bits: &[u8],
@@ -499,38 +630,46 @@ unsafe fn unpack_block_core<const CHECK_WIDE: bool, const ZERO_CHUNKS: bool, S: 
     let blen = syms.len();
     let syms_ptr = syms.as_ptr();
     let raw_ptr = raw_bits.as_ptr();
-    let mask_ptr = luts.mask.as_ptr();
-    let (mut bo0, mut bo1, mut bo2, mut bo3) = (
-        lane_byte_offs[0] * 8,
-        lane_byte_offs[1] * 8,
-        lane_byte_offs[2] * 8,
-        lane_byte_offs[3] * 8,
-    );
-
+    let mut bits = lane_byte_offs.map(|off| off * 8);
     let chunks16 = blen / 16;
     let mut base = 0usize;
 
     // SAFETY: Caller guarantees `dst_ptr` has `blen` elements and `raw_bits` has >= 16B slack.
     unsafe {
         if chunks16 > 0 {
-            if eb_tail_is_zero(&luts.eb, max_ebits) {
+            let mut unpack = |base, s16, eb16| {
+                unpack_chunk16::<CHECK_WIDE, ZERO_CHUNKS, NARROW, _>(
+                    s16,
+                    eb16,
+                    raw_ptr,
+                    lo_ptr,
+                    luts,
+                    dst_ptr.add(base),
+                    &mut bits,
+                    store,
+                );
+            };
+            // When all nonzero widths are in the first 32 entries,
+            // TBL2 leaves more registers for the narrow gather. Higher IDs
+            // select zero, which is their actual width.
+            if NARROW && syms.len() >= 256 && luts.eb[32..].iter().copied().max() == Some(0) {
+                let eb_tbl = vld1q_u8_x2(luts.eb.as_ptr());
+                for _ in 0..chunks16 {
+                    let s16 = vld1q_u8(syms_ptr.add(base));
+                    let eb16 = vqtbl2q_u8(eb_tbl, s16);
+                    unpack(base, s16, eb16);
+                    base += 16;
+                }
+            } else if eb_tail_is_zero(&luts.eb, max_ebits)
+                // A column can have rare high IDs that do not occur in this
+                // block. Check the first eight IDs before scanning a long block.
+                || (NARROW && ids_below(syms, 64))
+            {
                 let eb_tbl: uint8x16x4_t = vld1q_u8_x4(luts.eb.as_ptr());
                 for _ in 0..chunks16 {
                     let s16 = vld1q_u8(syms_ptr.add(base));
                     let eb16 = vqtbl4q_u8(eb_tbl, s16);
-                    unpack_chunk16::<CHECK_WIDE, ZERO_CHUNKS, _>(
-                        s16,
-                        eb16,
-                        raw_ptr,
-                        lo_ptr,
-                        mask_ptr,
-                        dst_ptr.add(base),
-                        &mut bo0,
-                        &mut bo1,
-                        &mut bo2,
-                        &mut bo3,
-                        store,
-                    );
+                    unpack(base, s16, eb16);
                     base += 16;
                 }
             } else {
@@ -551,88 +690,18 @@ unsafe fn unpack_block_core<const CHECK_WIDE: bool, const ZERO_CHUNKS: bool, S: 
                             vqtbl4q_u8(t3, vsubq_u8(s16, c192)),
                         ),
                     );
-                    unpack_chunk16::<CHECK_WIDE, ZERO_CHUNKS, _>(
-                        s16,
-                        eb16,
-                        raw_ptr,
-                        lo_ptr,
-                        mask_ptr,
-                        dst_ptr.add(base),
-                        &mut bo0,
-                        &mut bo1,
-                        &mut bo2,
-                        &mut bo3,
-                        store,
-                    );
+                    unpack(base, s16, eb16);
                     base += 16;
                 }
             }
         }
 
-        // Remaining full quads (0..3).
-        let quad_end = blen & !3;
-        while base < quad_end {
-            let s0 = usize::from(*syms_ptr.add(base));
-            let s1 = usize::from(*syms_ptr.add(base + 1));
-            let s2 = usize::from(*syms_ptr.add(base + 2));
-            let s3 = usize::from(*syms_ptr.add(base + 3));
-            if CHECK_WIDE {
-                let w0 = raw_ptr.add(bo0 >> 3).cast::<u128>().read_unaligned();
-                let w1 = raw_ptr.add(bo1 >> 3).cast::<u128>().read_unaligned();
-                let w2 = raw_ptr.add(bo2 >> 3).cast::<u128>().read_unaligned();
-                let w3 = raw_ptr.add(bo3 >> 3).cast::<u128>().read_unaligned();
-                let u0 =
-                    (*lo_ptr.add(s0)).wrapping_add(((w0 >> (bo0 & 7)) as u64) & *mask_ptr.add(s0));
-                let u1 =
-                    (*lo_ptr.add(s1)).wrapping_add(((w1 >> (bo1 & 7)) as u64) & *mask_ptr.add(s1));
-                let u2 =
-                    (*lo_ptr.add(s2)).wrapping_add(((w2 >> (bo2 & 7)) as u64) & *mask_ptr.add(s2));
-                let u3 =
-                    (*lo_ptr.add(s3)).wrapping_add(((w3 >> (bo3 & 7)) as u64) & *mask_ptr.add(s3));
-                bo0 += usize::from(*luts.eb.get_unchecked(s0));
-                bo1 += usize::from(*luts.eb.get_unchecked(s1));
-                bo2 += usize::from(*luts.eb.get_unchecked(s2));
-                bo3 += usize::from(*luts.eb.get_unchecked(s3));
-                store.store_quad(dst_ptr.add(base), u0, u1, u2, u3);
-            } else {
-                let w0 = raw_ptr.add(bo0 >> 3).cast::<u64>().read_unaligned();
-                let w1 = raw_ptr.add(bo1 >> 3).cast::<u64>().read_unaligned();
-                let w2 = raw_ptr.add(bo2 >> 3).cast::<u64>().read_unaligned();
-                let w3 = raw_ptr.add(bo3 >> 3).cast::<u64>().read_unaligned();
-                let eb0 = usize::from(*luts.eb.get_unchecked(s0));
-                let eb1 = usize::from(*luts.eb.get_unchecked(s1));
-                let eb2 = usize::from(*luts.eb.get_unchecked(s2));
-                let eb3 = usize::from(*luts.eb.get_unchecked(s3));
-                let u0 = (*lo_ptr.add(s0)).wrapping_add((w0 >> (bo0 & 7)) & !(!0u64 << eb0));
-                let u1 = (*lo_ptr.add(s1)).wrapping_add((w1 >> (bo1 & 7)) & !(!0u64 << eb1));
-                let u2 = (*lo_ptr.add(s2)).wrapping_add((w2 >> (bo2 & 7)) & !(!0u64 << eb2));
-                let u3 = (*lo_ptr.add(s3)).wrapping_add((w3 >> (bo3 & 7)) & !(!0u64 << eb3));
-                bo0 += eb0;
-                bo1 += eb1;
-                bo2 += eb2;
-                bo3 += eb3;
-                store.store_quad(dst_ptr.add(base), u0, u1, u2, u3);
-            }
-            base += 4;
-        }
-
-        // Trailing 0..3 elements on lane 0.
-        for i in quad_end..blen {
-            let s = usize::from(*syms_ptr.add(i));
-            let u = if CHECK_WIDE {
-                let w = raw_ptr.add(bo0 >> 3).cast::<u128>().read_unaligned();
-                let r = ((w >> (bo0 & 7)) as u64) & *mask_ptr.add(s);
-                bo0 += usize::from(*luts.eb.get_unchecked(s));
-                (*lo_ptr.add(s)).wrapping_add(r)
-            } else {
-                let w = raw_ptr.add(bo0 >> 3).cast::<u64>().read_unaligned();
-                let eb = usize::from(*luts.eb.get_unchecked(s));
-                let r = (w >> (bo0 & 7)) & !(!0u64 << eb);
-                bo0 += eb;
-                (*lo_ptr.add(s)).wrapping_add(r)
-            };
-            *dst_ptr.add(i) = store.transform_scalar(u);
-        }
+        // Finish the remaining 0..15 symbols from the same lane cursors.
+        let tail = &syms[base..];
+        let out = core::slice::from_raw_parts_mut(dst_ptr.add(base), tail.len());
+        unpack_fixed::<CHECK_WIDE, _>(tail, &mut bits, raw_bits, &luts.eb, out, |i, word| {
+            store.transform_scalar((*lo_ptr.add(i)).wrapping_add(word & luts.mask[i]))
+        });
     }
 }
 
@@ -646,6 +715,110 @@ unsafe fn store_singletons<S: QuadStore>(symbols: u64, lo: *const u64, dst: *mut
         store.store_quad(dst, v0, v1, v2, v3);
         store.store_quad(dst.add(4), v4, v5, v6, v7);
     }
+}
+
+// Each quad uses the same shift in all four lanes. Float output can
+// share that shift across two words and fuse the inverse transform.
+// Scalar loads and shifts work better for untransformed integers.
+#[inline(never)]
+unsafe fn unpack_uniform<S: QuadStore>(
+    syms: &[u8],
+    offsets: [usize; 4],
+    raw: &[u8],
+    lo: &[u64; 256],
+    eb: u8,
+    dst: *mut u64,
+    store: &S,
+) {
+    let width = usize::from(eb);
+    let mask = (1u64 << width) - 1;
+    let (quads, tail) = syms.as_chunks::<4>();
+    let mut bit = 0;
+    // SAFETY: All fields have width eb in 1..=57 and each lane has
+    // 16 readable padding bytes. The tail is packed entirely in lane 0.
+    // The caller provides one writable output per ID.
+    unsafe {
+        let lanes = offsets.map(|off| raw.as_ptr().add(off));
+        for (q, ids) in quads.iter().enumerate() {
+            let p = dst.add(4 * q);
+            let read = |lane: usize| {
+                u64::from_le(lanes[lane].add(bit >> 3).cast::<u64>().read_unaligned())
+            };
+            let base = |i: usize| lo[usize::from(ids[i])];
+            if S::FLOAT {
+                let shift = vdupq_n_s64(-((bit & 7) as i64));
+                for i in [0, 2] {
+                    let lower = vcombine_u64(vcreate_u64(base(i)), vcreate_u64(base(i + 1)));
+                    let words = vcombine_u64(vcreate_u64(read(i)), vcreate_u64(read(i + 1)));
+                    let extra = vandq_u64(vshlq_u64(words, shift), vdupq_n_u64(mask));
+                    vst1q_u64(p.add(i), store.transform_pair(vaddq_u64(lower, extra)));
+                }
+            } else {
+                for lane in 0..4 {
+                    *p.add(lane) = base(lane).wrapping_add((read(lane) >> (bit & 7)) & mask);
+                }
+            }
+            bit += width;
+        }
+        let out = dst.add(quads.len() * 4);
+        for (i, &id) in tail.iter().enumerate() {
+            let word = u64::from_le(lanes[0].add(bit >> 3).cast::<u64>().read_unaligned());
+            let u = lo[usize::from(id)].wrapping_add((word >> (bit & 7)) & mask);
+            *out.add(i) = store.transform_scalar(u);
+            bit += width;
+        }
+    }
+}
+
+#[inline(never)]
+unsafe fn expand_eight_bins<S: QuadStore>(syms: &[u8], lo: &[u64; 256], dst: *mut u64, store: &S) {
+    use core::arch::aarch64::{
+        uint16x8x4_t, vdupq_n_u16, vld4q_u16, vreinterpretq_u8_u16, vreinterpretq_u16_u8,
+        vshlq_n_u8, vst4q_u16, vzip1q_u8, vzip2q_u8,
+    };
+    // SAFETY: All IDs are below eight. Each 16-ID chunk has 16
+    // writable words. The deinterleaving load reads exactly eight u64s.
+    unsafe {
+        let data: [u64; 8] = core::array::from_fn(|i| store.transform_scalar(lo[i]));
+        let (chunks, tail) = syms.as_chunks::<16>();
+        let mut p = dst;
+
+        // Split the dictionary into four registers, one per 16-bit
+        // part. TBL1 selects eight parts and ST4 reassembles the words.
+        let a = vld4q_u16(data.as_ptr().cast());
+        for c in chunks {
+            let ids = vshlq_n_u8::<1>(vld1q_u8(c.as_ptr()));
+            for h in 0..2 {
+                // Expand each ID to byte indices [2*id, 2*id+1].
+                let ix = vaddq_u8(
+                    if h == 0 {
+                        vzip1q_u8(ids, ids)
+                    } else {
+                        vzip2q_u8(ids, ids)
+                    },
+                    vreinterpretq_u8_u16(vdupq_n_u16(u16::from_le_bytes([0, 1]))),
+                );
+                let part = |x| vreinterpretq_u16_u8(vqtbl1q_u8(vreinterpretq_u8_u16(x), ix));
+                vst4q_u16(
+                    p.add(h * 8).cast(),
+                    uint16x8x4_t(part(a.0), part(a.1), part(a.2), part(a.3)),
+                );
+            }
+
+            p = p.add(16);
+        }
+        for (i, &s) in tail.iter().enumerate() {
+            *p.add(i) = data[usize::from(s)];
+        }
+    }
+}
+
+#[inline(never)]
+unsafe fn expand_transformed<S: QuadStore>(syms: &[u8], lo: &[u64; 256], dst: *mut u64, store: &S) {
+    let table: [u64; 256] = core::array::from_fn(|i| store.transform_scalar(lo[i]));
+    // SAFETY: The transformed table retains all 256 entries and the
+    // caller supplies one slot per symbol. No remainder reads are needed.
+    unsafe { unpack_zero_ebits(syms, table.as_ptr(), dst, &StoreIdentity) }
 }
 
 /// Fast `max_ebits == 0` unpacker (8-way unrolled, batch-loaded `syms`, NEON store).
@@ -667,6 +840,20 @@ unsafe fn unpack_zero_ebits<S: QuadStore>(
             let sw = syms_ptr.add(base).cast::<u64>().read_unaligned();
             store_singletons(u64::from_le(sw), lo_ptr, dst_ptr.add(base), store);
             base += 8;
+        }
+        if blen - base >= 4 {
+            // Cover the last four to seven IDs with two quads. Overlapping
+            // slots get the same value because these bins have no remainder.
+            let expand = |at| {
+                let ids = syms_ptr.add(at).cast::<[u8; 4]>().read();
+                let [a, b, c, d] = ids.map(|id| *lo_ptr.add(usize::from(id)));
+                store.store_quad(dst_ptr.add(at), a, b, c, d);
+            };
+            expand(base);
+            if blen - base != 4 {
+                expand(blen - 4);
+            }
+            return;
         }
         for i in base..blen {
             let u = *lo_ptr.add(usize::from(*syms_ptr.add(i)));
@@ -807,6 +994,42 @@ mod tests {
     use super::*;
     use crate::pack::pack_4way_from_ordered;
     use crate::pack::read_lane_offsets;
+
+    #[test]
+    fn narrow_tables_handle_rare_high_ids() {
+        let mut luts = DecodeLuts::from_slices(&[0, 8], &[3, 2]);
+        for high in [31, 32, 63, 64, 255] {
+            luts.lo[high] = 8;
+            luts.eb[high] = 2;
+            luts.mask[high] = 3;
+            for len in [255, 256, 257, 8195] {
+                for at in [0, 16, len - 4, len - 1, len] {
+                    let values: Vec<_> = (0..len)
+                        .map(|i| if i == at { 11 } else { i as u64 & 7 })
+                        .collect();
+                    let (mut ids, offsets, raw) =
+                        pack_4way_from_ordered(&values, &[0, 8], &[3, 2], len);
+                    if at < len {
+                        ids[at] = high as u8;
+                    }
+                    let mut out = vec![0; len];
+                    // SAFETY: The packer supplies padded lanes. The remapped
+                    // symbol has the same width and lower bound as ID 1.
+                    unsafe {
+                        unpack_block_4way_u64_neon(
+                            &ids,
+                            read_lane_offsets(&offsets, 0),
+                            &raw,
+                            &luts,
+                            3,
+                            &mut out,
+                        );
+                    }
+                    assert_eq!(out, values);
+                }
+            }
+        }
+    }
 
     #[test]
     fn singleton_chunks_preserve_lanes_and_output_transforms() {
