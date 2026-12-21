@@ -295,6 +295,10 @@ pub(crate) unsafe fn try_unpack_4way_u64(
 /// # Safety
 ///
 /// Same preconditions as [`crate::pack::unpack_block_4way_i64`].
+/// Rows from which flipping a copy of the 4 KiB bounds table beats an XOR per row.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+const FLIP_COPY_ROWS: usize = 512;
+
 #[inline]
 pub(crate) unsafe fn try_unpack_4way_i64(
     syms: &[u8],
@@ -319,17 +323,39 @@ pub(crate) unsafe fn try_unpack_4way_i64(
     }
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     if max_ebits > 0 && has_bmi2() {
-        // SAFETY: BMI2 was checked and the caller upholds the block bounds.
-        unsafe {
-            bmi2::unpack(
-                syms,
-                lane_byte_offs,
-                raw_bits,
-                luts,
-                max_ebits,
-                dst,
-                |base, extra| (base ^ (1u64 << 63)).wrapping_add(extra) as i64,
-            );
+        // Flipping a copy of the bounds keeps the XOR out of the per-row loop, once the block
+        // has enough rows to pay for the copy.
+        if syms.len() >= FLIP_COPY_ROWS {
+            let flipped = DecodeLuts {
+                lo: luts.lo.map(|lower| lower ^ 1 << 63),
+                eb: luts.eb,
+                mask: luts.mask,
+            };
+            // SAFETY: BMI2 was checked and the caller upholds the block bounds.
+            unsafe {
+                bmi2::unpack(
+                    syms,
+                    lane_byte_offs,
+                    raw_bits,
+                    &flipped,
+                    max_ebits,
+                    dst,
+                    |base, extra| base.wrapping_add(extra).cast_signed(),
+                );
+            }
+        } else {
+            // SAFETY: As above.
+            unsafe {
+                bmi2::unpack(
+                    syms,
+                    lane_byte_offs,
+                    raw_bits,
+                    luts,
+                    max_ebits,
+                    dst,
+                    |base, extra| (base ^ 1 << 63).wrapping_add(extra).cast_signed(),
+                );
+            }
         }
         return true;
     }
