@@ -13,7 +13,11 @@ use binned::encode_u64_pow2;
 use binned::pack_4way_from_ordered;
 use binned::read_lane_offsets;
 use binned::unpack_block_4way_f64;
+use binned::unpack_block_4way_i16;
+use binned::unpack_block_4way_i32;
 use binned::unpack_block_4way_i64;
+use binned::unpack_block_4way_u16;
+use binned::unpack_block_4way_u32;
 use binned::unpack_block_4way_u64;
 use divan::Bencher;
 use rand::Rng;
@@ -231,7 +235,7 @@ fn bench_decode<T: Copy + Default>(bencher: Bencher, shape: Shape, decode: Decod
 
 /// One benchmark per output type and table shape. The shapes cover the kernel variants that
 /// depend on the table: the Pow2 rule, small and large explicit tables, dictionaries whose bins
-/// have no remainder bits, and blocks with one ID.
+/// have no remainder bits, and blocks with one ID. Signed narrow outputs get one shape each.
 macro_rules! decode_grid {
     ($($name:ident: $decode:ident, $shape:expr;)*) => {$(
         #[divan::bench(name = concat!(stringify!($name), env!("BINNED_BENCH_SUFFIX")))]
@@ -255,4 +259,16 @@ decode_grid! {
     decode_u64_dict8: unpack_block_4way_u64, Shape::Dict(8);
     decode_u64_dict256: unpack_block_4way_u64, Shape::Dict(256);
     decode_u64_one: unpack_block_4way_u64, Shape::One;
+    decode_u32_pow2: unpack_block_4way_u32, Shape::Pow2;
+    decode_u32_bins4: unpack_block_4way_u32, Shape::Bins(4);
+    decode_u32_bins8: unpack_block_4way_u32, Shape::Bins(8);
+    decode_u32_bins32: unpack_block_4way_u32, Shape::Bins(32);
+    decode_u32_bins256: unpack_block_4way_u32, Shape::Bins(256);
+    decode_i32_bins8: unpack_block_4way_i32, Shape::Bins(8);
+    decode_u16_pow2: unpack_block_4way_u16, Shape::Pow2;
+    decode_u16_bins4: unpack_block_4way_u16, Shape::Bins(4);
+    decode_u16_bins8: unpack_block_4way_u16, Shape::Bins(8);
+    decode_u16_bins32: unpack_block_4way_u16, Shape::Bins(32);
+    decode_u16_bins256: unpack_block_4way_u16, Shape::Bins(256);
+    decode_i16_bins8: unpack_block_4way_i16, Shape::Bins(8);
 }
