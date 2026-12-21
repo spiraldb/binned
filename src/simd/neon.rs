@@ -531,7 +531,7 @@ unsafe fn unpack_block<const ZERO_CHUNKS: bool, S: QuadStore>(
             } else {
                 unpack_zero_ebits(syms, lo.as_ptr(), dst, store);
             }
-        } else if uniform_width(syms, &luts.eb, max_ebits, S::FLOAT) {
+        } else if S::FLOAT && uniform_width(syms, &luts.eb, max_ebits, true) {
             unpack_uniform(syms, lane_byte_offs, raw_bits, lo, max_ebits, dst, store);
         } else if S::GATHER
             && cfg!(target_endian = "little")
