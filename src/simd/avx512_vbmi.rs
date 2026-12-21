@@ -6,6 +6,8 @@
 //! A 64-row chunk is four steps of four rows per lane. Byte-wise running totals of the widths
 //! give every row's bit offset at once, which needs widths of at most 57 bits (`4 * 57 + 7 <
 //! 256`). Rows come out of one 32-byte window per lane and step with `vpermt2q` and `vpshrdvq`.
+//! The `u32` kernel takes 16 rows per step from dwords of the same windows; the `u16` kernel
+//! sums eight 16-bit widths per lane, so each half-chunk reads one window per lane.
 //! The next chunk's window addresses are computed before this chunk is read, every lane's last
 //! window is checked against the end of `raw_bits`, and the BMI2 reader finishes the block.
 
@@ -14,38 +16,54 @@ use core::arch::x86_64::__m512i;
 use core::arch::x86_64::_MM_PERM_BBBB;
 use core::arch::x86_64::_MM_PERM_DDDD;
 use core::arch::x86_64::_mm_loadu_si64;
+use core::arch::x86_64::_mm_loadu_si128;
 use core::arch::x86_64::_mm256_loadu_si256;
 use core::arch::x86_64::_mm256_store_si256;
 use core::arch::x86_64::_mm512_add_epi8;
+use core::arch::x86_64::_mm512_add_epi16;
 use core::arch::x86_64::_mm512_add_epi32;
 use core::arch::x86_64::_mm512_add_epi64;
 use core::arch::x86_64::_mm512_and_si512;
 use core::arch::x86_64::_mm512_andnot_si512;
 use core::arch::x86_64::_mm512_castsi256_si512;
 use core::arch::x86_64::_mm512_castsi512_si256;
+use core::arch::x86_64::_mm512_cvtepu8_epi32;
 use core::arch::x86_64::_mm512_cvtepu8_epi64;
 use core::arch::x86_64::_mm512_extracti64x4_epi64;
+use core::arch::x86_64::_mm512_i32gather_epi32;
 use core::arch::x86_64::_mm512_i64gather_epi64;
 use core::arch::x86_64::_mm512_inserti64x4;
 use core::arch::x86_64::_mm512_load_si512;
 use core::arch::x86_64::_mm512_loadu_si512;
 use core::arch::x86_64::_mm512_mask_blend_epi8;
+use core::arch::x86_64::_mm512_mask_blend_epi32;
 use core::arch::x86_64::_mm512_mask_blend_epi64;
 use core::arch::x86_64::_mm512_maskz_shuffle_epi32;
 use core::arch::x86_64::_mm512_movepi8_mask;
+use core::arch::x86_64::_mm512_multishift_epi64_epi8;
+use core::arch::x86_64::_mm512_or_si512;
 use core::arch::x86_64::_mm512_permutex2var_epi8;
 use core::arch::x86_64::_mm512_permutex2var_epi32;
 use core::arch::x86_64::_mm512_permutex2var_epi64;
 use core::arch::x86_64::_mm512_permutexvar_epi8;
 use core::arch::x86_64::_mm512_set_epi64;
 use core::arch::x86_64::_mm512_set1_epi8;
+use core::arch::x86_64::_mm512_set1_epi16;
+use core::arch::x86_64::_mm512_set1_epi32;
 use core::arch::x86_64::_mm512_set1_epi64;
 use core::arch::x86_64::_mm512_setzero_si512;
+use core::arch::x86_64::_mm512_shrdv_epi16;
+use core::arch::x86_64::_mm512_shrdv_epi32;
 use core::arch::x86_64::_mm512_shrdv_epi64;
 use core::arch::x86_64::_mm512_shuffle_epi8;
+use core::arch::x86_64::_mm512_shuffle_epi32;
+use core::arch::x86_64::_mm512_slli_epi16;
 use core::arch::x86_64::_mm512_slli_epi32;
 use core::arch::x86_64::_mm512_slli_epi64;
+use core::arch::x86_64::_mm512_sllv_epi16;
+use core::arch::x86_64::_mm512_sllv_epi32;
 use core::arch::x86_64::_mm512_sllv_epi64;
+use core::arch::x86_64::_mm512_srli_epi16;
 use core::arch::x86_64::_mm512_srli_epi32;
 use core::arch::x86_64::_mm512_srli_epi64;
 use core::arch::x86_64::_mm512_store_si512;
@@ -54,13 +72,19 @@ use core::arch::x86_64::_mm512_sub_epi8;
 use core::arch::x86_64::_mm512_sub_epi32;
 use core::arch::x86_64::_mm512_sub_epi64;
 use core::arch::x86_64::_mm512_subs_epu8;
+use core::arch::x86_64::_mm512_ternarylogic_epi32;
 use core::arch::x86_64::_mm512_ternarylogic_epi64;
+use core::arch::x86_64::_mm512_test_epi32_mask;
 use core::arch::x86_64::_mm512_test_epi64_mask;
+use core::arch::x86_64::_mm512_unpackhi_epi8;
 use core::arch::x86_64::_mm512_unpackhi_epi32;
+use core::arch::x86_64::_mm512_unpacklo_epi8;
 use core::arch::x86_64::_mm512_unpacklo_epi32;
+use core::arch::x86_64::_mm512_unpacklo_epi64;
 use core::arch::x86_64::_mm512_xor_si512;
 
 use super::Kernel;
+use super::Narrow;
 use super::PackedBlock;
 use super::TableShape;
 use super::Unpack;
@@ -331,6 +355,37 @@ impl Kernel<i64> for Avx512Vbmi2 {
     }
 }
 
+impl<T: Narrow> Kernel<T> for Avx512Vbmi2 {
+    #[inline]
+    unsafe fn try_unpack(b: PackedBlock<'_>, luts: &DecodeLuts, dst: &mut [T]) -> Option<usize> {
+        let bits = 8 * size_of::<T>();
+        if !(b.suits_vector(bits as u8) && super::has_avx512_vbmi2()) {
+            return None;
+        }
+        let (syms, offs, raw, out) = (b.syms, b.lane_byte_offs, b.raw_bits, dst.as_mut_ptr());
+        // SAFETY: Every `Narrow` output has the layout of `u32` or `u16`, as its size says. The
+        // CPU features and widths were checked, and the caller upholds the bounds.
+        Some(unsafe {
+            use core::slice::from_raw_parts_mut as rows;
+            match (bits, T::SIGN != 0) {
+                (32, false) => {
+                    unpack_u32::<false>(syms, offs, raw, luts, rows(out.cast(), dst.len()))
+                }
+                (32, true) => {
+                    unpack_u32::<true>(syms, offs, raw, luts, rows(out.cast(), dst.len()))
+                }
+                (16, false) => {
+                    unpack_u16::<false>(syms, offs, raw, luts, rows(out.cast(), dst.len()))
+                }
+                (16, true) => {
+                    unpack_u16::<true>(syms, offs, raw, luts, rows(out.cast(), dst.len()))
+                }
+                _ => return None,
+            }
+        })
+    }
+}
+
 /// Unpacks a block into `u64` values, or into `i64` bit patterns when `SIGNED`. Returns the
 /// rows the vector loop decoded; the BMI2 reader decoded the rest.
 ///
@@ -479,6 +534,400 @@ unsafe fn unpack_u64_with<const SIGNED: bool, const T: u8, const L: u8>(
             luts,
             &mut dst[i..],
             |b, e| (b ^ sign).wrapping_add(e),
+        );
+    }
+    i
+}
+
+/// Lower bounds of `u32` rows: up to 128 entries in eight registers.
+const L128: u8 = 4;
+
+/// Output step `u` of a step pair as `u32` rows: dword `k` holds the offset (byte 0) and width
+/// (byte 2) of lane `k % 4`, row `4 * u + k / 4`.
+macro_rules! row_dwords {
+    ($u:expr) => {
+        vector!(4, |k| {
+            let (lane, j) = (k % 4, 4 * $u + k / 4);
+            (8 * lane + j) | (32 + 8 * lane + j) << 16
+        })
+    };
+}
+static ROW_DWORDS: [Vector; 2] = [row_dwords!(0), row_dwords!(1)];
+/// The lane in byte 1 of each dword, which selects its window.
+static DWORD_LANE: Vector = vector!(4, |k| (k % 4) << 8);
+
+/// Unpacks a block into the low 32 bits of each value, with bit 31 flipped when `SIGNED`.
+/// Returns the rows the vector loop decoded.
+///
+/// # Safety
+///
+/// As for [`unpack_u64`], with widths of at most 32 bits.
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2")]
+unsafe fn unpack_u32<const SIGNED: bool>(
+    syms: &[u8],
+    lane_byte_offs: [usize; 4],
+    raw_bits: &[u8],
+    luts: &DecodeLuts,
+    dst: &mut [u32],
+) -> usize {
+    let shape = TableShape::of(syms, luts);
+    let unpack: Unpack<u32> = match (shape.pow2, shape.bins) {
+        (true, _) => unpack_u32_with::<SIGNED, TPOW2, LPOW2>,
+        (_, ..=32) => unpack_u32_with::<SIGNED, T64, L32>,
+        (_, ..=64) => unpack_u32_with::<SIGNED, T64, L128>,
+        (_, ..=128) => unpack_u32_with::<SIGNED, T128, L128>,
+        _ => unpack_u32_with::<SIGNED, T256, LGATHER>,
+    };
+    // SAFETY: As in `unpack_u64`.
+    unsafe { unpack(syms, lane_byte_offs, raw_bits, luts, dst) }
+}
+
+/// # Safety
+///
+/// As for [`unpack_u32`], and every ID is below the table size that `T` and `L` cover.
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2")]
+#[expect(
+    clippy::many_single_char_names,
+    reason = "the names follow the layout notes at the top of the module"
+)]
+unsafe fn unpack_u32_with<const SIGNED: bool, const T: u8, const L: u8>(
+    syms: &[u8],
+    lane_byte_offs: [usize; 4],
+    raw_bits: &[u8],
+    luts: &DecodeLuts,
+    dst: &mut [u32],
+) -> usize {
+    let n = syms.len();
+    let ids = syms.as_ptr();
+    let bits = raw_bits.as_ptr();
+    let out = dst.as_mut_ptr();
+    let widths = ByteTable::new(&luts.eb);
+    let lo = luts.lo.as_ptr();
+    let mut low_words = [0u32; 128];
+    if L == L32 || L == L128 {
+        for (w, &l) in low_words.iter_mut().zip(&luts.lo) {
+            *w = l as u32;
+        }
+    }
+    // SAFETY: `low_words` has 128 entries.
+    let lowers: [__m512i; 8] = core::array::from_fn(|k| unsafe {
+        _mm512_loadu_si512(low_words.as_ptr().add(16 * k).cast())
+    });
+    let prologue = Prologue::new();
+    let step_rows = STEP_ROWS.each_ref().map(|v| v.load());
+    let row_dwords = ROW_DWORDS.each_ref().map(|v| v.load());
+    let dword_lane = DWORD_LANE.load();
+    let fields = _mm512_set1_epi32(0x00ff_00ff);
+    let ones = _mm512_set1_epi32(-1);
+    let one = _mm512_set1_epi32(1);
+    let (id32, id64) = (_mm512_set1_epi32(32), _mm512_set1_epi32(64));
+    let sign = _mm512_set1_epi32(if SIGNED { i32::MIN } else { 0 });
+
+    let mut v = cursor_vector(lane_byte_offs.map(|o| o * 8));
+    let mut done = v;
+    let mut addresses = [[Qwords([0; 8]); 2]; 2];
+    let (mut w, mut r) = (_mm512_setzero_si512(), _mm512_setzero_si512());
+    let mut i = 0;
+    // SAFETY: As in `unpack_u64_with`.
+    unsafe {
+        if n >= CHUNK {
+            (w, r) = prologue.run::<T>(
+                _mm512_loadu_si512(ids.cast()),
+                &widths,
+                &mut v,
+                &mut addresses[0],
+            );
+        }
+        while i + CHUNK <= n {
+            let a = addresses[(i / CHUNK) & 1];
+            let last = (0..4).map(|lane| address(&a, lane, 3)).fold(0, usize::max);
+            if last + WINDOW > raw_bits.len() {
+                break;
+            }
+            let (cw, cr) = (w, r);
+            let next = v;
+            if i + 2 * CHUNK <= n {
+                (w, r) = prologue.run::<T>(
+                    _mm512_loadu_si512(ids.add(i + CHUNK).cast()),
+                    &widths,
+                    &mut v,
+                    &mut addresses[(i / CHUNK + 1) & 1],
+                );
+            }
+            for half in 0..2 {
+                let rw = opaque(_mm512_permutex2var_epi64(cr, step_rows[half], cw));
+                for u in 0..2 {
+                    let s = 2 * half + u;
+                    let (ta, tb) = windows(bits, &a, s);
+                    // Byte 0 is the offset, byte 1 the lane and byte 2 the width.
+                    let y = _mm512_ternarylogic_epi32::<0xEA>(
+                        opaque(_mm512_permutexvar_epi8(row_dwords[u], rw)),
+                        fields,
+                        dword_lane,
+                    );
+                    let low = _mm512_srli_epi32::<5>(y);
+                    let dl = _mm512_permutex2var_epi32(ta, low, tb);
+                    let dh = _mm512_permutex2var_epi32(ta, _mm512_add_epi32(low, one), tb);
+                    let field = _mm512_shrdv_epi32(dl, dh, y);
+                    let keep = _mm512_sllv_epi32(ones, _mm512_srli_epi32::<16>(y));
+                    let row = i + 16 * s;
+                    let id = _mm512_cvtepu8_epi32(_mm_loadu_si128(ids.add(row).cast()));
+                    let base = match L {
+                        L32 => _mm512_permutex2var_epi32(lowers[0], id, lowers[1]),
+                        // `1 << (id - 1)`, and 0 for ID 0 or IDs past 32.
+                        LPOW2 => _mm512_sllv_epi32(one, _mm512_sub_epi32(id, one)),
+                        L128 => {
+                            let quarter = |q: usize| {
+                                _mm512_permutex2var_epi32(lowers[2 * q], id, lowers[2 * q + 1])
+                            };
+                            let by5 = _mm512_test_epi32_mask(id, id32);
+                            _mm512_mask_blend_epi32(
+                                _mm512_test_epi32_mask(id, id64),
+                                _mm512_mask_blend_epi32(by5, quarter(0), quarter(1)),
+                                _mm512_mask_blend_epi32(by5, quarter(2), quarter(3)),
+                            )
+                        }
+                        // The low dword of each `u64` lower bound.
+                        _ => _mm512_i32gather_epi32::<8>(id, lo.cast()),
+                    };
+                    let value = _mm512_add_epi32(_mm512_andnot_si512(keep, field), base);
+                    _mm512_storeu_si512(out.add(row).cast(), _mm512_xor_si512(value, sign));
+                }
+            }
+            done = next;
+            i += CHUNK;
+        }
+        bmi2::unpack_rest(
+            &syms[i..],
+            cursor_bits(done),
+            raw_bits,
+            luts,
+            &mut dst[i..],
+            |b, e| b.wrapping_add(e) as u32 ^ if SIGNED { 1 << 31 } else { 0 },
+        );
+    }
+    i
+}
+
+/// IDs in the order whose looked-up bytes `vpunpck{l,h}bw` turn into row-ordered words.
+static LOWER_ORDER: Vector = vector!(1, |k| {
+    let (q, i) = (k / 16, k % 16);
+    if i < 8 { 8 * q + i } else { 32 + 8 * q + i - 8 }
+});
+/// Both bytes of word `p` take bits `16 * p + 3..` of the qword, the byte index of its row.
+static WORD_BYTE: Vector = vector!(1, |k| 16 * ((k % 8) / 2) + 3);
+/// Row `k` of group `g` as a word of its offset (low byte, `r`) and width and lane (high byte,
+/// the second table): lane `k % 4`, lane row `k / 4 + 8 * g`.
+macro_rules! group_words {
+    ($g:expr) => {
+        vector!(2, |k| {
+            let at = 16 * (k % 4) + k / 4 + 8 * $g;
+            at | (at + 64) << 8
+        })
+    };
+}
+static GROUP_WORDS: [Vector; 2] = [group_words!(0), group_words!(1)];
+/// Broadcast byte 0 of each qword.
+static QWORD_BYTE0: Vector = vector!(1, |k| (k % 16) / 8 * 8);
+/// The lane of each byte in lane order.
+static BYTE_LANE: Vector = vector!(1, |k| k / 16);
+
+/// The `u16` prologue: two groups of eight rows per lane, with a window each.
+struct Prologue16 {
+    lane_order: __m512i,
+    lower_order: __m512i,
+    qword_byte0: __m512i,
+    byte_lane: __m512i,
+}
+
+impl Prologue16 {
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2")]
+    fn new() -> Self {
+        Self {
+            lane_order: LANE_ORDER.load(),
+            lower_order: LOWER_ORDER.load(),
+            qword_byte0: QWORD_BYTE0.load(),
+            byte_lane: BYTE_LANE.load(),
+        }
+    }
+
+    /// Returns the offsets, the widths and lanes (`w << 3 | lane`), and the lower bounds of
+    /// rows 0..32 and 32..64. Stores the window of group `g` of lane `l` at `out.0[2 * l + g]`.
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2")]
+    fn run<const T: u8>(
+        &self,
+        ids: __m512i,
+        widths: &ByteTable,
+        lowers: &[ByteTable; 2],
+        v: &mut __m512i,
+        out: &mut Qwords,
+    ) -> [__m512i; 4] {
+        let w = widths.get::<T>(_mm512_permutexvar_epi8(self.lane_order, ids));
+        // Inclusive running totals of the eight widths in each qword.
+        let x = _mm512_add_epi8(w, _mm512_slli_epi64::<8>(w));
+        let x = _mm512_add_epi8(x, _mm512_slli_epi64::<16>(x));
+        let x = _mm512_add_epi8(x, _mm512_slli_epi64::<32>(x));
+        let group = _mm512_srli_epi64::<56>(x);
+        let at = _mm512_add_epi64(*v, _mm512_unpacklo_epi64(_mm512_setzero_si512(), group));
+        *v = _mm512_add_epi64(
+            *v,
+            _mm512_add_epi64(group, _mm512_shuffle_epi32::<0x4E>(group)),
+        );
+        let bytes = _mm512_srli_epi64::<3>(at);
+        // SAFETY: `Qwords` is 64 bytes and 64-byte aligned.
+        unsafe {
+            let p = out.0.as_mut_ptr();
+            _mm256_store_si256(p.cast(), _mm512_castsi512_si256(bytes));
+            _mm256_store_si256(p.add(4).cast(), _mm512_extracti64x4_epi64::<1>(bytes));
+        }
+        let cursor = _mm512_and_si512(
+            _mm512_shuffle_epi8(at, self.qword_byte0),
+            _mm512_set1_epi8(7),
+        );
+        let offsets = _mm512_add_epi8(cursor, _mm512_sub_epi8(x, w));
+        let lanes = _mm512_or_si512(_mm512_slli_epi16::<3>(w), self.byte_lane);
+        let order = _mm512_permutexvar_epi8(self.lower_order, ids);
+        let (low, high) = (lowers[0].get::<T>(order), lowers[1].get::<T>(order));
+        [
+            offsets,
+            lanes,
+            _mm512_unpacklo_epi8(low, high),
+            _mm512_unpackhi_epi8(low, high),
+        ]
+    }
+}
+
+/// Unpacks a block into the low 16 bits of each value, with bit 15 flipped when `SIGNED`.
+/// Returns the rows the vector loop decoded.
+///
+/// # Safety
+///
+/// As for [`unpack_u64`], with widths of at most 16 bits.
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2")]
+unsafe fn unpack_u16<const SIGNED: bool>(
+    syms: &[u8],
+    lane_byte_offs: [usize; 4],
+    raw_bits: &[u8],
+    luts: &DecodeLuts,
+    dst: &mut [u16],
+) -> usize {
+    let shape = TableShape::of(syms, luts);
+    let unpack: Unpack<u16> = match shape.bins {
+        ..=64 => unpack_u16_with::<SIGNED, T64>,
+        65..=128 => unpack_u16_with::<SIGNED, T128>,
+        _ => unpack_u16_with::<SIGNED, T256>,
+    };
+    // SAFETY: As in `unpack_u64`.
+    unsafe { unpack(syms, lane_byte_offs, raw_bits, luts, dst) }
+}
+
+/// # Safety
+///
+/// As for [`unpack_u16`], and every ID is below the table size that `T` covers.
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2")]
+#[expect(
+    clippy::many_single_char_names,
+    reason = "the names follow the layout notes at the top of the module"
+)]
+unsafe fn unpack_u16_with<const SIGNED: bool, const T: u8>(
+    syms: &[u8],
+    lane_byte_offs: [usize; 4],
+    raw_bits: &[u8],
+    luts: &DecodeLuts,
+    dst: &mut [u16],
+) -> usize {
+    let n = syms.len();
+    let ids = syms.as_ptr();
+    let bits = raw_bits.as_ptr();
+    let out = dst.as_mut_ptr();
+    let widths = ByteTable::new(&luts.eb);
+    // The two low bytes of each lower bound, as byte tables of the size `T` reads.
+    let size = match T {
+        T64 => 64,
+        T128 => 128,
+        _ => 256,
+    };
+    let mut planes = [[0u8; 256]; 2];
+    for (k, &l) in luts.lo.iter().enumerate().take(size) {
+        [planes[0][k], planes[1][k]] = (l as u16).to_le_bytes();
+    }
+    let lowers = planes.each_ref().map(|p| ByteTable::new(p));
+    let prologue = Prologue16::new();
+    let group_words = GROUP_WORDS.each_ref().map(|v| v.load());
+    let word_byte = WORD_BYTE.load();
+    let next_byte = _mm512_set1_epi16(0x0100);
+    let next_word = _mm512_set1_epi16(0x0202);
+    let seven = _mm512_set1_epi16(7);
+    let ones = _mm512_set1_epi16(-1);
+    let sign = _mm512_set1_epi16(if SIGNED { i16::MIN } else { 0 });
+
+    let mut v = cursor_vector(lane_byte_offs.map(|o| o * 8));
+    let mut done = v;
+    let mut addresses = [Qwords([0; 8]); 2];
+    let mut state = [_mm512_setzero_si512(); 4];
+    let mut i = 0;
+    // SAFETY: Loads of IDs and stores of rows stay below `n`. Window loads happen only after
+    // the window of every lane's second group was checked against the end of `raw_bits`, and
+    // each lane's first window starts before its second.
+    unsafe {
+        if n >= CHUNK {
+            state = prologue.run::<T>(
+                _mm512_loadu_si512(ids.cast()),
+                &widths,
+                &lowers,
+                &mut v,
+                &mut addresses[0],
+            );
+        }
+        while i + CHUNK <= n {
+            let a = addresses[(i / CHUNK) & 1];
+            let at = |lane: usize, g: usize| {
+                core::ptr::read_volatile(&raw const a.0[2 * lane + g]) as usize
+            };
+            if (0..4).map(|lane| at(lane, 1)).fold(0, usize::max) + WINDOW > raw_bits.len() {
+                break;
+            }
+            let [offsets, lanes, lo_a, lo_b] = state;
+            let next = v;
+            if i + 2 * CHUNK <= n {
+                state = prologue.run::<T>(
+                    _mm512_loadu_si512(ids.add(i + CHUNK).cast()),
+                    &widths,
+                    &lowers,
+                    &mut v,
+                    &mut addresses[(i / CHUNK + 1) & 1],
+                );
+            }
+            for (g, base) in [lo_a, lo_b].into_iter().enumerate() {
+                let pair = |l: usize| {
+                    _mm512_inserti64x4::<1>(
+                        _mm512_castsi256_si512(_mm256_loadu_si256(bits.add(at(l, g)).cast())),
+                        _mm256_loadu_si256(bits.add(at(l + 1, g)).cast()),
+                    )
+                };
+                let (ta, tb) = (pair(0), pair(2));
+                let y = _mm512_permutex2var_epi8(offsets, group_words[g], lanes);
+                // `y >> 3` is the row's byte in its window plus 32 bytes per lane.
+                let low = _mm512_add_epi16(_mm512_multishift_epi64_epi8(word_byte, y), next_byte);
+                let wl = _mm512_permutex2var_epi8(ta, low, tb);
+                let wh = _mm512_permutex2var_epi8(ta, _mm512_add_epi16(low, next_word), tb);
+                let field = _mm512_shrdv_epi16(wl, wh, _mm512_and_si512(y, seven));
+                let keep = _mm512_sllv_epi16(ones, _mm512_srli_epi16::<11>(y));
+                let value = _mm512_add_epi16(_mm512_andnot_si512(keep, field), base);
+                _mm512_storeu_si512(out.add(i + 32 * g).cast(), _mm512_xor_si512(value, sign));
+            }
+            done = next;
+            i += CHUNK;
+        }
+        bmi2::unpack_rest(
+            &syms[i..],
+            cursor_bits(done),
+            raw_bits,
+            luts,
+            &mut dst[i..],
+            |b, e| b.wrapping_add(e) as u16 ^ if SIGNED { 1 << 15 } else { 0 },
         );
     }
     i
