@@ -4,9 +4,9 @@
 //! ISA-specific SIMD kernels for 4-way interleaved packing and unpacking.
 //!
 //! On x86-64, AVX-512 with VBMI2 unpacks integer remainders of up to 57 bits,
-//! and BMI2 extracts the rest and wide unshifted float remainders. AVX2 and
-//! AVX-512 also vectorize the float conversion when each remainder fits in a
-//! single unaligned word.
+//! AVX2 does so for Pow2 tables, and BMI2 extracts the rest
+//! and wide unshifted float remainders. AVX2 and AVX-512 also vectorize the
+//! float conversion when each remainder fits in a single unaligned word.
 
 use crate::pack::DecodeLuts;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -21,6 +21,8 @@ use crate::pack::decode::MAX_SINGLE_WORD_BITS;
 mod arm_encode;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 mod avx2;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+mod avx2_unpack;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 mod avx512;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -127,6 +129,11 @@ impl TableShape {
         Self { bins, pow2 }
     }
 }
+
+/// One specialisation of a vector unpacker, picked per block. Returns the rows its vector loop
+/// decoded.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+type Unpack<T> = unsafe fn(&[u8], [usize; 4], &[u8], &DecodeLuts, &mut [T]) -> usize;
 
 /// One block's packed IDs and remainders, as the `unpack_block_4way_*` functions take them.
 #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -269,7 +276,10 @@ pub(crate) unsafe fn try_unpack_4way_u64(
             max_ebits,
         };
         // SAFETY: The caller upholds the block bounds.
-        if unsafe { avx512_vbmi::Avx512Vbmi2::try_unpack(block, luts, dst) }.is_some() {
+        let taken = unsafe { avx512_vbmi::Avx512Vbmi2::try_unpack(block, luts, dst) }
+            // SAFETY: As above.
+            .or_else(|| unsafe { avx2_unpack::Avx2Bmi2::try_unpack(block, luts, dst) });
+        if taken.is_some() {
             return true;
         }
     }
@@ -314,6 +324,10 @@ pub(crate) unsafe fn try_unpack_4way_u64(
 /// # Safety
 ///
 /// Same preconditions as [`crate::pack::unpack_block_4way_i64`].
+/// Rows from which flipping a copy of the 4 KiB bounds table beats an XOR per row.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+const FLIP_COPY_ROWS: usize = 512;
+
 #[inline]
 pub(crate) unsafe fn try_unpack_4way_i64(
     syms: &[u8],
@@ -332,23 +346,48 @@ pub(crate) unsafe fn try_unpack_4way_i64(
             max_ebits,
         };
         // SAFETY: The caller upholds the block bounds.
-        if unsafe { avx512_vbmi::Avx512Vbmi2::try_unpack(block, luts, dst) }.is_some() {
+        let taken = unsafe { avx512_vbmi::Avx512Vbmi2::try_unpack(block, luts, dst) }
+            // SAFETY: As above.
+            .or_else(|| unsafe { avx2_unpack::Avx2Bmi2::try_unpack(block, luts, dst) });
+        if taken.is_some() {
             return true;
         }
     }
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     if max_ebits > 0 && has_bmi2() {
-        // SAFETY: BMI2 was checked and the caller upholds the block bounds.
-        unsafe {
-            bmi2::unpack(
-                syms,
-                lane_byte_offs,
-                raw_bits,
-                luts,
-                max_ebits,
-                dst,
-                |base, extra| (base ^ (1u64 << 63)).wrapping_add(extra) as i64,
-            );
+        // Flipping a copy of the bounds keeps the XOR out of the per-row loop, once the block
+        // has enough rows to pay for the copy.
+        if syms.len() >= FLIP_COPY_ROWS {
+            let flipped = DecodeLuts {
+                lo: luts.lo.map(|lower| lower ^ 1 << 63),
+                eb: luts.eb,
+                mask: luts.mask,
+            };
+            // SAFETY: BMI2 was checked and the caller upholds the block bounds.
+            unsafe {
+                bmi2::unpack(
+                    syms,
+                    lane_byte_offs,
+                    raw_bits,
+                    &flipped,
+                    max_ebits,
+                    dst,
+                    |base, extra| base.wrapping_add(extra).cast_signed(),
+                );
+            }
+        } else {
+            // SAFETY: As above.
+            unsafe {
+                bmi2::unpack(
+                    syms,
+                    lane_byte_offs,
+                    raw_bits,
+                    luts,
+                    max_ebits,
+                    dst,
+                    |base, extra| (base ^ 1 << 63).wrapping_add(extra).cast_signed(),
+                );
+            }
         }
         return true;
     }
