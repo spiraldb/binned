@@ -12,6 +12,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
+use crate::float::MAX_TZ_F16;
+use crate::float::MAX_TZ_F32;
+use crate::float::MAX_TZ_F64;
 use crate::float::ordered_quant_to_f16_bits;
 use crate::float::ordered_quant_to_f32;
 use crate::float::ordered_quant_to_f64;
@@ -104,9 +107,9 @@ impl ValueType {
     #[must_use]
     pub const fn max_tz(self) -> u8 {
         match self {
-            Self::F16 => 10,
-            Self::F32 => 23,
-            Self::F64 => 52,
+            Self::F16 => MAX_TZ_F16,
+            Self::F32 => MAX_TZ_F32,
+            Self::F64 => MAX_TZ_F64,
             _ => 0,
         }
     }
@@ -390,20 +393,14 @@ pub struct BinnedParts<'a> {
     pub raw_bits: &'a [u8],
 }
 
-fn lane_offset(raw_lane_offsets: &[u8], index: usize) -> usize {
-    let at = index * 4;
-    u32::from_le_bytes([
-        raw_lane_offsets[at],
-        raw_lane_offsets[at + 1],
-        raw_lane_offsets[at + 2],
-        raw_lane_offsets[at + 3],
-    ]) as usize
-}
-
 impl<'a> BinnedParts<'a> {
     /// Checks every rule of format v1 that holds without decoding remainders.
     ///
     /// This reads every bin ID once. On success the column decodes without `unsafe`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first rule that the column breaks.
     pub fn validate(&self) -> Result<Validated<'a>, FormatError> {
         let unknown = self.features & !KNOWN_FEATURES;
         if unknown != 0 {
@@ -463,6 +460,8 @@ impl<'a> BinnedParts<'a> {
                     actual: self.raw_lane_offsets.len(),
                 });
             }
+            let (offsets, _) = self.raw_lane_offsets.as_chunks::<4>();
+            let lane_offset = |index: usize| u32::from_le_bytes(offsets[index]) as usize;
             let mut end = 0;
             for (b, syms) in self.bin_ids.chunks(block).enumerate() {
                 let quads = syms.len() / 4 * 4;
@@ -475,8 +474,8 @@ impl<'a> BinnedParts<'a> {
                     bits[lane] += usize::from(width);
                 }
                 for (lane, lane_bits) in bits.into_iter().enumerate() {
-                    let start = lane_offset(self.raw_lane_offsets, 4 * b + lane);
-                    let next = lane_offset(self.raw_lane_offsets, 4 * b + lane + 1);
+                    let start = lane_offset(4 * b + lane);
+                    let next = lane_offset(4 * b + lane + 1);
                     if start != end || next.checked_sub(start) != Some(lane_bits.div_ceil(8)) {
                         return Err(FormatError::LaneOffset { block: b, lane });
                     }
@@ -613,6 +612,10 @@ impl<'a> Validated<'a> {
 
     /// Checks the per-row rules: each value lies in its bin without wrapping, below the next
     /// bin's lower bound, and within the value type.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormatError::ValueOutOfRange`] for the first row that breaks a rule.
     pub fn check_values(&self) -> Result<(), FormatError> {
         let parts = &self.parts;
         let max = parts.value_type.max_ordered(parts.tz);
@@ -633,6 +636,10 @@ impl<'a> Validated<'a> {
     }
 
     /// Decodes a `u8`, `u16`, `u32` or `u64` column.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormatError::WrongValueType`] for any other value type.
     pub fn decode_u64(&self) -> Result<Vec<u64>, FormatError> {
         let value_type = self.parts.value_type;
         if value_type.is_float() || value_type.is_signed_int() {
@@ -642,6 +649,10 @@ impl<'a> Validated<'a> {
     }
 
     /// Decodes an `i8`, `i16`, `i32` or `i64` column.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormatError::WrongValueType`] for any other value type.
     pub fn decode_i64(&self) -> Result<Vec<i64>, FormatError> {
         let value_type = self.parts.value_type;
         if !value_type.is_signed_int() {
@@ -661,6 +672,10 @@ impl<'a> Validated<'a> {
     }
 
     /// Decodes an `f64` column.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormatError::WrongValueType`] for any other value type.
     pub fn decode_f64(&self) -> Result<Vec<f64>, FormatError> {
         if self.parts.value_type != ValueType::F64 {
             return Err(FormatError::WrongValueType(self.parts.value_type));
@@ -675,6 +690,10 @@ impl<'a> Validated<'a> {
     }
 
     /// Decodes an `f32` column.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormatError::WrongValueType`] for any other value type.
     pub fn decode_f32(&self) -> Result<Vec<f32>, FormatError> {
         if self.parts.value_type != ValueType::F32 {
             return Err(FormatError::WrongValueType(self.parts.value_type));
@@ -689,6 +708,10 @@ impl<'a> Validated<'a> {
     }
 
     /// Decodes an `f16` column to its binary16 bit patterns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormatError::WrongValueType`] for any other value type.
     pub fn decode_f16_bits(&self) -> Result<Vec<u16>, FormatError> {
         if self.parts.value_type != ValueType::F16 {
             return Err(FormatError::WrongValueType(self.parts.value_type));
@@ -714,20 +737,32 @@ mod tests {
     use crate::encode_u64_learned;
     use crate::encode_u64_pow2;
 
-    fn pow2_parts<'a>(bin_ids: &'a [u8], offsets: &'a [u8], raw: &'a [u8]) -> BinnedParts<'a> {
-        BinnedParts {
-            value_type: ValueType::U64,
-            table: TableKind::Pow2,
-            layout: Layout::Interleaved4,
-            block_size: 8,
-            tz: 0,
-            features: 0,
-            lowers: &[],
-            ebits: &[],
-            bin_ids,
-            raw_lane_offsets: offsets,
-            raw_bits: raw,
-        }
+    /// A valid empty `Pow2` column, as a base for struct updates.
+    const EMPTY: BinnedParts<'static> = BinnedParts {
+        value_type: ValueType::U64,
+        table: TableKind::Pow2,
+        layout: Layout::Interleaved4,
+        block_size: 8,
+        tz: 0,
+        features: 0,
+        lowers: &[],
+        ebits: &[],
+        bin_ids: &[],
+        raw_lane_offsets: &[],
+        raw_bits: &[],
+    };
+
+    /// Validates `parts` structurally and row by row.
+    #[track_caller]
+    fn validated(parts: BinnedParts<'_>) -> Validated<'_> {
+        let col = parts.validate().unwrap();
+        col.check_values().unwrap();
+        col
+    }
+
+    #[track_caller]
+    fn check_rejected(parts: BinnedParts<'_>, err: FormatError) {
+        assert_eq!(parts.validate().err(), Some(err));
     }
 
     #[test]
@@ -757,32 +792,19 @@ mod tests {
         let f: Vec<f64> = u.iter().map(|&x| x as f64 * 0.25).collect();
         for block in [4, 8, 64] {
             let pow2 = encode_u64_pow2(&u, block);
-            let col = pow2.parts(ValueType::U64, block as u32).validate().unwrap();
-            col.check_values().unwrap();
+            let col = validated(pow2.parts(ValueType::U64, block as u32));
             assert_eq!(col.decode_u64().unwrap(), u);
 
             let learned = encode_u64_learned(&u, block);
-            let col = learned
-                .parts(ValueType::U64, block as u32)
-                .validate()
-                .unwrap();
-            col.check_values().unwrap();
+            let col = validated(learned.parts(ValueType::U64, block as u32));
             assert_eq!(col.decode_u64().unwrap(), u);
 
             let signed = encode_i64_learned(&i, block);
-            let col = signed
-                .parts(ValueType::I64, block as u32)
-                .validate()
-                .unwrap();
-            col.check_values().unwrap();
+            let col = validated(signed.parts(ValueType::I64, block as u32));
             assert_eq!(col.decode_i64().unwrap(), i);
 
             let float = encode_f64_learned(&f, block);
-            let col = float
-                .parts(ValueType::F64, block as u32)
-                .validate()
-                .unwrap();
-            col.check_values().unwrap();
+            let col = validated(float.parts(ValueType::F64, block as u32));
             let bits: Vec<_> = col
                 .decode_f64()
                 .unwrap()
@@ -799,60 +821,61 @@ mod tests {
 
     #[test]
     fn rejects_bad_metadata() {
-        let base = pow2_parts(&[], &[], &[]);
-        assert!(base.validate().is_ok());
-        let check = |parts: BinnedParts<'_>, err| assert_eq!(parts.validate().err(), Some(err));
-        check(
+        assert!(EMPTY.validate().is_ok());
+        check_rejected(
             BinnedParts {
                 features: 2,
-                ..base
+                ..EMPTY
             },
             FormatError::UnknownFeatures(2),
         );
-        check(
+        check_rejected(
             BinnedParts {
                 block_size: 6,
-                ..base
+                ..EMPTY
             },
             FormatError::InvalidBlockSize(6),
         );
-        check(
+        check_rejected(
             BinnedParts {
                 block_size: 0,
-                ..base
+                ..EMPTY
             },
             FormatError::InvalidBlockSize(0),
         );
-        check(
-            BinnedParts { tz: 1, ..base },
+        check_rejected(
+            BinnedParts { tz: 1, ..EMPTY },
             FormatError::InvalidTz {
                 value_type: ValueType::U64,
                 tz: 1,
             },
         );
-        check(
+        check_rejected(
             BinnedParts {
                 value_type: ValueType::F32,
-                ..base
+                ..EMPTY
             },
             FormatError::Pow2NotAllowed(ValueType::F32),
         );
-        check(
+        check_rejected(
             BinnedParts {
                 lowers: &[0],
-                ..base
+                ..EMPTY
             },
             FormatError::Pow2TableNotEmpty,
         );
+    }
 
+    #[test]
+    fn rejects_bad_explicit_tables() {
         let explicit = BinnedParts {
             table: TableKind::Explicit,
             lowers: &[0, 10],
             ebits: &[3, 2],
-            ..base
+            ..EMPTY
         };
         assert!(explicit.validate().is_ok());
-        check(
+        check_rejected(
             BinnedParts {
                 lowers: &[],
                 ebits: &[],
@@ -860,7 +883,7 @@ mod tests {
             },
             FormatError::EmptyTable,
         );
-        check(
+        check_rejected(
             BinnedParts {
                 ebits: &[3],
                 ..explicit
@@ -870,14 +893,14 @@ mod tests {
                 ebits: 1,
             },
         );
-        check(
+        check_rejected(
             BinnedParts {
                 lowers: &[10, 10],
                 ..explicit
             },
             FormatError::LowersNotIncreasing { bin: 1 },
         );
-        check(
+        check_rejected(
             BinnedParts {
                 value_type: ValueType::U8,
                 ebits: &[3, 9],
@@ -885,7 +908,7 @@ mod tests {
             },
             FormatError::BinTooWide { bin: 1, ebits: 9 },
         );
-        check(
+        check_rejected(
             BinnedParts {
                 value_type: ValueType::U8,
                 lowers: &[0, 256],
@@ -895,7 +918,7 @@ mod tests {
         );
         let many = vec![0u8; 257];
         let lowers: Vec<u64> = (0..257).collect();
-        check(
+        check_rejected(
             BinnedParts {
                 lowers: &lowers,
                 ebits: &many,
@@ -911,11 +934,10 @@ mod tests {
         let enc = encode_u64_pow2(&values, 8);
         let parts = enc.parts(ValueType::U64, 8);
         assert!(parts.validate().is_ok());
-        let check = |parts: BinnedParts<'_>, err| assert_eq!(parts.validate().err(), Some(err));
 
         let mut ids = enc.bin_ids.clone();
         ids[2] = 65;
-        check(
+        check_rejected(
             BinnedParts {
                 bin_ids: &ids,
                 ..parts
@@ -924,21 +946,21 @@ mod tests {
         );
         // Row 2 moves from a 3-bit bin to a 7-bit bin, so lane 2 needs another byte.
         ids[2] = 8;
-        check(
+        check_rejected(
             BinnedParts {
                 bin_ids: &ids,
                 ..parts
             },
             FormatError::LaneOffset { block: 0, lane: 2 },
         );
-        check(
+        check_rejected(
             BinnedParts {
                 raw_bits: &[],
                 ..parts
             },
             FormatError::BuffersMismatch,
         );
-        check(
+        check_rejected(
             BinnedParts {
                 raw_lane_offsets: &enc.raw_lane_offsets[4..],
                 ..parts
@@ -958,7 +980,7 @@ mod tests {
             .err(),
             Some(FormatError::RawBitsTooShort { .. })
         ));
-        check(
+        check_rejected(
             BinnedParts {
                 raw_lane_offsets: &[],
                 raw_bits: &[],
@@ -976,19 +998,16 @@ mod tests {
         let (ids, offsets, raw) =
             crate::pack::pack_4way_from_ordered(&[1, 5, 4, 0], &lowers, &ebits, 4);
         let parts = BinnedParts {
-            value_type: ValueType::U64,
             table: TableKind::Explicit,
-            layout: Layout::Interleaved4,
             block_size: 4,
-            tz: 0,
-            features: 0,
             lowers: &lowers,
             ebits: &ebits,
             bin_ids: &ids,
             raw_lane_offsets: &offsets,
             raw_bits: &raw,
+            ..EMPTY
         };
-        parts.validate().unwrap().check_values().unwrap();
+        validated(parts);
         // Row 2 holds 4 in bin 0. Move it to 6 by setting the high remainder bit.
         let mut raw = raw.clone();
         raw[usize::from(offsets[8])] |= 0b010;
