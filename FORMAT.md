@@ -207,7 +207,7 @@ every bin in the table has width `0`.
 - Within a block of `blen` rows (`quads = blen / 4`):
   - For each quad `q ∈ 0..quads`, rows `4*q + k` (`k ∈ 0..4`) append `ebits[bin_ids[4*q + k]]`
     LSB-first bits of `rem = q_val - lowers[b]` to **lane `k`**.
-  - Any trailing `blen % 4` rows (`0..3` rows at indices `4*quads .. blen`) append their remainders
+  - Any trailing `blen % 4` rows (`0..=3` rows at indices `4*quads .. blen`) append their remainders
     to **lane `0`** after quad `quads - 1`.
   - At the end of each block, each lane is rounded up to a whole byte (`ceil(lane_bits / 8)`), with
     unused high bits zeroed.
