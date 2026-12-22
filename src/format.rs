@@ -390,16 +390,6 @@ pub struct BinnedParts<'a> {
     pub raw_bits: &'a [u8],
 }
 
-fn lane_offset(raw_lane_offsets: &[u8], index: usize) -> usize {
-    let at = index * 4;
-    u32::from_le_bytes([
-        raw_lane_offsets[at],
-        raw_lane_offsets[at + 1],
-        raw_lane_offsets[at + 2],
-        raw_lane_offsets[at + 3],
-    ]) as usize
-}
-
 impl<'a> BinnedParts<'a> {
     /// Checks every rule of format v1 that holds without decoding remainders.
     ///
@@ -463,6 +453,8 @@ impl<'a> BinnedParts<'a> {
                     actual: self.raw_lane_offsets.len(),
                 });
             }
+            let (offsets, _) = self.raw_lane_offsets.as_chunks::<4>();
+            let lane_offset = |index: usize| u32::from_le_bytes(offsets[index]) as usize;
             let mut end = 0;
             for (b, syms) in self.bin_ids.chunks(block).enumerate() {
                 let quads = syms.len() / 4 * 4;
@@ -475,8 +467,8 @@ impl<'a> BinnedParts<'a> {
                     bits[lane] += usize::from(width);
                 }
                 for (lane, lane_bits) in bits.into_iter().enumerate() {
-                    let start = lane_offset(self.raw_lane_offsets, 4 * b + lane);
-                    let next = lane_offset(self.raw_lane_offsets, 4 * b + lane + 1);
+                    let start = lane_offset(4 * b + lane);
+                    let next = lane_offset(4 * b + lane + 1);
                     if start != end || next.checked_sub(start) != Some(lane_bits.div_ceil(8)) {
                         return Err(FormatError::LaneOffset { block: b, lane });
                     }
