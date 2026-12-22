@@ -148,6 +148,13 @@ impl Vector {
     }
 }
 
+fn all_to_ordered(value_type: ValueType, table: TableKind, tz: u8, values: &[u64]) -> Vec<u64> {
+    values
+        .iter()
+        .map(|&v| to_ordered(value_type, table, tz, v))
+        .collect()
+}
+
 fn from_encoded(
     value_type: ValueType,
     block_size: u32,
@@ -175,10 +182,7 @@ fn pow2(value_type: ValueType, block_size: u32, values: Vec<u64>) -> Vector {
 
 /// Explicit bins learned on every value, for types without a typed encoder.
 fn learned(value_type: ValueType, block_size: u32, tz: u8, values: Vec<u64>) -> Vector {
-    let ordered: Vec<u64> = values
-        .iter()
-        .map(|&v| to_ordered(value_type, TableKind::Explicit, tz, v))
-        .collect();
+    let ordered = all_to_ordered(value_type, TableKind::Explicit, tz, &values);
     let (min, max) = ordered
         .iter()
         .fold((u64::MAX, 0), |(lo, hi), &q| (lo.min(q), hi.max(q)));
@@ -194,10 +198,7 @@ fn explicit(
     ebits: Vec<u8>,
     values: Vec<u64>,
 ) -> Vector {
-    let ordered: Vec<u64> = values
-        .iter()
-        .map(|&v| to_ordered(value_type, TableKind::Explicit, tz, v))
-        .collect();
+    let ordered = all_to_ordered(value_type, TableKind::Explicit, tz, &values);
     let (bin_ids, raw_lane_offsets, raw_bits) =
         pack_4way_from_ordered(&ordered, &lowers, &ebits, block_size as usize);
     Vector {
@@ -476,11 +477,7 @@ fn check_vector(name: &str, vector: &Vector) {
         ordered,
         "{name}: reference reader"
     );
-    let forward: Vec<u64> = vector
-        .values
-        .iter()
-        .map(|&v| to_ordered(vector.value_type, vector.table, vector.tz, v))
-        .collect();
+    let forward = all_to_ordered(vector.value_type, vector.table, vector.tz, &vector.values);
     assert_eq!(forward, ordered, "{name}: bijection");
 
     // The writer, given the stored table, reproduces the stored bytes.
