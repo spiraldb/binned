@@ -364,7 +364,8 @@ mod tests {
 
     #[test]
     fn pow2_matches_explicit_stream_at_width_and_block_boundaries() {
-        for width in 0..=30 {
+        // Miri is slow, and `pow2_stream_matches_reference` covers the widths around each switch.
+        for width in (0..=30).step_by(if cfg!(miri) { 5 } else { 1 }) {
             let mask = if width == 0 {
                 0
             } else {
