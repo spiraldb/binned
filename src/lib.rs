@@ -184,13 +184,20 @@ mod tests {
         assert_eq!((enc.lowers, enc.ebits), bins);
     }
 
-    fn decode_all_u64(enc: &EncodedBinned, block_size: usize) -> Vec<u64> {
+    /// Decodes `enc` block by block through one raw `unpack` entry point.
+    ///
+    /// `unpack` receives a block's bin IDs, lane offsets and lookup tables, and its output rows.
+    fn decode_blocks<T: Copy + Default>(
+        enc: &EncodedBinned,
+        block_size: usize,
+        unpack: impl Fn(&[u8], [usize; 4], &DecodeLuts, &mut [T]),
+    ) -> Vec<T> {
         let luts = if enc.table == TableKind::Pow2 {
             DecodeLuts::from_slices(&POW2_LOWERS, &POW2_EBITS)
         } else {
             DecodeLuts::from_slices(&enc.lowers, &enc.ebits)
         };
-        let mut out = vec![0u64; enc.bin_ids.len()];
+        let mut out = vec![T::default(); enc.bin_ids.len()];
         for (b, (syms, dst)) in enc
             .bin_ids
             .chunks(block_size)
@@ -202,12 +209,16 @@ mod tests {
             } else {
                 read_lane_offsets(&enc.raw_lane_offsets, b)
             };
-            // SAFETY: `encode_*` appends 16 bytes of trailing slack to `raw_bits`.
-            unsafe {
-                unpack_block_4way_u64(syms, offs, &enc.raw_bits, &luts, enc.max_ebits, dst);
-            }
+            unpack(syms, offs, &luts, dst);
         }
         out
+    }
+
+    fn decode_all_u64(enc: &EncodedBinned, block_size: usize) -> Vec<u64> {
+        decode_blocks(enc, block_size, |syms, offs, luts, dst| {
+            // SAFETY: `encode_*` appends 16 bytes of trailing slack to `raw_bits`.
+            unsafe { unpack_block_4way_u64(syms, offs, &enc.raw_bits, luts, enc.max_ebits, dst) }
+        })
     }
 
     #[test]
@@ -240,24 +251,12 @@ mod tests {
             })
             .collect();
         let enc_i = encode_i64_learned(&i64_vals, DEFAULT_BLOCK_SIZE);
-        let luts_i = DecodeLuts::from_slices(&enc_i.lowers, &enc_i.ebits);
-        let mut dec_i = vec![0i64; i64_vals.len()];
-        for (b, (syms, dst)) in enc_i
-            .bin_ids
-            .chunks(DEFAULT_BLOCK_SIZE)
-            .zip(dec_i.chunks_mut(DEFAULT_BLOCK_SIZE))
-            .enumerate()
-        {
-            let offs = if enc_i.max_ebits == 0 {
-                [0; 4]
-            } else {
-                read_lane_offsets(&enc_i.raw_lane_offsets, b)
-            };
+        let dec_i = decode_blocks(&enc_i, DEFAULT_BLOCK_SIZE, |syms, offs, luts, dst| {
             // SAFETY: `encode_i64_learned` appends 16B slack.
             unsafe {
-                unpack_block_4way_i64(syms, offs, &enc_i.raw_bits, &luts_i, enc_i.max_ebits, dst);
+                unpack_block_4way_i64(syms, offs, &enc_i.raw_bits, luts, enc_i.max_ebits, dst);
             }
-        }
+        });
         assert_eq!(dec_i, i64_vals);
 
         let f64_vals: Vec<f64> = (0..9_000)
@@ -271,32 +270,21 @@ mod tests {
             })
             .collect();
         let enc_f = encode_f64_learned(&f64_vals, DEFAULT_BLOCK_SIZE);
-        let luts_f = DecodeLuts::from_slices(&enc_f.lowers, &enc_f.ebits);
-        let mut dec_f = vec![0.0f64; f64_vals.len()];
-        for (b, (syms, dst)) in enc_f
-            .bin_ids
-            .chunks(DEFAULT_BLOCK_SIZE)
-            .zip(dec_f.chunks_mut(DEFAULT_BLOCK_SIZE))
-            .enumerate()
-        {
-            let offs = if enc_f.max_ebits == 0 {
-                [0; 4]
-            } else {
-                read_lane_offsets(&enc_f.raw_lane_offsets, b)
-            };
+        let dec_f = decode_blocks(&enc_f, DEFAULT_BLOCK_SIZE, |syms, offs, luts, dst| {
             // SAFETY: `encode_f64_learned` appends 16B slack.
             unsafe {
                 unpack_block_4way_f64(
                     syms,
                     offs,
                     &enc_f.raw_bits,
-                    &luts_f,
+                    luts,
                     enc_f.max_ebits,
                     enc_f.tz,
                     dst,
                 );
             }
-        }
+        });
+        assert_eq!(dec_f.len(), f64_vals.len());
         for (a, b) in dec_f.iter().zip(&f64_vals) {
             assert_eq!(a.to_bits(), b.to_bits());
         }
