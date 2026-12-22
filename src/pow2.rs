@@ -42,6 +42,10 @@ pub const fn pow2_sym(v: u64) -> u8 {
 /// zero DP, zero binary search) and 4-way interleaved `raw_bits`.
 ///
 /// Returns `(bin_ids, raw_lane_offsets, raw_bits, max_ebits)`.
+///
+/// # Panics
+///
+/// Panics if the remainder bits need more than `u32::MAX` bytes, the format's limit per column.
 #[must_use]
 #[expect(
     clippy::too_many_lines,

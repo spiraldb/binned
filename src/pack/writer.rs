@@ -8,6 +8,14 @@ use alloc::vec::Vec;
 
 const SLACK: usize = 16;
 
+/// The wire form of a lane boundary `at` bytes into `raw_bits`.
+#[inline]
+fn lane_offset(at: usize) -> [u8; 4] {
+    u32::try_from(at)
+        .expect("remainder bits exceed the format's limit of u32::MAX bytes per column")
+        .to_le_bytes()
+}
+
 /// Reuses scratch space across blocks and writes the four lanes in wire order.
 pub(crate) struct LaneWriter {
     lanes: [Vec<u8>; 4],
@@ -56,17 +64,32 @@ impl LaneWriter {
     pub(crate) fn append(&mut self, bits: [usize; 4]) {
         for (i, count) in bits.into_iter().enumerate() {
             let bytes = count.div_ceil(8);
-            self.offsets
-                .extend_from_slice(&(self.raw.len() as u32).to_le_bytes());
+            self.offsets.extend_from_slice(&lane_offset(self.raw.len()));
             self.raw.extend_from_slice(&self.lanes[i][..bytes]);
             self.dirty[i] = bytes + SLACK;
         }
     }
 
     pub(crate) fn finish(mut self) -> (Vec<u8>, Vec<u8>) {
-        self.offsets
-            .extend_from_slice(&(self.raw.len() as u32).to_le_bytes());
+        self.offsets.extend_from_slice(&lane_offset(self.raw.len()));
         self.raw.resize(self.raw.len() + SLACK, 0);
         (self.offsets, self.raw)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lane_offset;
+
+    #[test]
+    fn largest_lane_offset_is_u32_max() {
+        assert_eq!(lane_offset(u32::MAX as usize), [0xff; 4]);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    #[should_panic(expected = "u32::MAX bytes")]
+    fn lane_offsets_do_not_wrap() {
+        let _ = lane_offset(1 << 32);
     }
 }
