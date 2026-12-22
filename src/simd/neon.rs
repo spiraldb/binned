@@ -179,16 +179,16 @@ impl QuadStore for StoreF64Tz0 {
     unsafe fn store_quad(&self, dst: *mut u64, u0: u64, u1: u64, u2: u64, u3: u64) {
         // SAFETY: Caller guarantees `dst` has >= 4 writable elements.
         unsafe {
-            *dst = ordered_to_f64_tz0(u0).to_bits();
-            *dst.add(1) = ordered_to_f64_tz0(u1).to_bits();
-            *dst.add(2) = ordered_to_f64_tz0(u2).to_bits();
-            *dst.add(3) = ordered_to_f64_tz0(u3).to_bits();
+            *dst = self.transform_bits(u0);
+            *dst.add(1) = self.transform_bits(u1);
+            *dst.add(2) = self.transform_bits(u2);
+            *dst.add(3) = self.transform_bits(u3);
         }
     }
 
     #[inline(always)]
     fn transform_scalar(&self, u: u64) -> u64 {
-        ordered_to_f64_tz0(u).to_bits()
+        self.transform_bits(u)
     }
 
     #[inline(always)]
@@ -235,7 +235,7 @@ impl QuadStore for StoreF64Quant {
 
     #[inline(always)]
     fn transform_scalar(&self, u: u64) -> u64 {
-        ordered_quant_to_f64(u, self.tz, self.width_mask, self.top_bit).to_bits()
+        self.transform_bits(u)
     }
 
     #[inline(always)]
@@ -858,7 +858,7 @@ unsafe fn expand_transformed<S: QuadStore>(syms: &[u8], lo: &[u64; 256], dst: *m
     unsafe { unpack_zero_ebits(syms, table.as_ptr(), dst, &StoreIdentity) }
 }
 
-/// Fast `max_ebits == 0` unpacker (8-way unrolled, batch-loaded `syms`, NEON store).
+/// Fast `max_ebits == 0` unpacker (8-way unrolled, batch-loaded `syms`).
 #[inline(always)]
 unsafe fn unpack_zero_ebits<S: QuadStore>(
     syms: &[u8],
