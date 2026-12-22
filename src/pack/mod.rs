@@ -30,6 +30,32 @@ mod tests {
     use crate::pow2::POW2_EBITS;
     use crate::pow2::POW2_LOWERS;
 
+    /// Packs `values` through the streaming entry point.
+    pub(super) fn pack_streamed(
+        values: &[u64],
+        lowers: &[u64],
+        widths: &[u8],
+        block: usize,
+    ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        pack_4way_streaming(values.len(), lowers, widths, block, |i, dst| {
+            dst.copy_from_slice(&values[i..i + dst.len()]);
+        })
+    }
+
+    /// Values for bins starting at 0 and 1, with widths 0 and `width`. They
+    /// include runs in the zero-width bin and both extremes of the wide one.
+    pub(super) fn two_bin_values(len: u64, width: u8) -> Vec<u64> {
+        let mask = u64::MAX >> (64 - width);
+        (0..len)
+            .map(|i| match i % 9 {
+                0..=2 => 0,
+                3 => mask,
+                4 => mask.saturating_add(1),
+                _ => i.wrapping_mul(0x9e37_79b9_7f4a_7c15) & mask,
+            })
+            .collect()
+    }
+
     #[test]
     fn seven_rows_put_the_last_three_remainders_in_lane_zero() {
         let (ids, offsets, raw) =
@@ -58,9 +84,7 @@ mod tests {
                 for block in [0, 4, 7, 8, 9, 16, 8192] {
                     let widths = [width as u8];
                     let expected = pack_4way_from_ordered(input, &[0], &widths, block);
-                    let actual = pack_4way_streaming(len, &[0], &widths, block, |i, dst| {
-                        dst.copy_from_slice(&input[i..i + dst.len()]);
-                    });
+                    let actual = pack_streamed(input, &[0], &widths, block);
                     assert_eq!(actual, expected, "width={width} len={len} block={block}");
                     if len == 0 || width == 0 {
                         assert!(actual.1.is_empty() && actual.2.is_empty());
