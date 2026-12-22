@@ -180,11 +180,12 @@ pub(super) fn binned_meta_and_raw_bytes(enc: &EncodedBinned) -> usize {
     table_bytes + enc.raw_lane_offsets.len() + raw_bits_wire + 16
 }
 
-pub(super) fn decode_binned_u64(
+/// Decodes every block of `enc`, taking its bin IDs from `syms_all`.
+fn decode_blocks<T>(
     enc: &EncodedBinned,
     syms_all: &[u8],
-    luts: &DecodeLuts,
-    out: &mut [u64],
+    out: &mut [T],
+    decode: impl Fn(&[u8], [usize; 4], &mut [T]),
 ) {
     for (b, (syms, dst)) in syms_all
         .chunks(DEFAULT_BLOCK_SIZE)
@@ -196,11 +197,20 @@ pub(super) fn decode_binned_u64(
         } else {
             read_lane_offsets(&enc.raw_lane_offsets, b)
         };
-        // SAFETY: `encode_*` appends 16B trailing slack to `raw_bits`.
-        unsafe {
-            unpack_block_4way_u64(syms, offs, &enc.raw_bits, luts, enc.max_ebits, dst);
-        }
+        decode(syms, offs, dst);
     }
+}
+
+pub(super) fn decode_binned_u64(
+    enc: &EncodedBinned,
+    syms_all: &[u8],
+    luts: &DecodeLuts,
+    out: &mut [u64],
+) {
+    decode_blocks(enc, syms_all, out, |syms, offs, dst| {
+        // SAFETY: `encode_*` appends 16B trailing slack to `raw_bits`.
+        unsafe { unpack_block_4way_u64(syms, offs, &enc.raw_bits, luts, enc.max_ebits, dst) }
+    });
 }
 
 pub(super) fn decode_binned_i64(
@@ -209,21 +219,10 @@ pub(super) fn decode_binned_i64(
     luts: &DecodeLuts,
     out: &mut [i64],
 ) {
-    for (b, (syms, dst)) in syms_all
-        .chunks(DEFAULT_BLOCK_SIZE)
-        .zip(out.chunks_mut(DEFAULT_BLOCK_SIZE))
-        .enumerate()
-    {
-        let offs = if enc.max_ebits == 0 {
-            [0; 4]
-        } else {
-            read_lane_offsets(&enc.raw_lane_offsets, b)
-        };
+    decode_blocks(enc, syms_all, out, |syms, offs, dst| {
         // SAFETY: `encode_*` appends 16B trailing slack to `raw_bits`.
-        unsafe {
-            unpack_block_4way_i64(syms, offs, &enc.raw_bits, luts, enc.max_ebits, dst);
-        }
-    }
+        unsafe { unpack_block_4way_i64(syms, offs, &enc.raw_bits, luts, enc.max_ebits, dst) }
+    });
 }
 
 pub(super) fn decode_binned_f64(
@@ -232,21 +231,12 @@ pub(super) fn decode_binned_f64(
     luts: &DecodeLuts,
     out: &mut [f64],
 ) {
-    for (b, (syms, dst)) in syms_all
-        .chunks(DEFAULT_BLOCK_SIZE)
-        .zip(out.chunks_mut(DEFAULT_BLOCK_SIZE))
-        .enumerate()
-    {
-        let offs = if enc.max_ebits == 0 {
-            [0; 4]
-        } else {
-            read_lane_offsets(&enc.raw_lane_offsets, b)
-        };
+    decode_blocks(enc, syms_all, out, |syms, offs, dst| {
         // SAFETY: `encode_*` appends 16B trailing slack to `raw_bits`.
         unsafe {
             unpack_block_4way_f64(syms, offs, &enc.raw_bits, luts, enc.max_ebits, enc.tz, dst);
         }
-    }
+    });
 }
 
 pub(super) fn bench_baselines<T: Number>(input: &[T], to_bytes: fn(T) -> [u8; 8]) -> [Metrics; 5] {
