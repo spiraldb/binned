@@ -497,9 +497,11 @@ unsafe fn unpack_u64_with<const SIGNED: bool, const T: u8, const L: u8>(
             }
             for half in 0..2 {
                 let rw = opaque(_mm512_permutex2var_epi64(cr, step_rows[half], cw));
+                #[expect(clippy::needless_range_loop, reason = "`u` also picks rows")]
                 for u in 0..2 {
                     let s = 2 * half + u;
                     let (ta, tb) = windows(bits, &a[half], u);
+                    #[expect(clippy::needless_range_loop, reason = "`h` also picks rows")]
                     for h in 0..2 {
                         // Byte 0 is the offset, byte 1 the lane and byte 2 the width.
                         let y = _mm512_ternarylogic_epi64::<0xEA>(
@@ -597,6 +599,10 @@ unsafe fn unpack_u32<const SIGNED: bool>(
     clippy::many_single_char_names,
     reason = "the names follow the layout notes at the top of the module"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one kernel, whose state stays in registers"
+)]
 unsafe fn unpack_u32_with<const SIGNED: bool, const T: u8, const L: u8>(
     syms: &[u8],
     lane_byte_offs: [usize; 4],
@@ -665,6 +671,7 @@ unsafe fn unpack_u32_with<const SIGNED: bool, const T: u8, const L: u8>(
             }
             for half in 0..2 {
                 let rw = opaque(_mm512_permutex2var_epi64(cr, step_rows[half], cw));
+                #[expect(clippy::needless_range_loop, reason = "`u` also picks rows")]
                 for u in 0..2 {
                     let s = 2 * half + u;
                     let (ta, tb) = windows(bits, &a[half], u);

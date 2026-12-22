@@ -3,11 +3,6 @@
 
 //! `x86_64` AVX2 4-way interleaved `f64` unpacker (1× `__m256i` = 4 `u64` lanes per quad).
 
-#![expect(
-    clippy::cast_ptr_alignment,
-    reason = "_mm256_storeu_si256 and read_unaligned perform unaligned accesses"
-)]
-
 use core::arch::x86_64::__m256i;
 use core::arch::x86_64::_mm256_add_epi64;
 use core::arch::x86_64::_mm256_and_si256;
@@ -137,6 +132,7 @@ pub(crate) unsafe fn unpack_block_4way_f64_avx2(
                 let u = decode_quad_avx2(syms, base, raw_ptr, luts, &mut bits);
                 let flipped = _mm256_xor_si256(u, sign);
                 let mask = _mm256_or_si256(_mm256_cmpgt_epi64(zero, flipped), sign);
+                #[expect(clippy::cast_ptr_alignment, reason = "the store is unaligned")]
                 _mm256_storeu_si256(
                     dst_ptr.add(base).cast::<__m256i>(),
                     _mm256_xor_si256(u, mask),
@@ -161,6 +157,7 @@ pub(crate) unsafe fn unpack_block_4way_f64_avx2(
                 let has_top = _mm256_cmpeq_epi64(_mm256_and_si256(u, tb_v), tb_v);
                 let mask = _mm256_blendv_epi8(wm_v, tb_v, has_top);
                 let out = _mm256_sllv_epi64(_mm256_xor_si256(u, mask), shift_v);
+                #[expect(clippy::cast_ptr_alignment, reason = "the store is unaligned")]
                 _mm256_storeu_si256(dst_ptr.add(base).cast::<__m256i>(), out);
             }
             for i in (quads * 4)..blen {
