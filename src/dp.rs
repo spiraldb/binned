@@ -123,7 +123,7 @@ pub fn learn_bins_dp(
 
     let mut parent = [0; MAX_PREFIXES];
     let bin_count = if prefer_merges(sample, &offsets[..=m]) {
-        merge_bins(m, bin_cost, &mut parent)
+        merge_bins::<MAX_DP_BINS>(m, bin_cost, &mut parent)
     } else {
         partition::<MAX_DP_BINS>(m, bin_cost, &mut parent)
     };
@@ -135,14 +135,18 @@ pub fn learn_bins_dp(
     };
     // Walk the partition backwards, filling gaps between sampled ranges.
     let mut j = m;
-    if last[m] < global_max {
-        push(last[m] + 1, global_max);
+    if sample[sn - 1] < global_max {
+        push(sample[sn - 1] + 1, global_max);
     }
     while j > 0 {
         let l = parent[j];
-        let lo = first[l];
-        push(lo, last[j]);
-        let gap_lo = if l == 0 { global_min } else { last[l] + 1 };
+        let lo = sample[offsets[l]];
+        push(lo, sample[offsets[j] - 1]);
+        let gap_lo = if l == 0 {
+            global_min
+        } else {
+            sample[offsets[l] - 1] + 1
+        };
         if gap_lo < lo {
             push(gap_lo, lo - 1);
         }
@@ -187,6 +191,7 @@ pub(crate) fn sample_intervals(
     offsets: &mut [usize; MAX_PREFIXES],
 ) -> (usize, bool) {
     let n = sample.len();
+    let mut frequent = Vec::new();
     let mut quantiles = Vec::with_capacity(QUANTILE_SPLITS);
     // Divide before multiplying so the quantile positions also fit usize
     // for large externally supplied samples.
@@ -204,10 +209,11 @@ pub(crate) fn sample_intervals(
         }
     }
 
-    let mut frequent = Vec::new();
     for run in frequent_runs(sample, (n / 512).max(2)) {
-        if run.len() >= (n / 300).max(2) || isolated(sample, run.start, run.end) {
-            frequent.push((run.len(), run.start));
+        let start = run.start;
+        let end = run.end;
+        if run.len() >= (n / 300).max(2) || isolated(sample, start, end) {
+            frequent.push((run.len(), start));
         }
     }
 
@@ -363,7 +369,11 @@ fn prefer_merges(sample: &[u64], offsets: &[usize]) -> bool {
 
 /// Approximate the constrained partition by repeatedly dropping the cheapest
 /// boundary. After reaching the limit, keep merging only if it saves bits.
-fn merge_bins(m: usize, bin_cost: impl Fn(usize, usize) -> f64, parent: &mut [usize]) -> usize {
+fn merge_bins<const K: usize>(
+    m: usize,
+    bin_cost: impl Fn(usize, usize) -> f64,
+    parent: &mut [usize],
+) -> usize {
     let mut bin_count = m;
     #[expect(clippy::needless_range_loop, reason = "`j` is also the value")]
     for j in 1..=m {
@@ -386,7 +396,7 @@ fn merge_bins(m: usize, bin_cost: impl Fn(usize, usize) -> f64, parent: &mut [us
         for &cost in &delta[1..m] {
             best = best.min(cost);
         }
-        if bin_count <= MAX_DP_BINS && best >= 0.0 {
+        if bin_count <= K && best >= 0.0 {
             break;
         }
         let mut cut = 1;
@@ -549,7 +559,8 @@ mod tests {
         const N: usize = 190;
         for penalty in [0.0, 1e6] {
             let mut parent = [0; N + 1];
-            let count = merge_bins(N, |a, b| ((b - a).pow(2) as f64) + penalty, &mut parent);
+            let count =
+                merge_bins::<MAX_DP_BINS>(N, |a, b| ((b - a).pow(2) as f64) + penalty, &mut parent);
             assert_eq!(count, if penalty > 0.0 { 1 } else { MAX_DP_BINS });
             let mut end = N;
             for _ in 0..count {
