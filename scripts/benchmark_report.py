@@ -77,12 +77,17 @@ def report(root):
         "🟢 Faster · 🔴 Slower. Color requires a change of at least 2% in the same direction "
         "in at least 9 of 12 groups." if paired else "Unpaired measurements are unmarked.",
         "",
-        *([
-            f"⚠️ The base could not build this PR's benchmarks on {', '.join(own_harness)} and "
-            "ran its own, so a benchmark whose code or input the PR changed is not compared "
-            "like for like.",
+    ]
+    if own_harness:
+        lines += [
+            (
+                f"⚠️ The base could not build this PR's benchmarks on {', '.join(own_harness)} and "
+                "ran its own, so a benchmark whose code or input the PR changed is not compared "
+                "like for like."
+            ),
             "",
-        ] if own_harness else []),
+        ]
+    lines += [
         "| Benchmark | x86_v4 (AVX-512) | x86_v3 (AVX2) | NEON | SVE |",
         "| --- | ---: | ---: | ---: | ---: |",
     ]
