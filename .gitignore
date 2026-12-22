@@ -3,6 +3,9 @@
 debug
 target
 
+# Python bytecode
+__pycache__/
+
 # Downloaded / extracted benchmark datasets
 .bench-data/
 
