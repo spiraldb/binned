@@ -709,20 +709,32 @@ mod tests {
     use crate::encode_u64_learned;
     use crate::encode_u64_pow2;
 
-    fn pow2_parts<'a>(bin_ids: &'a [u8], offsets: &'a [u8], raw: &'a [u8]) -> BinnedParts<'a> {
-        BinnedParts {
-            value_type: ValueType::U64,
-            table: TableKind::Pow2,
-            layout: Layout::Interleaved4,
-            block_size: 8,
-            tz: 0,
-            features: 0,
-            lowers: &[],
-            ebits: &[],
-            bin_ids,
-            raw_lane_offsets: offsets,
-            raw_bits: raw,
-        }
+    /// A valid empty `Pow2` column, as a base for struct updates.
+    const EMPTY: BinnedParts<'static> = BinnedParts {
+        value_type: ValueType::U64,
+        table: TableKind::Pow2,
+        layout: Layout::Interleaved4,
+        block_size: 8,
+        tz: 0,
+        features: 0,
+        lowers: &[],
+        ebits: &[],
+        bin_ids: &[],
+        raw_lane_offsets: &[],
+        raw_bits: &[],
+    };
+
+    /// Validates `parts` structurally and row by row.
+    #[track_caller]
+    fn validated(parts: BinnedParts<'_>) -> Validated<'_> {
+        let col = parts.validate().unwrap();
+        col.check_values().unwrap();
+        col
+    }
+
+    #[track_caller]
+    fn check_rejected(parts: BinnedParts<'_>, err: FormatError) {
+        assert_eq!(parts.validate().err(), Some(err));
     }
 
     #[test]
@@ -752,32 +764,19 @@ mod tests {
         let f: Vec<f64> = u.iter().map(|&x| x as f64 * 0.25).collect();
         for block in [4, 8, 64] {
             let pow2 = encode_u64_pow2(&u, block);
-            let col = pow2.parts(ValueType::U64, block as u32).validate().unwrap();
-            col.check_values().unwrap();
+            let col = validated(pow2.parts(ValueType::U64, block as u32));
             assert_eq!(col.decode_u64().unwrap(), u);
 
             let learned = encode_u64_learned(&u, block);
-            let col = learned
-                .parts(ValueType::U64, block as u32)
-                .validate()
-                .unwrap();
-            col.check_values().unwrap();
+            let col = validated(learned.parts(ValueType::U64, block as u32));
             assert_eq!(col.decode_u64().unwrap(), u);
 
             let signed = encode_i64_learned(&i, block);
-            let col = signed
-                .parts(ValueType::I64, block as u32)
-                .validate()
-                .unwrap();
-            col.check_values().unwrap();
+            let col = validated(signed.parts(ValueType::I64, block as u32));
             assert_eq!(col.decode_i64().unwrap(), i);
 
             let float = encode_f64_learned(&f, block);
-            let col = float
-                .parts(ValueType::F64, block as u32)
-                .validate()
-                .unwrap();
-            col.check_values().unwrap();
+            let col = validated(float.parts(ValueType::F64, block as u32));
             let bits: Vec<_> = col
                 .decode_f64()
                 .unwrap()
@@ -794,48 +793,46 @@ mod tests {
 
     #[test]
     fn rejects_bad_metadata() {
-        let base = pow2_parts(&[], &[], &[]);
-        assert!(base.validate().is_ok());
-        let check = |parts: BinnedParts<'_>, err| assert_eq!(parts.validate().err(), Some(err));
-        check(
+        assert!(EMPTY.validate().is_ok());
+        check_rejected(
             BinnedParts {
                 features: 2,
-                ..base
+                ..EMPTY
             },
             FormatError::UnknownFeatures(2),
         );
-        check(
+        check_rejected(
             BinnedParts {
                 block_size: 6,
-                ..base
+                ..EMPTY
             },
             FormatError::InvalidBlockSize(6),
         );
-        check(
+        check_rejected(
             BinnedParts {
                 block_size: 0,
-                ..base
+                ..EMPTY
             },
             FormatError::InvalidBlockSize(0),
         );
-        check(
-            BinnedParts { tz: 1, ..base },
+        check_rejected(
+            BinnedParts { tz: 1, ..EMPTY },
             FormatError::InvalidTz {
                 value_type: ValueType::U64,
                 tz: 1,
             },
         );
-        check(
+        check_rejected(
             BinnedParts {
                 value_type: ValueType::F32,
-                ..base
+                ..EMPTY
             },
             FormatError::Pow2NotAllowed(ValueType::F32),
         );
-        check(
+        check_rejected(
             BinnedParts {
                 lowers: &[0],
-                ..base
+                ..EMPTY
             },
             FormatError::Pow2TableNotEmpty,
         );
@@ -844,10 +841,10 @@ mod tests {
             table: TableKind::Explicit,
             lowers: &[0, 10],
             ebits: &[3, 2],
-            ..base
+            ..EMPTY
         };
         assert!(explicit.validate().is_ok());
-        check(
+        check_rejected(
             BinnedParts {
                 lowers: &[],
                 ebits: &[],
@@ -855,7 +852,7 @@ mod tests {
             },
             FormatError::EmptyTable,
         );
-        check(
+        check_rejected(
             BinnedParts {
                 ebits: &[3],
                 ..explicit
@@ -865,14 +862,14 @@ mod tests {
                 ebits: 1,
             },
         );
-        check(
+        check_rejected(
             BinnedParts {
                 lowers: &[10, 10],
                 ..explicit
             },
             FormatError::LowersNotIncreasing { bin: 1 },
         );
-        check(
+        check_rejected(
             BinnedParts {
                 value_type: ValueType::U8,
                 ebits: &[3, 9],
@@ -880,7 +877,7 @@ mod tests {
             },
             FormatError::BinTooWide { bin: 1, ebits: 9 },
         );
-        check(
+        check_rejected(
             BinnedParts {
                 value_type: ValueType::U8,
                 lowers: &[0, 256],
@@ -890,7 +887,7 @@ mod tests {
         );
         let many = vec![0u8; 257];
         let lowers: Vec<u64> = (0..257).collect();
-        check(
+        check_rejected(
             BinnedParts {
                 lowers: &lowers,
                 ebits: &many,
@@ -906,11 +903,10 @@ mod tests {
         let enc = encode_u64_pow2(&values, 8);
         let parts = enc.parts(ValueType::U64, 8);
         assert!(parts.validate().is_ok());
-        let check = |parts: BinnedParts<'_>, err| assert_eq!(parts.validate().err(), Some(err));
 
         let mut ids = enc.bin_ids.clone();
         ids[2] = 65;
-        check(
+        check_rejected(
             BinnedParts {
                 bin_ids: &ids,
                 ..parts
@@ -919,21 +915,21 @@ mod tests {
         );
         // Row 2 moves from a 3-bit bin to a 7-bit bin, so lane 2 needs another byte.
         ids[2] = 8;
-        check(
+        check_rejected(
             BinnedParts {
                 bin_ids: &ids,
                 ..parts
             },
             FormatError::LaneOffset { block: 0, lane: 2 },
         );
-        check(
+        check_rejected(
             BinnedParts {
                 raw_bits: &[],
                 ..parts
             },
             FormatError::BuffersMismatch,
         );
-        check(
+        check_rejected(
             BinnedParts {
                 raw_lane_offsets: &enc.raw_lane_offsets[4..],
                 ..parts
@@ -953,7 +949,7 @@ mod tests {
             .err(),
             Some(FormatError::RawBitsTooShort { .. })
         ));
-        check(
+        check_rejected(
             BinnedParts {
                 raw_lane_offsets: &[],
                 raw_bits: &[],
@@ -971,19 +967,16 @@ mod tests {
         let (ids, offsets, raw) =
             crate::pack::pack_4way_from_ordered(&[1, 5, 4, 0], &lowers, &ebits, 4);
         let parts = BinnedParts {
-            value_type: ValueType::U64,
             table: TableKind::Explicit,
-            layout: Layout::Interleaved4,
             block_size: 4,
-            tz: 0,
-            features: 0,
             lowers: &lowers,
             ebits: &ebits,
             bin_ids: &ids,
             raw_lane_offsets: &offsets,
             raw_bits: &raw,
+            ..EMPTY
         };
-        parts.validate().unwrap().check_values().unwrap();
+        validated(parts);
         // Row 2 holds 4 in bin 0. Move it to 6 by setting the high remainder bit.
         let mut raw = raw.clone();
         raw[usize::from(offsets[8])] |= 0b010;
