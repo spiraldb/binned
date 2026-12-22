@@ -303,9 +303,9 @@ pub(crate) unsafe fn try_unpack_4way_u64(
         unsafe {
             neon::unpack_block_4way_u64_neon(syms, lane_byte_offs, raw_bits, luts, max_ebits, dst);
         }
-        return true;
+        true
     }
-    #[allow(unreachable_code)]
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
     {
         let _ = (syms, lane_byte_offs, raw_bits, luts, max_ebits, dst);
         false
@@ -436,9 +436,9 @@ pub(crate) unsafe fn try_unpack_4way_narrow<T: Narrow>(
                 dst,
             );
         }
-        return true;
+        true
     }
-    #[allow(unreachable_code)]
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
     {
         let _ = (syms, lane_byte_offs, raw_bits, luts, max_ebits, dst);
         false
@@ -520,9 +520,9 @@ pub(crate) unsafe fn try_unpack_4way_i64(
         unsafe {
             neon::unpack_block_4way_i64_neon(syms, lane_byte_offs, raw_bits, luts, max_ebits, dst);
         }
-        return true;
+        true
     }
-    #[allow(unreachable_code)]
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
     {
         let _ = (syms, lane_byte_offs, raw_bits, luts, max_ebits, dst);
         false
@@ -571,7 +571,7 @@ pub(crate) unsafe fn try_unpack_4way_f64(
                 dst,
             );
         }
-        return true;
+        true
     }
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
@@ -599,7 +599,7 @@ pub(crate) unsafe fn try_unpack_4way_f64(
             }
         }
     }
-    #[allow(unreachable_code)]
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
     {
         let _ = (syms, lane_byte_offs, raw_bits, luts, max_ebits, tz, dst);
         false
