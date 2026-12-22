@@ -328,41 +328,20 @@ pub(crate) trait Narrow: Copy {
     }
 }
 
-impl Narrow for u32 {
-    const SIGN: u64 = 0;
+macro_rules! impl_narrow {
+    ($($ty:ty: $sign:expr),+ $(,)?) => {$(
+        impl Narrow for $ty {
+            const SIGN: u64 = $sign;
 
-    #[inline]
-    fn truncate(value: u64) -> Self {
-        value as u32
-    }
+            #[inline]
+            fn truncate(value: u64) -> Self {
+                value as $ty
+            }
+        }
+    )+};
 }
 
-impl Narrow for i32 {
-    const SIGN: u64 = 1 << 31;
-
-    #[inline]
-    fn truncate(value: u64) -> Self {
-        (value as u32).cast_signed()
-    }
-}
-
-impl Narrow for u16 {
-    const SIGN: u64 = 0;
-
-    #[inline]
-    fn truncate(value: u64) -> Self {
-        value as u16
-    }
-}
-
-impl Narrow for i16 {
-    const SIGN: u64 = 1 << 15;
-
-    #[inline]
-    fn truncate(value: u64) -> Self {
-        (value as u16).cast_signed()
-    }
-}
+impl_narrow!(u32: 0, i32: 1 << 31, u16: 0, i16: 1 << 15);
 
 /// Rows from which flipping a copy of the 4 KiB bounds table beats an XOR per row.
 #[cfg(all(target_arch = "x86_64", not(miri)))]
