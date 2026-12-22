@@ -123,7 +123,7 @@ pub fn learn_bins_dp(
 
     let mut parent = [0; MAX_PREFIXES];
     let bin_count = if prefer_merges(sample, &offsets[..=m]) {
-        merge_bins::<MAX_DP_BINS>(m, bin_cost, &mut parent)
+        merge_bins(m, bin_cost, &mut parent)
     } else {
         partition::<MAX_DP_BINS>(m, bin_cost, &mut parent)
     };
@@ -360,11 +360,7 @@ fn prefer_merges(sample: &[u64], offsets: &[usize]) -> bool {
 
 /// Approximate the constrained partition by repeatedly dropping the cheapest
 /// boundary. After reaching the limit, keep merging only if it saves bits.
-fn merge_bins<const K: usize>(
-    m: usize,
-    bin_cost: impl Fn(usize, usize) -> f64,
-    parent: &mut [usize],
-) -> usize {
+fn merge_bins(m: usize, bin_cost: impl Fn(usize, usize) -> f64, parent: &mut [usize]) -> usize {
     let mut bin_count = m;
     for j in 1..=m {
         parent[j] = j - 1;
@@ -386,7 +382,7 @@ fn merge_bins<const K: usize>(
         for &cost in &delta[1..m] {
             best = best.min(cost);
         }
-        if bin_count <= K && best >= 0.0 {
+        if bin_count <= MAX_DP_BINS && best >= 0.0 {
             break;
         }
         let mut cut = 1;
@@ -549,8 +545,7 @@ mod tests {
         const N: usize = 190;
         for penalty in [0.0, 1e6] {
             let mut parent = [0; N + 1];
-            let count =
-                merge_bins::<MAX_DP_BINS>(N, |a, b| ((b - a).pow(2) as f64) + penalty, &mut parent);
+            let count = merge_bins(N, |a, b| ((b - a).pow(2) as f64) + penalty, &mut parent);
             assert_eq!(count, if penalty > 0.0 { 1 } else { MAX_DP_BINS });
             let mut end = N;
             for _ in 0..count {
