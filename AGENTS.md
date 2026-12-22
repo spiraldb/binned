@@ -7,7 +7,7 @@
   suppression is no longer needed. Clippy denies `allow` and a missing `reason`.
 - Put the `expect` on the smallest item that needs it: a statement, expression or function. Never
   suppress a lint for a whole file, module or crate with `#![allow(...)]` or `#![expect(...)]`.
-  Clippy does not catch those, so CI searches `src` and `tests` for them.
+  Clippy does not catch those, so check for them yourself.
 - Benchmark code (`benches` and `examples/compare`) is exempt from the last rule: a file-wide
   `#![allow(..., reason = "...")]` is fine there.
 - If a lint fires only on some targets, use `#[cfg]` so the code it flags is not compiled there,
