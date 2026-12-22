@@ -3,12 +3,11 @@
 
 //! Hegel property-based test suite for `binned`'s `Pow2` and DP-learned codecs.
 
-#![expect(clippy::tests_outside_test_module, reason = "integration test crate")]
-
 mod common;
 
 use binned::BinnedParts;
 use binned::DecodeLuts;
+use binned::EncodedBinned;
 use binned::Layout;
 use binned::POW2_EBITS;
 use binned::POW2_LOWERS;
@@ -41,7 +40,42 @@ fn prop_settings() -> Settings {
     Settings::new().test_cases(cases)
 }
 
+/// Decodes every block of `enc` through the raw block API.
+///
+/// `decode` unpacks one block, given its bin IDs, lane offsets and output. It may rely on the 16
+/// bytes of slack that the encoders append to `raw_bits`.
+fn decode_blocks<T: Copy + Default>(
+    enc: &EncodedBinned,
+    block_size: usize,
+    decode: impl Fn(&[u8], [usize; 4], &mut [T]),
+) -> Vec<T> {
+    let mut out = vec![T::default(); enc.bin_ids.len()];
+    for (b, (syms, dst)) in enc
+        .bin_ids
+        .chunks(block_size)
+        .zip(out.chunks_mut(block_size))
+        .enumerate()
+    {
+        // Blocks without remainder bits have no lane offsets.
+        let offs = if enc.max_ebits == 0 {
+            [0; 4]
+        } else {
+            read_lane_offsets(&enc.raw_lane_offsets, b)
+        };
+        decode(syms, offs, dst);
+    }
+    out
+}
+
+fn decode_u64(enc: &EncodedBinned, luts: &DecodeLuts, block_size: usize) -> Vec<u64> {
+    decode_blocks(enc, block_size, |syms, offs, dst| {
+        // SAFETY: Every encoder appends 16B trailing slack.
+        unsafe { unpack_block_4way_u64(syms, offs, &enc.raw_bits, luts, enc.max_ebits, dst) }
+    })
+}
+
 #[hegel::test(prop_settings())]
+#[expect(clippy::tests_outside_test_module, reason = "integration test crate")]
 fn prop_u64_pow2_and_learned_roundtrip(tc: TestCase) {
     let block_size = tc.draw(gs::sampled_from(vec![1usize, 7, 64, 256, 8192]));
     let vals: Vec<u64> = tc.draw(gs::vecs(gs::integers::<u64>()).max_size(600));
@@ -49,89 +83,34 @@ fn prop_u64_pow2_and_learned_roundtrip(tc: TestCase) {
     // 1. Implicit Pow2 roundtrip
     let pow2 = encode_u64_pow2(&vals, block_size);
     let luts = DecodeLuts::from_slices(&POW2_LOWERS, &POW2_EBITS);
-    let mut out = vec![0u64; vals.len()];
-    for (b, (syms, dst)) in pow2
-        .bin_ids
-        .chunks(block_size)
-        .zip(out.chunks_mut(block_size))
-        .enumerate()
-    {
-        let offs = if pow2.max_ebits == 0 {
-            [0; 4]
-        } else {
-            read_lane_offsets(&pow2.raw_lane_offsets, b)
-        };
-        // SAFETY: `encode_u64_pow2` appends 16B trailing slack.
-        unsafe {
-            unpack_block_4way_u64(syms, offs, &pow2.raw_bits, &luts, pow2.max_ebits, dst);
-        }
-    }
-    assert_eq!(out, vals);
+    assert_eq!(decode_u64(&pow2, &luts, block_size), vals);
 
     // 2. DP-learned Explicit roundtrip
     let exp = encode_u64_learned(&vals, block_size);
     let luts_exp = DecodeLuts::from_slices(&exp.lowers, &exp.ebits);
-    out.fill(0);
-    for (b, (syms, dst)) in exp
-        .bin_ids
-        .chunks(block_size)
-        .zip(out.chunks_mut(block_size))
-        .enumerate()
-    {
-        let offs = if exp.max_ebits == 0 {
-            [0; 4]
-        } else {
-            read_lane_offsets(&exp.raw_lane_offsets, b)
-        };
-        // SAFETY: `encode_u64_learned` appends 16B trailing slack.
-        unsafe {
-            unpack_block_4way_u64(syms, offs, &exp.raw_bits, &luts_exp, exp.max_ebits, dst);
-        }
-    }
-    assert_eq!(out, vals);
+    assert_eq!(decode_u64(&exp, &luts_exp, block_size), vals);
 }
 
 #[hegel::test(prop_settings())]
+#[expect(clippy::tests_outside_test_module, reason = "integration test crate")]
 fn prop_i64_and_floats_roundtrip(tc: TestCase) {
     let block_size = tc.draw(gs::sampled_from(vec![3usize, 32, 128, 8192]));
     let i64_vals: Vec<i64> = tc.draw(gs::vecs(gs::integers::<i64>()).max_size(400));
     let enc_i = encode_i64_learned(&i64_vals, block_size);
     let luts_i = DecodeLuts::from_slices(&enc_i.lowers, &enc_i.ebits);
-    let mut out_i = vec![0i64; i64_vals.len()];
-    for (b, (syms, dst)) in enc_i
-        .bin_ids
-        .chunks(block_size)
-        .zip(out_i.chunks_mut(block_size))
-        .enumerate()
-    {
-        let offs = if enc_i.max_ebits == 0 {
-            [0; 4]
-        } else {
-            read_lane_offsets(&enc_i.raw_lane_offsets, b)
-        };
+    let out_i = decode_blocks(&enc_i, block_size, |syms, offs, dst| {
         // SAFETY: `encode_i64_learned` appends 16B trailing slack.
         unsafe {
             unpack_block_4way_i64(syms, offs, &enc_i.raw_bits, &luts_i, enc_i.max_ebits, dst);
         }
-    }
+    });
     assert_eq!(out_i, i64_vals);
 
     let f64_bits: Vec<u64> = tc.draw(gs::vecs(gs::integers::<u64>()).max_size(400));
     let f64_vals: Vec<f64> = f64_bits.iter().map(|&b| f64::from_bits(b)).collect();
     let enc_f = encode_f64_learned(&f64_vals, block_size);
     let luts_f = DecodeLuts::from_slices(&enc_f.lowers, &enc_f.ebits);
-    let mut out_f = vec![0.0f64; f64_vals.len()];
-    for (b, (syms, dst)) in enc_f
-        .bin_ids
-        .chunks(block_size)
-        .zip(out_f.chunks_mut(block_size))
-        .enumerate()
-    {
-        let offs = if enc_f.max_ebits == 0 {
-            [0; 4]
-        } else {
-            read_lane_offsets(&enc_f.raw_lane_offsets, b)
-        };
+    let out_f = decode_blocks(&enc_f, block_size, |syms, offs, dst| {
         // SAFETY: `encode_f64_learned` appends 16B trailing slack.
         unsafe {
             unpack_block_4way_f64(
@@ -144,10 +123,9 @@ fn prop_i64_and_floats_roundtrip(tc: TestCase) {
                 dst,
             );
         }
-    }
-    for (a, b) in out_f.iter().zip(&f64_vals) {
-        assert_eq!(a.to_bits(), b.to_bits());
-    }
+    });
+    let out_f_bits: Vec<u64> = out_f.into_iter().map(f64::to_bits).collect();
+    assert_eq!(out_f_bits, f64_bits);
 
     let f32_bits: Vec<u32> = tc.draw(gs::vecs(gs::integers::<u32>()).max_size(400));
     let f32_vals: Vec<f32> = f32_bits.iter().map(|&b| f32::from_bits(b)).collect();
@@ -155,41 +133,17 @@ fn prop_i64_and_floats_roundtrip(tc: TestCase) {
     let luts_f32 = DecodeLuts::from_slices(&enc_f32.lowers, &enc_f32.ebits);
     let wm = u32::MAX >> enc_f32.tz;
     let tb = 1u32 << (31 - enc_f32.tz);
-    let mut scratch = vec![0u64; f32_vals.len()];
-    for (b, (syms, dst)) in enc_f32
-        .bin_ids
-        .chunks(block_size)
-        .zip(scratch.chunks_mut(block_size))
-        .enumerate()
-    {
-        let offs = if enc_f32.max_ebits == 0 {
-            [0; 4]
-        } else {
-            read_lane_offsets(&enc_f32.raw_lane_offsets, b)
-        };
-        // SAFETY: `encode_f32_learned` appends 16B trailing slack.
-        unsafe {
-            unpack_block_4way_u64(
-                syms,
-                offs,
-                &enc_f32.raw_bits,
-                &luts_f32,
-                enc_f32.max_ebits,
-                dst,
-            );
-        }
-    }
-    for (&q, &orig) in scratch.iter().zip(&f32_vals) {
-        assert_eq!(
-            ordered_quant_to_f32(q, enc_f32.tz, wm, tb).to_bits(),
-            orig.to_bits()
-        );
-    }
+    let out_f32_bits: Vec<u32> = decode_u64(&enc_f32, &luts_f32, block_size)
+        .into_iter()
+        .map(|q| ordered_quant_to_f32(q, enc_f32.tz, wm, tb).to_bits())
+        .collect();
+    assert_eq!(out_f32_bits, f32_bits);
 }
 
 /// Packs random tables and values, optionally corrupts one stream, and checks that anything
 /// `validate` accepts decodes like the reference reader without touching memory out of bounds.
 #[hegel::test(prop_settings())]
+#[expect(clippy::tests_outside_test_module, reason = "integration test crate")]
 fn prop_validated_columns_decode_like_the_reference(tc: TestCase) {
     let small = |tc: &TestCase, n: usize| tc.draw(gs::integers::<usize>()) % n;
     let value_type = ValueType::ALL[small(&tc, ValueType::ALL.len())];
@@ -227,7 +181,7 @@ fn prop_validated_columns_decode_like_the_reference(tc: TestCase) {
         .map(|_| small(&tc, usize::from(bits) + 1) as u8)
         .collect();
     let (pack_lowers, pack_ebits) = match table {
-        TableKind::Pow2 => (binned::POW2_LOWERS.to_vec(), binned::POW2_EBITS.to_vec()),
+        TableKind::Pow2 => (POW2_LOWERS.to_vec(), POW2_EBITS.to_vec()),
         TableKind::Explicit => (lowers.clone(), ebits.clone()),
     };
     let (mut ids, mut offsets, mut raw) =
