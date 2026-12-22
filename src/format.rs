@@ -12,6 +12,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
+use crate::float::MAX_TZ_F16;
+use crate::float::MAX_TZ_F32;
+use crate::float::MAX_TZ_F64;
 use crate::float::ordered_quant_to_f16_bits;
 use crate::float::ordered_quant_to_f32;
 use crate::float::ordered_quant_to_f64;
@@ -104,9 +107,9 @@ impl ValueType {
     #[must_use]
     pub const fn max_tz(self) -> u8 {
         match self {
-            Self::F16 => 10,
-            Self::F32 => 23,
-            Self::F64 => 52,
+            Self::F16 => MAX_TZ_F16,
+            Self::F32 => MAX_TZ_F32,
+            Self::F64 => MAX_TZ_F64,
             _ => 0,
         }
     }
