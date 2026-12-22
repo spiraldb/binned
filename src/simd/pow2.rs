@@ -72,7 +72,6 @@ unsafe fn quad_avx2(vals: *const u64, syms: *mut u8) -> (__m256i, __m256i) {
 
 #[inline]
 #[target_feature(enable = "avx2")]
-#[allow(clippy::too_many_arguments)]
 unsafe fn write_pair(
     da: __m256i,
     ea: __m256i,
