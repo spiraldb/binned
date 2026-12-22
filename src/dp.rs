@@ -254,6 +254,7 @@ fn partition<const K: usize>(
     for j in 1..=m {
         let mut best = bin_cost(0, j);
         let mut best_l = 0;
+        #[expect(clippy::needless_range_loop, reason = "`l` is also a boundary")]
         for l in 1..j {
             let cost = costs[l] + bin_cost(l, j);
             if cost < best {
@@ -288,6 +289,7 @@ fn bounded_partition<const K: usize>(
         let (prefixes, rest) = costs.split_at_mut(j);
         let best = &mut rest[0];
         best[0] = bin_cost(0, j);
+        #[expect(clippy::needless_range_loop, reason = "`l` is also a boundary")]
         for l in 1..j {
             let edge = bin_cost(l, j);
             let prefix = &prefixes[l];
@@ -308,6 +310,7 @@ fn bounded_partition<const K: usize>(
     let mut j = m;
     for k in (1..=best).rev() {
         let mut min_cost = f64::INFINITY;
+        #[expect(clippy::needless_range_loop, reason = "`l` is also a boundary")]
         for l in k..j {
             let cost = costs[l][k - 1] + bin_cost(l, j);
             if cost < min_cost {
@@ -362,6 +365,7 @@ fn prefer_merges(sample: &[u64], offsets: &[usize]) -> bool {
 /// boundary. After reaching the limit, keep merging only if it saves bits.
 fn merge_bins(m: usize, bin_cost: impl Fn(usize, usize) -> f64, parent: &mut [usize]) -> usize {
     let mut bin_count = m;
+    #[expect(clippy::needless_range_loop, reason = "`j` is also the value")]
     for j in 1..=m {
         parent[j] = j - 1;
     }
