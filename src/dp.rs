@@ -187,7 +187,6 @@ pub(crate) fn sample_intervals(
     offsets: &mut [usize; MAX_PREFIXES],
 ) -> (usize, bool) {
     let n = sample.len();
-    let mut frequent = Vec::new();
     let mut quantiles = Vec::with_capacity(QUANTILE_SPLITS);
     // Divide before multiplying so the quantile positions also fit usize
     // for large externally supplied samples.
@@ -205,11 +204,10 @@ pub(crate) fn sample_intervals(
         }
     }
 
+    let mut frequent = Vec::new();
     for run in frequent_runs(sample, (n / 512).max(2)) {
-        let start = run.start;
-        let end = run.end;
-        if run.len() >= (n / 300).max(2) || isolated(sample, start, end) {
-            frequent.push((run.len(), start));
+        if run.len() >= (n / 300).max(2) || isolated(sample, run.start, run.end) {
+            frequent.push((run.len(), run.start));
         }
     }
 
