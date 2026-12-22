@@ -29,7 +29,7 @@ impl LaneWriter {
         Self {
             lanes: core::array::from_fn(|_| vec![0; bytes]),
             dirty: [0; 4],
-            // The wide Pow2 fallback ORs remainders into the scratch buffer.
+            // Wide writers that use `write_bits_u128` OR remainders into the scratch buffer.
             clear: max_ebits > 56,
             offsets: Vec::with_capacity((blocks * 4 + 1) * 4),
             raw: Vec::with_capacity((n * width).div_ceil(8) + blocks * 4 + SLACK),
