@@ -4,12 +4,12 @@
 //! ISA-specific SIMD kernels for 4-way interleaved packing and unpacking.
 //!
 //! On x86-64, AVX-512 with VBMI2 unpacks `u64` and `i64` remainders of up to
-//! 57 bits, and 32- and 16-bit outputs whose remainders fit them. AVX2 does so
-//! for `u64` and `i64` with Pow2 tables, and BMI2 extracts the rest and wide
-//! unshifted float remainders. AVX2 and AVX-512 also vectorize the float
-//! conversion when each remainder fits in a single unaligned word. Zero-width
-//! dictionaries of at most eight (AVX2) or sixteen (AVX-512F) entries use
-//! permutations.
+//! 57 bits, and 32- and 16-bit outputs whose remainders fit them. AVX2 with
+//! BMI2 does so for `u64` and `i64` with Pow2 tables, and for `u16` and `i16`
+//! with any table. BMI2 extracts the rest and wide unshifted float remainders.
+//! AVX2 and AVX-512 also vectorize the float conversion when each remainder
+//! fits in a single unaligned word. Zero-width dictionaries of at most eight
+//! (AVX2) or sixteen (AVX-512F) entries use permutations.
 
 use crate::pack::DecodeLuts;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -39,38 +39,45 @@ mod neon;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 mod pow2;
 
+/// Whether the CPU has every listed feature: detected at run time with `std`, and otherwise
+/// known only from the compile-time target features.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+macro_rules! cpu_has {
+    ($($feature:tt),+) => {{
+        #[cfg(feature = "std")]
+        {
+            $(std::arch::is_x86_feature_detected!($feature))&&+
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            cfg!(all($(target_feature = $feature),+))
+        }
+    }};
+}
+
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
 fn has_avx512f() -> bool {
-    #[cfg(target_feature = "avx512f")]
-    {
-        true
-    }
-    #[cfg(all(not(target_feature = "avx512f"), feature = "std"))]
-    {
-        std::arch::is_x86_feature_detected!("avx512f")
-    }
-    #[cfg(all(not(target_feature = "avx512f"), not(feature = "std")))]
-    {
-        false
-    }
+    cpu_has!("avx512f")
 }
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
 fn has_avx2() -> bool {
-    #[cfg(target_feature = "avx2")]
-    {
-        true
-    }
-    #[cfg(all(not(target_feature = "avx2"), feature = "std"))]
-    {
-        std::arch::is_x86_feature_detected!("avx2")
-    }
-    #[cfg(all(not(target_feature = "avx2"), not(feature = "std")))]
-    {
-        false
-    }
+    cpu_has!("avx2")
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline]
+fn has_bmi2() -> bool {
+    cpu_has!("bmi2")
+}
+
+/// AVX-512 F, BW, VBMI and VBMI2 with BMI2, for the integer unpackers.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline]
+fn has_avx512_vbmi2() -> bool {
+    cpu_has!("avx512f", "avx512bw", "avx512vbmi", "avx512vbmi2", "bmi2")
 }
 
 /// Expand a zero-width dictionary block through a register permutation.
@@ -97,7 +104,6 @@ pub(crate) unsafe fn try_expand_dictionary(
     }
 }
 
-/// AVX-512 F, BW, VBMI and VBMI2 with BMI2, for the integer unpackers.
 /// Whether an integer vector kernel decodes a block of one ID faster than a shared cursor.
 /// The AVX-512 VBMI2 kernels measured faster; the BMI2 and NEON readers slower.
 #[inline]
@@ -109,29 +115,6 @@ pub(crate) fn vector_takes_repeated() -> bool {
     #[cfg(not(all(target_arch = "x86_64", not(miri))))]
     {
         false
-    }
-}
-
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-#[inline]
-fn has_avx512_vbmi2() -> bool {
-    #[cfg(feature = "std")]
-    {
-        std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-            && std::arch::is_x86_feature_detected!("avx512vbmi")
-            && std::arch::is_x86_feature_detected!("avx512vbmi2")
-            && std::arch::is_x86_feature_detected!("bmi2")
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        cfg!(all(
-            target_feature = "avx512f",
-            target_feature = "avx512bw",
-            target_feature = "avx512vbmi",
-            target_feature = "avx512vbmi2",
-            target_feature = "bmi2"
-        ))
     }
 }
 
@@ -205,19 +188,6 @@ trait Kernel<T> {
     -> Option<usize>;
 }
 
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-#[inline]
-fn has_bmi2() -> bool {
-    #[cfg(feature = "std")]
-    {
-        std::arch::is_x86_feature_detected!("bmi2")
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        cfg!(target_feature = "bmi2")
-    }
-}
-
 /// Packs narrow Pow2 blocks with SIMD, preserving the scalar stream layout.
 ///
 /// # Safety
@@ -237,13 +207,7 @@ pub(crate) unsafe fn try_pack_pow2(
     }
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     if vals.len() >= 8 && has_avx2() {
-        #[cfg(target_feature = "avx512cd")]
-        let has_cd = true;
-        #[cfg(all(not(target_feature = "avx512cd"), feature = "std"))]
-        let has_cd = std::arch::is_x86_feature_detected!("avx512cd");
-        #[cfg(all(not(target_feature = "avx512cd"), not(feature = "std")))]
-        let has_cd = false;
-
+        let has_cd = cpu_has!("avx512cd");
         if has_avx512f() && has_cd {
             // SAFETY: Required CPU features were checked. Caller guarantees lane capacity.
             return Some(unsafe { pow2::pack_avx512(vals, syms, lanes) });
@@ -339,9 +303,9 @@ pub(crate) unsafe fn try_unpack_4way_u64(
         unsafe {
             neon::unpack_block_4way_u64_neon(syms, lane_byte_offs, raw_bits, luts, max_ebits, dst);
         }
-        return true;
+        true
     }
-    #[allow(unreachable_code)]
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
     {
         let _ = (syms, lane_byte_offs, raw_bits, luts, max_ebits, dst);
         false
@@ -364,45 +328,35 @@ pub(crate) trait Narrow: Copy {
     }
 }
 
-impl Narrow for u32 {
-    const SIGN: u64 = 0;
+macro_rules! impl_narrow {
+    ($($ty:ty: $sign:expr),+ $(,)?) => {$(
+        impl Narrow for $ty {
+            const SIGN: u64 = $sign;
 
-    #[inline]
-    fn truncate(value: u64) -> Self {
-        value as u32
-    }
+            #[inline]
+            fn truncate(value: u64) -> Self {
+                value as $ty
+            }
+        }
+    )+};
 }
 
-impl Narrow for i32 {
-    const SIGN: u64 = 1 << 31;
-
-    #[inline]
-    fn truncate(value: u64) -> Self {
-        (value as u32).cast_signed()
-    }
-}
-
-impl Narrow for u16 {
-    const SIGN: u64 = 0;
-
-    #[inline]
-    fn truncate(value: u64) -> Self {
-        value as u16
-    }
-}
-
-impl Narrow for i16 {
-    const SIGN: u64 = 1 << 15;
-
-    #[inline]
-    fn truncate(value: u64) -> Self {
-        (value as u16).cast_signed()
-    }
-}
+impl_narrow!(u32: 0, i32: 1 << 31, u16: 0, i16: 1 << 15);
 
 /// Rows from which flipping a copy of the 4 KiB bounds table beats an XOR per row.
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 const FLIP_COPY_ROWS: usize = 512;
+
+/// A copy of `luts` whose lower bounds have their `sign` bit flipped.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline]
+fn flip_lowers(luts: &DecodeLuts, sign: u64) -> DecodeLuts {
+    DecodeLuts {
+        lo: luts.lo.map(|lower| lower ^ sign),
+        eb: luts.eb,
+        mask: luts.mask,
+    }
+}
 
 /// Dispatches to an ISA-specific 4-way unpacker into a narrow output if available. Returns
 /// `true` if handled.
@@ -428,11 +382,10 @@ pub(crate) unsafe fn try_unpack_4way_narrow<T: Narrow>(
             max_ebits,
         };
         // SAFETY: The caller upholds the block bounds.
-        if unsafe { avx512_vbmi::Avx512Vbmi2::try_unpack(block, luts, dst) }
+        let taken = unsafe { avx512_vbmi::Avx512Vbmi2::try_unpack(block, luts, dst) }
             // SAFETY: As above.
-            .or_else(|| unsafe { avx2_unpack::Avx2Bmi2::try_unpack(block, luts, dst) })
-            .is_some()
-        {
+            .or_else(|| unsafe { avx2_unpack::Avx2Bmi2::try_unpack(block, luts, dst) });
+        if taken.is_some() {
             return true;
         }
     }
@@ -441,11 +394,7 @@ pub(crate) unsafe fn try_unpack_4way_narrow<T: Narrow>(
         if T::SIGN != 0 && syms.len() >= FLIP_COPY_ROWS {
             // Flipping a copy of the bounds keeps the XOR out of the per-row loop: the low bits
             // of `(lower ^ sign) + extra` are those of `(lower + extra) ^ sign`.
-            let flipped = DecodeLuts {
-                lo: luts.lo.map(|lower| lower ^ T::SIGN),
-                eb: luts.eb,
-                mask: luts.mask,
-            };
+            let flipped = flip_lowers(luts, T::SIGN);
             // SAFETY: BMI2 was checked and the caller upholds the block bounds.
             unsafe {
                 bmi2::unpack(
@@ -487,9 +436,9 @@ pub(crate) unsafe fn try_unpack_4way_narrow<T: Narrow>(
                 dst,
             );
         }
-        return true;
+        true
     }
-    #[allow(unreachable_code)]
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
     {
         let _ = (syms, lane_byte_offs, raw_bits, luts, max_ebits, dst);
         false
@@ -531,11 +480,7 @@ pub(crate) unsafe fn try_unpack_4way_i64(
         // Flipping a copy of the bounds keeps the XOR out of the per-row loop, once the block
         // has enough rows to pay for the copy.
         if syms.len() >= FLIP_COPY_ROWS {
-            let flipped = DecodeLuts {
-                lo: luts.lo.map(|lower| lower ^ 1 << 63),
-                eb: luts.eb,
-                mask: luts.mask,
-            };
+            let flipped = flip_lowers(luts, 1 << 63);
             // SAFETY: BMI2 was checked and the caller upholds the block bounds.
             unsafe {
                 bmi2::unpack(
@@ -575,9 +520,9 @@ pub(crate) unsafe fn try_unpack_4way_i64(
         unsafe {
             neon::unpack_block_4way_i64_neon(syms, lane_byte_offs, raw_bits, luts, max_ebits, dst);
         }
-        return true;
+        true
     }
-    #[allow(unreachable_code)]
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
     {
         let _ = (syms, lane_byte_offs, raw_bits, luts, max_ebits, dst);
         false
@@ -626,7 +571,7 @@ pub(crate) unsafe fn try_unpack_4way_f64(
                 dst,
             );
         }
-        return true;
+        true
     }
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
@@ -654,7 +599,7 @@ pub(crate) unsafe fn try_unpack_4way_f64(
             }
         }
     }
-    #[allow(unreachable_code)]
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
     {
         let _ = (syms, lane_byte_offs, raw_bits, luts, max_ebits, tz, dst);
         false
