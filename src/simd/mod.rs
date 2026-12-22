@@ -39,38 +39,45 @@ mod neon;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 mod pow2;
 
+/// Whether the CPU has every listed feature: detected at run time with `std`, and otherwise
+/// known only from the compile-time target features.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+macro_rules! cpu_has {
+    ($($feature:tt),+) => {{
+        #[cfg(feature = "std")]
+        {
+            $(std::arch::is_x86_feature_detected!($feature))&&+
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            cfg!(all($(target_feature = $feature),+))
+        }
+    }};
+}
+
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
 fn has_avx512f() -> bool {
-    #[cfg(target_feature = "avx512f")]
-    {
-        true
-    }
-    #[cfg(all(not(target_feature = "avx512f"), feature = "std"))]
-    {
-        std::arch::is_x86_feature_detected!("avx512f")
-    }
-    #[cfg(all(not(target_feature = "avx512f"), not(feature = "std")))]
-    {
-        false
-    }
+    cpu_has!("avx512f")
 }
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
 fn has_avx2() -> bool {
-    #[cfg(target_feature = "avx2")]
-    {
-        true
-    }
-    #[cfg(all(not(target_feature = "avx2"), feature = "std"))]
-    {
-        std::arch::is_x86_feature_detected!("avx2")
-    }
-    #[cfg(all(not(target_feature = "avx2"), not(feature = "std")))]
-    {
-        false
-    }
+    cpu_has!("avx2")
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline]
+fn has_bmi2() -> bool {
+    cpu_has!("bmi2")
+}
+
+/// AVX-512 F, BW, VBMI and VBMI2 with BMI2, for the integer unpackers.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline]
+fn has_avx512_vbmi2() -> bool {
+    cpu_has!("avx512f", "avx512bw", "avx512vbmi", "avx512vbmi2", "bmi2")
 }
 
 /// Expand a zero-width dictionary block through a register permutation.
@@ -97,7 +104,6 @@ pub(crate) unsafe fn try_expand_dictionary(
     }
 }
 
-/// AVX-512 F, BW, VBMI and VBMI2 with BMI2, for the integer unpackers.
 /// Whether an integer vector kernel decodes a block of one ID faster than a shared cursor.
 /// The AVX-512 VBMI2 kernels measured faster; the BMI2 and NEON readers slower.
 #[inline]
@@ -109,29 +115,6 @@ pub(crate) fn vector_takes_repeated() -> bool {
     #[cfg(not(all(target_arch = "x86_64", not(miri))))]
     {
         false
-    }
-}
-
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-#[inline]
-fn has_avx512_vbmi2() -> bool {
-    #[cfg(feature = "std")]
-    {
-        std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-            && std::arch::is_x86_feature_detected!("avx512vbmi")
-            && std::arch::is_x86_feature_detected!("avx512vbmi2")
-            && std::arch::is_x86_feature_detected!("bmi2")
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        cfg!(all(
-            target_feature = "avx512f",
-            target_feature = "avx512bw",
-            target_feature = "avx512vbmi",
-            target_feature = "avx512vbmi2",
-            target_feature = "bmi2"
-        ))
     }
 }
 
@@ -205,19 +188,6 @@ trait Kernel<T> {
     -> Option<usize>;
 }
 
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-#[inline]
-fn has_bmi2() -> bool {
-    #[cfg(feature = "std")]
-    {
-        std::arch::is_x86_feature_detected!("bmi2")
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        cfg!(target_feature = "bmi2")
-    }
-}
-
 /// Packs narrow Pow2 blocks with SIMD, preserving the scalar stream layout.
 ///
 /// # Safety
@@ -237,13 +207,7 @@ pub(crate) unsafe fn try_pack_pow2(
     }
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     if vals.len() >= 8 && has_avx2() {
-        #[cfg(target_feature = "avx512cd")]
-        let has_cd = true;
-        #[cfg(all(not(target_feature = "avx512cd"), feature = "std"))]
-        let has_cd = std::arch::is_x86_feature_detected!("avx512cd");
-        #[cfg(all(not(target_feature = "avx512cd"), not(feature = "std")))]
-        let has_cd = false;
-
+        let has_cd = cpu_has!("avx512cd");
         if has_avx512f() && has_cd {
             // SAFETY: Required CPU features were checked. Caller guarantees lane capacity.
             return Some(unsafe { pow2::pack_avx512(vals, syms, lanes) });
