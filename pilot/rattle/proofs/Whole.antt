@@ -1,0 +1,186 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: Copyright 2026 SpiralDB, Inc. and the Vortex contributors
+
+-- Four finished lanes and the slack, as one byte string, give back every value.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌≤◌
+from Rattle.binned.crate.proofs.Code use bytes_append, pack_reads
+from Rattle.binned.crate.proofs.Round use
+    AllHeld, AllSmall, Holds, block_back, lane_held, of_small, packed, puts_small, quad, quad_small
+from Rattle.binned.specs use Bytes, Fits, Reads, ReadsOf, Widths, block, slack, unpacked
+from Rattle.binned.specs.Lanes use Four, Lane, empty, put, puts
+from Rattle.core.specs.Numbers.Bits use of_little_endian
+from native.List use length, length-append, replicate
+from native.Nat use add-zero
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+-- What `finish` promises of a lane's bytes.
+pub record Finished (xs : List ℕ) (t : Lane) : Type 0 where
+  pub value : of_little_endian xs ≡ t.value
+  pub room : length xs ≡ (t.bits + 7) / 8
+  pub bytes : Bytes xs
+
+abbrev pub start : Four
+start = record { a = empty; b = empty; c = empty; d = empty }
+
+start_small : AllSmall start
+start_small = record { a = omega; b = omega; c = omega; d = omega }
+
+first : (lowers ebits : List ℕ) (s : Four) (ids values : List ℕ)
+    → AllSmall s
+    → Fits lowers ebits ids values
+    → AllSmall (record s { a = puts lowers ebits s.a ids values })
+first lowers ebits s ids values small fits = record {
+  a = puts_small lowers ebits s.a ids values small.a fits;
+  b = small.b;
+  c = small.c;
+  d = small.d;
+}
+
+pub pack_small : (lowers ebits : List ℕ) (s : Four) (ids values : List ℕ)
+    → AllSmall s
+    → Fits lowers ebits ids values
+    → AllSmall (packed lowers ebits s ids values)
+pack_small lowers ebits s [] values small fits = first lowers ebits s [] values small fits
+pack_small lowers ebits s (i ∷ []) values small fits =
+    first lowers ebits s (i ∷ []) values small fits
+pack_small lowers ebits s (i ∷ j ∷ []) values small fits =
+    first lowers ebits s (i ∷ j ∷ []) values small fits
+pack_small lowers ebits s (i ∷ j ∷ k ∷ []) values small fits =
+    first lowers ebits s (i ∷ j ∷ k ∷ []) values small fits
+pack_small lowers ebits s (i ∷ j ∷ k ∷ l ∷ ids) [] small fits = absurd fits
+pack_small lowers ebits s (i ∷ j ∷ k ∷ l ∷ ids) (u ∷ []) small fits = absurd fits.3
+pack_small lowers ebits s (i ∷ j ∷ k ∷ l ∷ ids) (u ∷ v ∷ []) small fits = absurd fits.3.3
+pack_small lowers ebits s (i ∷ j ∷ k ∷ l ∷ ids) (u ∷ v ∷ w ∷ []) small fits = absurd fits.3.3.3
+pack_small lowers ebits s (i ∷ j ∷ k ∷ l ∷ ids) (u ∷ v ∷ w ∷ x ∷ values) small fits =
+    pack_small lowers ebits (quad lowers ebits s i j k l u v w x) ids values
+      (quad_small lowers ebits s i j k l u v w x ids values small fits) fits.3.3.3.3
+
+-- ---- how long
+
+bits_of : Four → ℕ
+bits_of t = t.a.bits + t.b.bits + t.c.bits + t.d.bits
+
+puts_size : (lowers ebits : List ℕ) (s : Lane) (ids values : List ℕ)
+    → Widths ebits
+    → (puts lowers ebits s ids values).bits ≤ s.bits + 64 * length ids
+puts_size lowers ebits s [] values wide = omega
+puts_size lowers ebits s (i ∷ ids) [] wide = omega
+puts_size lowers ebits s (i ∷ ids) (v ∷ values) wide =
+    omega (wide i, puts_size lowers ebits (put lowers ebits s i v) ids values wide)
+
+pub pack_size : (lowers ebits : List ℕ) (s : Four) (ids values : List ℕ)
+    → Widths ebits
+    → let t = packed lowers ebits s ids values in
+      t.a.bits + t.b.bits + t.c.bits + t.d.bits
+        ≤ s.a.bits + s.b.bits + s.c.bits + s.d.bits + 64 * length ids
+pack_size lowers ebits s [] values wide = omega (puts_size lowers ebits s.a [] values wide)
+pack_size lowers ebits s (i ∷ []) values wide =
+    omega (puts_size lowers ebits s.a (i ∷ []) values wide)
+pack_size lowers ebits s (i ∷ j ∷ []) values wide =
+    omega (puts_size lowers ebits s.a (i ∷ j ∷ []) values wide)
+pack_size lowers ebits s (i ∷ j ∷ k ∷ []) values wide =
+    omega (puts_size lowers ebits s.a (i ∷ j ∷ k ∷ []) values wide)
+pack_size lowers ebits s (i ∷ j ∷ k ∷ l ∷ ids) [] wide =
+    omega (puts_size lowers ebits s.a (i ∷ j ∷ k ∷ l ∷ ids) [] wide)
+pack_size lowers ebits s (i ∷ j ∷ k ∷ l ∷ ids) (u ∷ []) wide =
+    omega (puts_size lowers ebits s.a (i ∷ j ∷ k ∷ l ∷ ids) (u ∷ []) wide)
+pack_size lowers ebits s (i ∷ j ∷ k ∷ l ∷ ids) (u ∷ v ∷ []) wide =
+    omega (puts_size lowers ebits s.a (i ∷ j ∷ k ∷ l ∷ ids) (u ∷ v ∷ []) wide)
+pack_size lowers ebits s (i ∷ j ∷ k ∷ l ∷ ids) (u ∷ v ∷ w ∷ []) wide =
+    omega (puts_size lowers ebits s.a (i ∷ j ∷ k ∷ l ∷ ids) (u ∷ v ∷ w ∷ []) wide)
+pack_size lowers ebits s (i ∷ j ∷ k ∷ l ∷ ids) (u ∷ v ∷ w ∷ x ∷ values) wide =
+    omega (wide i, wide j, wide k, wide l,
+      pack_size lowers ebits (quad lowers ebits s i j k l u v w x) ids values wide)
+
+-- ---- joined
+
+abbrev pub joined : (a b c d : List ℕ) → List ℕ
+joined a b c d = a ++ (b ++ (c ++ (d ++ slack)))
+
+pub joined_length : (a b c d : List ℕ)
+    → length (joined a b c d) ≡ length a + length b + length c + length d + 16
+unfolding native.List.replicate
+joined_length a b c d =
+    let zeros : length slack ≡ 16 = refl in
+    omega (length-append a (b ++ (c ++ (d ++ slack))), length-append b (c ++ (d ++ slack)),
+      length-append c (d ++ slack), length-append d slack, zeros)
+
+pub joined_held : (a b c d : List ℕ) (t : Four)
+    → AllSmall t
+    → Finished a t.a
+    → Finished b t.b
+    → Finished c t.c
+    → Finished d t.d
+    → AllHeld (joined a b c d) (8 * 0) (8 * length a) (8 * (length a + length b))
+        (8 * (length a + length b + length c)) t
+joined_held a b c d t small fa fb fc fd =
+    let ab = a ++ b in
+    let abc = ab ++ c in
+    let nab : length ab ≡ length a + length b = length-append a b in
+    let nabc : length abc ≡ length a + length b + length c =
+      length-append ab c ∙ ap (λ n. n + length c) nab in
+    let bab = bytes_append a b fa.bytes fb.bytes in
+    let babc = bytes_append ab c bab fc.bytes in
+    let two : ab ++ (c ++ (d ++ slack)) ≡ joined a b c d = append_assoc a b _ in
+    let three : abc ++ (d ++ slack) ≡ joined a b c d = append_assoc ab c _ ∙ two in
+    record {
+      a = lane_held [] a (b ++ (c ++ (d ++ slack))) t.a omega fa.value (omega fa.room) small.a;
+      b = lane_held a b (c ++ (d ++ slack)) t.b (of_small a fa.bytes) fb.value (omega fb.room) small.b;
+      c = subst (λ n. Holds (joined a b c d) (8 * n) t.c) nab
+        (subst (λ r. Holds r (8 * length ab) t.c) two
+          (lane_held ab c (d ++ slack) t.c (of_small ab bab) fc.value (omega fc.room) small.c));
+      d = subst (λ n. Holds (joined a b c d) (8 * n) t.d) nabc
+        (subst (λ r. Holds r (8 * length abc) t.d) three
+          (lane_held abc d slack t.d (of_small abc babc) fd.value (omega fd.room) small.d));
+    }
+
+-- ---- what `pack` promises
+
+pub record Packed (lowers ebits a b c d ids values : List ℕ) : Type 0 where
+  pub size : length (joined a b c d) ≤ 8 * length ids + 20
+  pub inside :
+      ReadsOf ebits (joined a b c d) 0 (length a) (length a + length b)
+        (length a + length b + length c) ids
+  pub back :
+      unpacked lowers ebits (joined a b c d) 0 (length a) (length a + length b)
+        (length a + length b + length c) ids
+      ≡ values
+
+pub all_packed : (lowers ebits a b c d ids values : List ℕ)
+    → Widths ebits
+    → Fits lowers ebits ids values
+    → let t = packed lowers ebits start ids values in
+      Finished a t.a
+    → Finished b t.b
+    → Finished c t.c
+    → Finished d t.d
+    → Packed lowers ebits a b c d ids values
+all_packed lowers ebits a b c d ids values wide fits fa fb fc fd =
+    let t = packed lowers ebits start ids values in
+    let held =
+      joined_held a b c d t (pack_small lowers ebits start ids values start_small fits) fa fb fc fd in
+    let long = joined_length a b c d in
+    let raw = joined a b c d in
+    let nb = length a in
+    let nc = length a + length b in
+    let nd = length a + length b + length c in
+    record {
+      size = omega (long, fa.room, fb.room, fc.room, fd.room, pack_size lowers ebits start ids values wide);
+      inside = at_zero (λ i j k l. Reads ebits (8 * (length raw - 16)) i j k l ids) nb nc nd (
+          pack_reads lowers ebits (8 * (length raw - 16)) (8 * 0) (8 * nb) (8 * nc) (8 * nd) start ids
+            values fits (omega (long, fa.room)) (omega (long, fb.room)) (omega (long, fc.room))
+            (omega (long, fd.room)));
+      back = at_zero (λ i j k l. block lowers ebits raw i j k l ids ≡ values) nb nc nd (
+          block_back lowers ebits raw (8 * 0) (8 * nb) (8 * nc) (8 * nd) start ids values start_small
+            fits held);
+    }
+  where
+    at_zero : (P : ℕ → ℕ → ℕ → ℕ → Type 0) (j k l : ℕ)
+        → P (8 * 0 + 0) (8 * j + 0) (8 * k + 0) (8 * l + 0)
+        → P (8 * 0) (8 * j) (8 * k) (8 * l)
+    at_zero P j k l held =
+        subst (λ m. P (8 * 0) (8 * j) (8 * k) m) (add-zero (8 * l))
+          (subst (λ m. P (8 * 0) (8 * j) m (8 * l + 0)) (add-zero (8 * k))
+            (subst (λ m. P (8 * 0) m (8 * k + 0) (8 * l + 0)) (add-zero (8 * j)) held))

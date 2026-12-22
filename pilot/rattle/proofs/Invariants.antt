@@ -1,0 +1,72 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: Copyright 2026 SpiralDB, Inc. and the Vortex contributors
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.binned.crate.given {𝓁} use impl-Writer-push-given, pack-given, unpack-given
+from Rattle.binned.specs use Bytes, Reads, Ready, block, lane_at, lane_of
+from Rattle.binned.specs.Lanes use empty, push
+use Rattle.binned.specs.Lanes as Lanes
+from native.List use drop, length
+from std.List use ◌++◌
+from std.Path use ◌≡◌
+
+abbrev pub impl-Writer-push : impl-Writer-push-given
+impl-Writer-push = record {
+  bytes = λ now.
+      Bytes now.self.old.bytes
+      × (now.pending < 2 ^ now.count)
+      × (now.count ≤ 71)
+      × (lane_at now.self.old.bytes now.pending now.count
+        ≡ push (lane_of now.args.self.old) now.args.extra now.args.width);
+  bytes-measure = λ now. now.count;
+}
+
+-- What is left to pack, from the lanes so far, gives the same lanes as the whole block from empty ones.
+abbrev pub pack : pack-given
+pack = record {
+  quads = λ now.
+      Ready now.a
+      × Ready now.b
+      × Ready now.c
+      × Ready now.d
+      × (now.i ≤ length now.ids.now)
+      × (Lanes.pack now.lowers.now now.ebits.now (lane_of now.a) (lane_of now.b) (lane_of now.c)
+          (lane_of now.d) (drop now.i now.ids.now) (drop now.i now.values.now)
+        ≡ Lanes.pack now.lowers.now now.ebits.now empty empty empty empty now.ids.now now.values.now);
+  quads-measure = λ now. length now.ids - now.i;
+  tail = λ now.
+      Ready now.a
+      × Ready now.b
+      × Ready now.c
+      × Ready now.d
+      × (now.i ≤ length now.ids.now)
+      × (length now.ids.now < now.i + 4)
+      × (Lanes.pack now.lowers.now now.ebits.now (lane_of now.a) (lane_of now.b) (lane_of now.c)
+          (lane_of now.d) (drop now.i now.ids.now) (drop now.i now.values.now)
+        ≡ Lanes.pack now.lowers.now now.ebits.now empty empty empty empty now.ids.now now.values.now);
+  tail-measure = λ now. length now.ids - now.i;
+}
+
+-- The rows so far, and then those that are left, are the block.
+abbrev pub unpack : unpack-given
+unpack = record {
+  quads = λ now.
+      (now.i ≤ length now.ids.now)
+      × Reads now.ebits.now (8 * (length now.raw.now - 16)) now.a now.b now.c now.d (drop now.i now.ids.now)
+      × (now.out ++ block now.lowers.now now.ebits.now now.raw.now now.a now.b now.c now.d
+            (drop now.i now.ids.now)
+        ≡ block now.lowers.now now.ebits.now now.raw.now (8 * now.offsets.0) (8 * now.offsets.1)
+            (8 * now.offsets.2) (8 * now.offsets.3) now.ids.now);
+  quads-measure = λ now. length now.ids - now.i;
+  tail = λ now.
+      (now.i ≤ length now.ids.now)
+      × (length now.ids.now < now.i + 4)
+      × Reads now.ebits.now (8 * (length now.raw.now - 16)) now.a now.b now.c now.d (drop now.i now.ids.now)
+      × (now.out ++ block now.lowers.now now.ebits.now now.raw.now now.a now.b now.c now.d
+            (drop now.i now.ids.now)
+        ≡ block now.lowers.now now.ebits.now now.raw.now (8 * now.offsets.0) (8 * now.offsets.1)
+            (8 * now.offsets.2) (8 * now.offsets.3) now.ids.now);
+  tail-measure = λ now. length now.ids - now.i;
+}

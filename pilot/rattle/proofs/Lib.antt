@@ -1,0 +1,14 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: Copyright 2026 SpiralDB, Inc. and the Vortex contributors
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs {𝓁} ⦃this_target : ThisTarget⦄ where
+pub mod Round
+pub mod Code
+pub mod Whole
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists, with_powers
+from native.List use elements, lengths
+from std.List use append-nil, append_assoc
+
+pub ruleset default_tactic =
+    (auto, with_elements, with_lists, with_powers, elements, lengths, append-nil, append_assoc)

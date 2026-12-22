@@ -1,0 +1,363 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: Copyright 2026 SpiralDB, Inc. and the Vortex contributors
+
+-- What each step of the code does to the lanes. This file is mathematics too.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.binned.crate.proofs.Round use of_append, of_small, quad
+from Rattle.binned.specs use Bytes, Fits, Reads, ReadsLane, block, field, in_lane, lane_at, row
+from Rattle.binned.specs.Lanes use Four, Lane, pack, push, put, puts
+from Rattle.core.specs.Numbers.Bits use of_little_endian
+from Rattle.lemmas.specs.Base use digits_div, digits_mod, field_of, mod-mod-pow, shr-shr
+from native.List use
+    drop, drop-drop, drop-eq-get_or-cons, drop_of_length-le, get_or, get_or-append,
+    get_or-append_right, get_or-drop, get_or-eq_default, get_or-take, length, length-append,
+    length-drop, length-take_of_le, take, take-append-drop
+from native.Nat use add_assoc, add_comm, div-add-mod', mod-eq_of_lt, mod-lt, mul_assoc, mul_comm, pow-add
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Writer.push
+
+pub bytes_more : (xs : List ℕ) (x : ℕ) → Bytes xs → x < 256 → Bytes (xs ++ (x ∷ []))
+bytes_more [] x each low zero = low
+bytes_more [] x each low (suc i) = omega
+bytes_more (y ∷ xs) x each low zero = each 0
+bytes_more (y ∷ xs) x each low (suc i) = bytes_more xs x (λ j. each (suc j)) low i
+
+-- A whole byte moves from the waiting bits to the others.
+pub moved_value : (xs : List ℕ) (p : ℕ)
+    → of_little_endian (xs ++ (p % 256 ∷ [])) + p / 256 * 2 ^ (8 * length (xs ++ (p % 256 ∷ [])))
+      ≡ of_little_endian xs + p * 2 ^ (8 * length xs)
+moved_value xs p =
+    let bigger : 2 ^ (8 * length (xs ++ (p % 256 ∷ []))) ≡ 256 * 2 ^ (8 * length xs) =
+      ap (λ k. 2 ^ k) (omega (length-append xs (p % 256 ∷ []))) ∙ pow-add 2 8 (8 * length xs) in
+    ap₂ (λ v q. v + p / 256 * q) (of_append xs (p % 256 ∷ [])) bigger
+    ∙ regroup (of_little_endian xs) (2 ^ (8 * length xs)) (p / 256) (p % 256)
+    ∙ ap (λ v. of_little_endian xs + v * 2 ^ (8 * length xs)) (div-add-mod' p 256)
+  where
+    regroup : (n q h l : ℕ) → n + q * (l + 256 * 0) + h * (256 * q) ≡ n + (h * 256 + l) * q
+    regroup n q h l = grind
+
+pub moved : (xs : List ℕ) (p c : ℕ) → 8 ≤ c
+    → lane_at (xs ++ (p % 256 ∷ [])) (p / 256) (c - 8) ≡ lane_at xs p c
+moved xs p c whole =
+    ap₂ (λ v b. record { value = v; bits = b }) (moved_value xs p)
+      (omega (length-append xs (p % 256 ∷ [])))
+
+pub fewer : (p c : ℕ) → 8 ≤ c → p < 2 ^ c → p / 256 < 2 ^ (c - 8)
+fewer p c whole low =
+    let split : 2 ^ c ≡ 256 * 2 ^ (c - 8) = ap (λ k. 2 ^ k) omega ∙ pow-add 2 8 (c - 8) in
+    omega (split, low)
+
+-- The bits that `push` puts above those that wait.
+pub added : (xs : List ℕ) (p c x w : ℕ)
+    → lane_at xs (p + x * 2 ^ c) (c + w) ≡ push (lane_at xs p c) x w
+added xs p c x w =
+    ap₂ (λ v b. record { value = v; bits = b })
+      (regroup (of_little_endian xs) p x (2 ^ c) (2 ^ (8 * length xs))
+        ∙ ap (λ q. of_little_endian xs + p * 2 ^ (8 * length xs) + x * q)
+            (sym (pow-add 2 (8 * length xs) c)))
+      omega
+  where
+    regroup : (n p x r q : ℕ) → n + (p + x * r) * q ≡ n + p * q + x * (q * r)
+    regroup n p x r q = grind
+
+-- ---- Writer.finish
+
+pub closed : (xs : List ℕ) (p : ℕ)
+    → of_little_endian (xs ++ (p ∷ [])) ≡ of_little_endian xs + p * 2 ^ (8 * length xs)
+closed xs p = of_append xs (p ∷ []) ∙ ap (λ v. of_little_endian xs + v) (turn (2 ^ (8 * length xs)) p)
+  where
+    turn : (q p : ℕ) → q * (p + 256 * 0) ≡ p * q
+    turn q p = grind
+
+-- ---- read
+
+pub bytes_take : (n : ℕ) (xs : List ℕ) → Bytes xs → Bytes (take n xs)
+bytes_take zero xs each i = omega
+bytes_take (suc n) [] each i = omega
+bytes_take (suc n) (x ∷ xs) each zero = each 0
+bytes_take (suc n) (x ∷ xs) each (suc i) = bytes_take n xs (λ j. each (suc j)) i
+
+pub bytes_drop : (n : ℕ) (xs : List ℕ) → Bytes xs → Bytes (drop n xs)
+bytes_drop n xs each i = rw (get_or-drop n xs i 0) (each (n + i))
+
+front : (n : ℕ) (xs : List ℕ) → Bytes xs → n ≤ length xs → of_little_endian (take n xs) < 2 ^ (8 * n)
+front n xs each within =
+    let small = of_small (take n xs) (bytes_take n xs each) in
+    rw (length-take_of_le n xs within) at small
+
+parts : (n : ℕ) (xs : List ℕ) → Bytes xs → n ≤ length xs
+    → of_little_endian xs ≡ of_little_endian (drop n xs) * 2 ^ (8 * n) + of_little_endian (take n xs)
+parts n xs each within =
+    ap of_little_endian (sym (take-append-drop n xs))
+    ∙ of_append (take n xs) (drop n xs)
+    ∙ ap (λ k. of_little_endian (take n xs) + 2 ^ (8 * k) * of_little_endian (drop n xs))
+        (length-take_of_le n xs within)
+    ∙ add_comm _ _
+    ∙ ap (λ v. v + of_little_endian (take n xs)) (mul_comm (2 ^ (8 * n)) _)
+
+-- The first n bytes are the low 8 * n bits, and the others are the bits above.
+pub low_bytes : (n : ℕ) (xs : List ℕ) → Bytes xs → n ≤ length xs
+    → of_little_endian (take n xs) ≡ of_little_endian xs % 2 ^ (8 * n)
+low_bytes n xs each within =
+    sym (ap (λ v. v % 2 ^ (8 * n)) (parts n xs each within)
+      ∙ digits_mod (of_little_endian (drop n xs)) (front n xs each within))
+
+pub high_bytes : (n : ℕ) (xs : List ℕ) → Bytes xs → n ≤ length xs
+    → of_little_endian (drop n xs) ≡ of_little_endian xs / 2 ^ (8 * n)
+high_bytes n xs each within =
+    sym (ap (λ v. v / 2 ^ (8 * n)) (parts n xs each within)
+      ∙ digits_div (of_little_endian (drop n xs)) (front n xs each within))
+
+-- A load of n bytes from byte at / 8 has every bit of the field.
+pub loaded : (raw : List ℕ) (n at w : ℕ)
+    → Bytes raw
+    → at / 8 + n ≤ length raw
+    → at % 8 + w ≤ 8 * n
+    → of_little_endian (take n (drop (at / 8) raw)) / 2 ^ (at % 8) % 2 ^ w ≡ field raw at w
+loaded raw n at w each within room =
+    let from = at / 8 in
+    let shift = at % 8 in
+    let whole = of_little_endian raw in
+    let high = whole / 2 ^ (8 * from) in
+    let word : of_little_endian (take n (drop from raw)) ≡ high % 2 ^ (8 * n) =
+      low_bytes n (drop from raw) (bytes_drop from raw each) (omega (length-drop from raw))
+      ∙ ap (λ v. v % 2 ^ (8 * n)) (high_bytes from raw each omega) in
+    ap (λ v. v / 2 ^ shift % 2 ^ w) word
+    ∙ sym (field_of _ w shift)
+    ∙ ap (λ v. v / 2 ^ shift) (mod-mod-pow high (w + shift) (8 * n) omega)
+    ∙ field_of high w shift
+    ∙ ap (λ v. v % 2 ^ w) (shr-shr whole (8 * from) shift ∙ ap (λ k. whole / 2 ^ k) omega)
+
+-- ---- Vec::extend_from_slice, and the four lanes in one byte string
+
+pub bytes_append : (xs ys : List ℕ) → Bytes xs → Bytes ys → Bytes (xs ++ ys)
+bytes_append [] ys low high i = high i
+bytes_append (x ∷ xs) ys low high zero = low 0
+bytes_append (x ∷ xs) ys low high (suc i) = bytes_append xs ys (λ j. low (suc j)) high i
+
+-- ---- one round of the loops
+
+-- The lists from row i on.
+rows : (xs : List ℕ) (i : ℕ) → i < length xs → drop i xs ≡ get_or xs i 0 ∷ drop (i + 1) xs
+rows xs i within = drop-eq-get_or-cons xs i 0 within ∙ ap (λ k. get_or xs i 0 ∷ drop k xs) {x = suc i} omega
+
+rows4 : (xs : List ℕ) (i : ℕ) → i + 4 ≤ length xs
+    → drop i xs
+      ≡ get_or xs i 0 ∷ get_or xs (i + 1) 0 ∷ get_or xs (i + 2) 0 ∷ get_or xs (i + 3) 0 ∷ drop (i + 4) xs
+rows4 xs i within =
+    rows xs i omega
+    ∙ ap (λ r. get_or xs i 0 ∷ r) (next (i + 1) (i + 2) omega omega)
+    ∙ ap (λ r. get_or xs i 0 ∷ get_or xs (i + 1) 0 ∷ r) (next (i + 2) (i + 3) omega omega)
+    ∙ ap (λ r. get_or xs i 0 ∷ get_or xs (i + 1) 0 ∷ get_or xs (i + 2) 0 ∷ r)
+        (next (i + 3) (i + 4) omega omega)
+  where
+    next : (j k : ℕ) → j + 1 ≡ k → j < length xs → drop j xs ≡ get_or xs j 0 ∷ drop k xs
+    next j k step low = rows xs j low ∙ ap (λ m. get_or xs j 0 ∷ drop m xs) step
+
+-- Fits says that there are as many IDs as values.
+pub fits_length : (lowers ebits ids values : List ℕ) → Fits lowers ebits ids values → length ids ≡ length values
+fits_length lowers ebits [] [] fits = refl
+fits_length lowers ebits [] (_ ∷ _) fits = absurd fits
+fits_length lowers ebits (_ ∷ _) [] fits = absurd fits
+fits_length lowers ebits (i ∷ ids) (v ∷ values) fits = ap suc (fits_length lowers ebits ids values fits.3)
+
+pub fits_at : (lowers ebits ids values : List ℕ) (i : ℕ)
+    → Fits lowers ebits ids values
+    → i < length ids
+    → let id = get_or ids i 0 in
+      let v = get_or values i 0 in
+      (get_or lowers id 0 ≤ v) × (v < get_or lowers id 0 + 2 ^ get_or ebits id 0) × (v < 2 ^ 64)
+fits_at lowers ebits [] values i fits within = omega
+fits_at lowers ebits (_ ∷ _) [] i fits within = absurd fits
+fits_at lowers ebits (j ∷ ids) (v ∷ values) zero fits within = (fits.0, fits.1, fits.2)
+fits_at lowers ebits (j ∷ ids) (v ∷ values) (suc i) fits within =
+    fits_at lowers ebits ids values i fits.3 omega
+
+pub pack_four : (lowers ebits ids values : List ℕ) (a b c d : Lane) (i : ℕ)
+    → length ids ≡ length values
+    → i + 4 ≤ length ids
+    → pack lowers ebits a b c d (drop i ids) (drop i values)
+      ≡ pack lowers ebits
+          (put lowers ebits a (get_or ids i 0) (get_or values i 0))
+          (put lowers ebits b (get_or ids (i + 1) 0) (get_or values (i + 1) 0))
+          (put lowers ebits c (get_or ids (i + 2) 0) (get_or values (i + 2) 0))
+          (put lowers ebits d (get_or ids (i + 3) 0) (get_or values (i + 3) 0))
+          (drop (i + 4) ids) (drop (i + 4) values)
+pack_four lowers ebits ids values a b c d i same within =
+    ap₂ (pack lowers ebits a b c d) (rows4 ids i within) (rows4 values i omega)
+
+few_not : (n : ℕ) → suc (suc (suc n)) < 3 → ⊥
+few_not n few = omega
+
+one_more : (lowers ebits : List ℕ) (a b c d : Lane) (i v : ℕ) (ids values : List ℕ)
+    → length ids < 3
+    → pack lowers ebits a b c d (i ∷ ids) (v ∷ values)
+      ≡ pack lowers ebits (put lowers ebits a i v) b c d ids values
+one_more lowers ebits a b c d i v [] values few = refl
+one_more lowers ebits a b c d i v (j ∷ []) values few = refl
+one_more lowers ebits a b c d i v (j ∷ k ∷ []) values few = refl
+one_more lowers ebits a b c d i v (j ∷ k ∷ l ∷ ids) values few = absurd (few_not (length ids) few)
+
+pub pack_one : (lowers ebits ids values : List ℕ) (a b c d : Lane) (i : ℕ)
+    → length ids ≡ length values
+    → i < length ids
+    → length ids < i + 4
+    → pack lowers ebits a b c d (drop i ids) (drop i values)
+      ≡ pack lowers ebits (put lowers ebits a (get_or ids i 0) (get_or values i 0)) b c d
+          (drop (i + 1) ids) (drop (i + 1) values)
+pack_one lowers ebits ids values a b c d i same within few =
+    ap₂ (pack lowers ebits a b c d) (rows ids i within) (rows values i omega)
+    ∙ one_more lowers ebits a b c d _ _ (drop (i + 1) ids) (drop (i + 1) values)
+        (omega (length-drop (i + 1) ids))
+
+pub pack_done : (lowers ebits ids values : List ℕ) (a b c d : Lane) (i : ℕ)
+    → length ids ≤ i
+    → pack lowers ebits a b c d (drop i ids) (drop i values) ≡ record { a = a; b = b; c = c; d = d }
+pack_done lowers ebits ids values a b c d i past =
+    ap (λ r. pack lowers ebits a b c d r (drop i values)) (drop_of_length-le ids past)
+
+pub block_four : (lowers ebits raw ids : List ℕ) (a b c d i : ℕ)
+    → i + 4 ≤ length ids
+    → block lowers ebits raw a b c d (drop i ids)
+      ≡ row lowers ebits raw (get_or ids i 0) a
+        ∷ row lowers ebits raw (get_or ids (i + 1) 0) b
+        ∷ row lowers ebits raw (get_or ids (i + 2) 0) c
+        ∷ row lowers ebits raw (get_or ids (i + 3) 0) d
+        ∷ block lowers ebits raw
+            (a + get_or ebits (get_or ids i 0) 0) (b + get_or ebits (get_or ids (i + 1) 0) 0)
+            (c + get_or ebits (get_or ids (i + 2) 0) 0) (d + get_or ebits (get_or ids (i + 3) 0) 0)
+            (drop (i + 4) ids)
+block_four lowers ebits raw ids a b c d i within =
+    ap (block lowers ebits raw a b c d) (rows4 ids i within)
+
+one_row_more : (lowers ebits raw : List ℕ) (a b c d i : ℕ) (ids : List ℕ)
+    → length ids < 3
+    → block lowers ebits raw a b c d (i ∷ ids)
+      ≡ row lowers ebits raw i a ∷ block lowers ebits raw (a + get_or ebits i 0) b c d ids
+one_row_more lowers ebits raw a b c d i [] few = refl
+one_row_more lowers ebits raw a b c d i (j ∷ []) few = refl
+one_row_more lowers ebits raw a b c d i (j ∷ k ∷ []) few = refl
+one_row_more lowers ebits raw a b c d i (j ∷ k ∷ l ∷ ids) few = absurd (few_not (length ids) few)
+
+pub block_one : (lowers ebits raw ids : List ℕ) (a b c d i : ℕ)
+    → i < length ids
+    → length ids < i + 4
+    → block lowers ebits raw a b c d (drop i ids)
+      ≡ row lowers ebits raw (get_or ids i 0) a
+        ∷ block lowers ebits raw (a + get_or ebits (get_or ids i 0) 0) b c d (drop (i + 1) ids)
+block_one lowers ebits raw ids a b c d i within few =
+    ap (block lowers ebits raw a b c d) (rows ids i within)
+    ∙ one_row_more lowers ebits raw a b c d _ (drop (i + 1) ids) (omega (length-drop (i + 1) ids))
+
+pub block_done : (lowers ebits raw ids : List ℕ) (a b c d i : ℕ)
+    → length ids ≤ i
+    → block lowers ebits raw a b c d (drop i ids) ≡ []
+block_done lowers ebits raw ids a b c d i past =
+    ap (block lowers ebits raw a b c d) (drop_of_length-le ids past)
+
+pub reads_four : (ebits ids : List ℕ) (end a b c d i : ℕ)
+    → i + 4 ≤ length ids
+    → Reads ebits end a b c d (drop i ids)
+    → let w = λ (k : ℕ). get_or ebits (get_or ids k 0) 0 in
+      (a + w i ≤ end)
+      × (b + w (i + 1) ≤ end)
+      × (c + w (i + 2) ≤ end)
+      × (d + w (i + 3) ≤ end)
+      × Reads ebits end (a + w i) (b + w (i + 1)) (c + w (i + 2)) (d + w (i + 3)) (drop (i + 4) ids)
+reads_four ebits ids end a b c d i within reads =
+    subst (Reads ebits end a b c d) (rows4 ids i within) reads
+
+one_read : (ebits : List ℕ) (end a b c d i : ℕ) (ids : List ℕ)
+    → length ids < 3
+    → Reads ebits end a b c d (i ∷ ids)
+    → (a + get_or ebits i 0 ≤ end) × Reads ebits end (a + get_or ebits i 0) b c d ids
+one_read ebits end a b c d i [] few reads = reads
+one_read ebits end a b c d i (j ∷ []) few reads = reads
+one_read ebits end a b c d i (j ∷ k ∷ []) few reads = reads
+one_read ebits end a b c d i (j ∷ k ∷ l ∷ ids) few reads = absurd (few_not (length ids) few)
+
+pub reads_one : (ebits ids : List ℕ) (end a b c d i : ℕ)
+    → i < length ids
+    → length ids < i + 4
+    → Reads ebits end a b c d (drop i ids)
+    → let w = get_or ebits (get_or ids i 0) 0 in
+      (a + w ≤ end) × Reads ebits end (a + w) b c d (drop (i + 1) ids)
+reads_one ebits ids end a b c d i within few reads =
+    one_read ebits end a b c d _ (drop (i + 1) ids) (omega (length-drop (i + 1) ids))
+      (subst (Reads ebits end a b c d) (rows ids i within) reads)
+
+-- ---- what the packer wrote can be read
+
+pub puts_grow : (lowers ebits : List ℕ) (s : Lane) (ids values : List ℕ) → s.bits ≤ (puts lowers ebits s ids values).bits
+puts_grow lowers ebits s [] values = omega
+puts_grow lowers ebits s (i ∷ ids) [] = omega
+puts_grow lowers ebits s (i ∷ ids) (v ∷ values) =
+    omega (puts_grow lowers ebits (put lowers ebits s i v) ids values)
+
+lane_reads : (lowers ebits : List ℕ) (end at : ℕ) (s : Lane) (ids values : List ℕ)
+    → Fits lowers ebits ids values
+    → at + (puts lowers ebits s ids values).bits ≤ end
+    → ReadsLane ebits end (at + s.bits) ids
+lane_reads lowers ebits end at s [] values fits room = tt
+lane_reads lowers ebits end at s (i ∷ ids) [] fits room = absurd fits
+lane_reads lowers ebits end at s (i ∷ ids) (v ∷ values) fits room =
+    let next = put lowers ebits s i v in
+    ( omega (puts_grow lowers ebits next ids values, room)
+    , subst (λ k. ReadsLane ebits end k ids) (sym (add_assoc at s.bits (get_or ebits i 0)))
+        (lane_reads lowers ebits end at next ids values fits.3 room) )
+
+pack_grow : (lowers ebits : List ℕ) (s : Four) (ids values : List ℕ)
+    → let t = pack lowers ebits s.a s.b s.c s.d ids values in
+      (s.a.bits ≤ t.a.bits) × (s.b.bits ≤ t.b.bits) × (s.c.bits ≤ t.c.bits) × (s.d.bits ≤ t.d.bits)
+pack_grow lowers ebits s [] values = (puts_grow lowers ebits s.a [] values, omega, omega, omega)
+pack_grow lowers ebits s (i ∷ []) values =
+    (puts_grow lowers ebits s.a (i ∷ []) values, omega, omega, omega)
+pack_grow lowers ebits s (i ∷ j ∷ []) values =
+    (puts_grow lowers ebits s.a (i ∷ j ∷ []) values, omega, omega, omega)
+pack_grow lowers ebits s (i ∷ j ∷ k ∷ []) values =
+    (puts_grow lowers ebits s.a (i ∷ j ∷ k ∷ []) values, omega, omega, omega)
+pack_grow lowers ebits s (i ∷ j ∷ k ∷ l ∷ ids) [] = (puts_grow lowers ebits s.a (i ∷ j ∷ k ∷ l ∷ ids) [], omega, omega, omega)
+pack_grow lowers ebits s (i ∷ j ∷ k ∷ l ∷ ids) (u ∷ []) = (puts_grow lowers ebits s.a (i ∷ j ∷ k ∷ l ∷ ids) (u ∷ []), omega, omega, omega)
+pack_grow lowers ebits s (i ∷ j ∷ k ∷ l ∷ ids) (u ∷ v ∷ []) = (puts_grow lowers ebits s.a (i ∷ j ∷ k ∷ l ∷ ids) (u ∷ v ∷ []), omega, omega, omega)
+pack_grow lowers ebits s (i ∷ j ∷ k ∷ l ∷ ids) (u ∷ v ∷ w ∷ []) = (puts_grow lowers ebits s.a (i ∷ j ∷ k ∷ l ∷ ids) (u ∷ v ∷ w ∷ []), omega, omega, omega)
+pack_grow lowers ebits s (i ∷ j ∷ k ∷ l ∷ ids) (u ∷ v ∷ w ∷ x ∷ values) =
+    omega (pack_grow lowers ebits (quad lowers ebits s i j k l u v w x) ids values)
+
+pub pack_reads : (lowers ebits : List ℕ) (end a b c d : ℕ) (s : Four) (ids values : List ℕ)
+    → Fits lowers ebits ids values
+    → let t = pack lowers ebits s.a s.b s.c s.d ids values in
+      a + t.a.bits ≤ end
+    → b + t.b.bits ≤ end
+    → c + t.c.bits ≤ end
+    → d + t.d.bits ≤ end
+    → Reads ebits end (a + s.a.bits) (b + s.b.bits) (c + s.c.bits) (d + s.d.bits) ids
+pack_reads lowers ebits end a b c d s [] values fits p q r t = tt
+pack_reads lowers ebits end a b c d s (i ∷ []) values fits p q r t =
+    lane_reads lowers ebits end a s.a (i ∷ []) values fits p
+pack_reads lowers ebits end a b c d s (i ∷ j ∷ []) values fits p q r t =
+    lane_reads lowers ebits end a s.a (i ∷ j ∷ []) values fits p
+pack_reads lowers ebits end a b c d s (i ∷ j ∷ k ∷ []) values fits p q r t =
+    lane_reads lowers ebits end a s.a (i ∷ j ∷ k ∷ []) values fits p
+pack_reads lowers ebits end a b c d s (i ∷ j ∷ k ∷ l ∷ ids) [] fits p q r t = absurd fits
+pack_reads lowers ebits end a b c d s (i ∷ j ∷ k ∷ l ∷ ids) (u ∷ []) fits p q r t = absurd fits.3
+pack_reads lowers ebits end a b c d s (i ∷ j ∷ k ∷ l ∷ ids) (u ∷ v ∷ []) fits p q r t =
+    absurd fits.3.3
+pack_reads lowers ebits end a b c d s (i ∷ j ∷ k ∷ l ∷ ids) (u ∷ v ∷ w ∷ []) fits p q r t =
+    absurd fits.3.3.3
+pack_reads lowers ebits end a b c d s (i ∷ j ∷ k ∷ l ∷ ids) (u ∷ v ∷ w ∷ x ∷ values) fits p q r t =
+    let next = quad lowers ebits s i j k l u v w x in
+    let grown = pack_grow lowers ebits next ids values in
+    ( omega (grown.0, p)
+    , omega (grown.1, q)
+    , omega (grown.2, r)
+    , omega (grown.3, t)
+    , moved _ _ _ _ _ _ _ _ (add_assoc a s.a.bits _) (add_assoc b s.b.bits _)
+        (add_assoc c s.c.bits _) (add_assoc d s.d.bits _)
+        (pack_reads lowers ebits end a b c d next ids values fits.3.3.3.3 p q r t) )
+  where
+    moved : (e f g h e' f' g' h' : ℕ) → e ≡ e' → f ≡ f' → g ≡ g' → h ≡ h'
+        → Reads ebits end e' f' g' h' ids → Reads ebits end e f g h ids
+    moved e f g h e' f' g' h' one two three four reads = rw (one, two, three, four) reads

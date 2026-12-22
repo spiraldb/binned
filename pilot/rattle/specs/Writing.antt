@@ -1,0 +1,27 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: Copyright 2026 SpiralDB, Inc. and the Vortex contributors
+
+-- What a `Writer` stands for.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.binned.specs.Lanes use Lane
+from Rattle.binned.types use Writer
+from Rattle.core.specs.Numbers.Bits use of_little_endian
+from native.List use get_or, length
+from std.List use List
+
+-- Whole bytes, and then `count` bits that wait.
+abbrev pub lane_at : (bytes : List ℕ) (pending count : ℕ) → Lane
+lane_at bytes pending count = record {
+  value = of_little_endian bytes + pending * 2 ^ (8 * length bytes);
+  bits = 8 * length bytes + count;
+}
+
+abbrev pub Bytes : List ℕ → Type 0
+Bytes xs = (i : ℕ) → get_or xs i 0 < 256
+
+abbrev pub lane_of : Writer → Lane
+lane_of w = lane_at w.bytes w.pending w.count
+
+abbrev pub Ready : Writer → Type 0
+Ready w = Bytes w.bytes × (w.pending < 2 ^ w.count) × (w.count < 8)

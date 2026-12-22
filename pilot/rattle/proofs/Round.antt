@@ -180,7 +180,7 @@ quad lowers ebits s i j k l u v w x = record {
   d = put lowers ebits s.d l x;
 }
 
-quad_small : (lowers ebits : List ℕ) (s : Four) (i j k l u v w x : ℕ) (ids values : List ℕ)
+pub quad_small : (lowers ebits : List ℕ) (s : Four) (i j k l u v w x : ℕ) (ids values : List ℕ)
     → AllSmall s
     → Fits lowers ebits (i ∷ j ∷ k ∷ l ∷ ids) (u ∷ v ∷ w ∷ x ∷ values)
     → AllSmall (quad lowers ebits s i j k l u v w x)

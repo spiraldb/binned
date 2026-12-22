@@ -4,6 +4,8 @@
 -- The reader of one block of format v1, as FORMAT.md describes it. Every contract refers to it.
 
 pub mod Lanes
+pub mod Writing
+pub from Writing use Bytes, Ready, lane_at, lane_of
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.core.specs.Numbers.Bits use of_little_endian
 from native.List use get_or, length, replicate

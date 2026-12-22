@@ -47,6 +47,7 @@ impl Writer {
         requires { specs.Ready self }
         ensures value { specs.number result ≡ (specs.lane_of self).value }
         ensures room { length result ≡ ((specs.lane_of self).bits + 7) / 8 }
+        ensures bytes { specs.Bytes result }
     {
         let Writer { mut bytes, pending, count } = self;
         if count > 0 {
@@ -98,6 +99,7 @@ pub fn pack(lowers: &[u64; 256], ebits: &[u8; 256], ids: &[u8], values: &[u64]) 
     requires wide { specs.Widths ebits.now }
     requires fits { specs.Fits lowers.now ebits.now ids.now values.now }
     ensures slack { 16 ≤ length result.raw }
+    ensures size { length result.raw ≤ 8 * length ids.now + 20 }
     ensures inside { specs.ReadsOf ebits.now result.raw 0 result.b result.c result.d ids.now }
     ensures back { specs.unpacked lowers.now ebits.now result.raw 0 result.b result.c result.d ids.now ≡ values.now }
 {
@@ -153,6 +155,9 @@ pub fn unpack(
     requires wide { specs.Widths ebits.now }
     requires slack { 16 ≤ length raw.now }
     requires positions { 8 * length raw.now < 2 ^ 64 }
+    requires starts {
+        (8 * offsets.0 < 2 ^ 64) × (8 * offsets.1 < 2 ^ 64) × (8 * offsets.2 < 2 ^ 64) × (8 * offsets.3 < 2 ^ 64)
+    }
     requires inside { specs.ReadsOf ebits.now raw.now offsets.0 offsets.1 offsets.2 offsets.3 ids.now }
     ensures { result ≡ specs.unpacked lowers.now ebits.now raw.now offsets.0 offsets.1 offsets.2 offsets.3 ids.now }
 {
