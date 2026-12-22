@@ -3,17 +3,15 @@
 
 -- Reading a block gives back the values that were packed. This file is mathematics, and cites no goal.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.binned.specs use Fits, block, field, in_lane, row
-from Rattle.binned.specs.Lanes use Four, Lane, empty, pack, push, put, puts
+from Rattle.binned.specs.Lanes use Four, Lane, pack, push, put, puts
 from Rattle.core.specs.Numbers.Bits use of_little_endian
 from Rattle.lemmas.specs.Base use digits_div, digits_mod, field_of, mod-mod-pow, shr-shr
-from native.Bits use two-pow-pos
 from native.List use get_or, length
 from native.Nat use
     add-mul-mod_self_left, add_assoc, add_comm, mod-eq_of_lt, mul_assoc, mul_comm, pow-add
 from std.List use List, [], ◌++◌, ◌∷◌
-from std.Logic use absurd
 from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
 
 -- ---- lanes that grow
@@ -165,11 +163,11 @@ pub record AllStart (s t : Four) : Type 0 where
   pub c : Starts s.c t.c
   pub d : Starts s.d t.d
 
-pub record AllHeld (raw : List ℕ) (a b c d : ℕ) (t : Four) : Type 0 where
-  pub a : Holds raw a t.a
-  pub b : Holds raw b t.b
-  pub c : Holds raw c t.c
-  pub d : Holds raw d t.d
+pub record AllHeld (raw : List ℕ) (at-a at-b at-c at-d : ℕ) (t : Four) : Type 0 where
+  pub a : Holds raw at-a t.a
+  pub b : Holds raw at-b t.b
+  pub c : Holds raw at-c t.c
+  pub d : Holds raw at-d t.d
 
 abbrev pub packed : (lowers ebits : List ℕ) → Four → (ids values : List ℕ) → Four
 packed lowers ebits s ids values = pack lowers ebits s.a s.b s.c s.d ids values

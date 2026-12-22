@@ -8,7 +8,6 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌
 from Rattle.core.specs.Numbers.Bits use of_little_endian
 from native.List use get_or, length, replicate
 from std.List use List, [], ◌∷◌
-from std.Logic use ⊥
 
 -- `width` bits of a byte string, LSB first, from bit `at`.
 abbrev pub field : (raw : List ℕ) (at width : ℕ) → ℕ
