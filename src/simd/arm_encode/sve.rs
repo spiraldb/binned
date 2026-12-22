@@ -3,9 +3,13 @@
 
 //! Pack all four remainder lanes together when SVE supplies at least four u64 lanes.
 
-/// Same preconditions as `try_pack_pow2_narrow`, plus SVE support.
+/// Same preconditions as `try_pack_pow2`, plus SVE support.
 #[target_feature(enable = "sve")]
-pub(super) unsafe fn pack(vals: &[u64], syms: &mut [u8], lanes: [*mut u8; 4]) -> [usize; 4] {
+pub(in crate::simd) unsafe fn pack_sve(
+    vals: &[u64],
+    syms: &mut [u8],
+    lanes: [*mut u8; 4],
+) -> [usize; 4] {
     let vector_lanes: usize;
     // SAFETY: SVE is enabled. CNTD accesses no memory.
     unsafe {

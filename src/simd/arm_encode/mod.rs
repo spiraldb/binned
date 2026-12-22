@@ -8,6 +8,8 @@
 
 mod sve;
 
+pub(super) use sve::pack_sve;
+
 use core::arch::aarch64::uint32x4_t;
 use core::arch::aarch64::uint64x2_t;
 use core::arch::aarch64::vaddq_u64;
@@ -87,9 +89,9 @@ unsafe fn pack_pair(
     }
 }
 
-/// Caller upholds `try_pack_pow2`'s safety contract.
-#[inline(always)]
-unsafe fn pack_pow2_narrow(vals: &[u64], syms: &mut [u8], lanes: [*mut u8; 4]) -> [usize; 4] {
+/// Packs with NEON. The caller upholds `try_pack_pow2`'s safety contract.
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn pack_neon(vals: &[u64], syms: &mut [u8], lanes: [*mut u8; 4]) -> [usize; 4] {
     // SAFETY: Every vector load covers eight values in the current block;
     // stores stay within the caller-provided symbols and padded lane buffers.
     unsafe {
@@ -155,17 +157,6 @@ unsafe fn pack_pow2_narrow(vals: &[u64], syms: &mut [u8], lanes: [*mut u8; 4]) -
         }
         offsets
     }
-}
-
-#[target_feature(enable = "sve")]
-pub(super) unsafe fn pack_sve(vals: &[u64], syms: &mut [u8], lanes: [*mut u8; 4]) -> [usize; 4] {
-    // SAFETY: The caller supplies valid narrow inputs and padded buffers; SVE is enabled.
-    unsafe { sve::pack(vals, syms, lanes) }
-}
-#[target_feature(enable = "neon")]
-pub(super) unsafe fn pack_neon(vals: &[u64], syms: &mut [u8], lanes: [*mut u8; 4]) -> [usize; 4] {
-    // SAFETY: The caller supplies valid narrow inputs and padded buffers; NEON is enabled.
-    unsafe { pack_pow2_narrow(vals, syms, lanes) }
 }
 
 #[cfg(test)]
