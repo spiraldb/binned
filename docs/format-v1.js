@@ -121,7 +121,7 @@
   // A simple table for the demo: up to four bins, split only at gaps much wider than the average
   // gap. Not the crate's learner.
   function autoLowers(qs) {
-    const u = [...new Set(qs.map(String))].map(BigInt).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const u = [...new Set(qs)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     if (u.length === 0) return [0n];
     if (u.length <= 4) return u;
     const gaps = u.slice(1).map((q, i) => ({ i: i + 1, g: q - u[i] }));
@@ -185,7 +185,7 @@
     const offsets = [];
     const bytes = [];
     const blocks = [];
-    for (let start = 0, block = 0; start < n; start += blockSize, block++) {
+    for (let start = 0; start < n; start += blockSize) {
       const end = Math.min(start + blockSize, n);
       const quads = Math.floor((end - start) / 4) * 4;
       const lanes = [[], [], [], []];
@@ -195,7 +195,6 @@
         const laneStart = bytes.length;
         let cursor = 0;
         for (const i of lanes[lane]) {
-          rows[i].block = block;
           rows[i].lane = lane;
           rows[i].bit = laneStart * 8 + cursor;
           cursor += widths[i];
@@ -305,11 +304,11 @@
     const remBits = n ? rows.reduce((t, r) => t + r.width, 0) / n : 0;
     const qs = rows.map((r) => r.q);
     const span = n ? qs.reduce((a, b) => (b > a ? b : a)) - qs.reduce((a, b) => (b < a ? b : a)) : 0n;
-    const packed = Math.max(1, span.toString(2).length) * (span === 0n ? 0 : 1);
+    const packed = bitLen(span);
     const fmt = (x) => (Number.isInteger(x) ? String(x) : x.toFixed(2));
     const offBytes = enc.laneOffsets.length * 4;
     const remBytes = Math.max(0, enc.rawBits.length - 16);
-    const note = rows.length > MAX_SHOWN ? `<p class="small">Showing the first ${MAX_SHOWN} of ${rows.length} rows.</p>` : "";
+    const note = n > MAX_SHOWN ? `<p class="small">Showing the first ${MAX_SHOWN} of ${n} rows.</p>` : "";
 
     const rowHtml = shown
       .map(
@@ -381,7 +380,7 @@
     out.innerHTML = `
 <p class="pg-sum"><strong>≈ ${fmt(idBits + remBits)} bits per value</strong>: ${fmt(remBits)} remainder + ${fmt(idBits)} bin ID once entropy-coded.
 Bit-packing from the minimum needs ${packed}, raw ${type.bits}.</p>
-<p class="small">${n} rows · ${used} of ${enc.lowers.length === 65 && enc.table === "pow2" ? 65 : enc.lowers.length} bins used · ${enc.table === "pow2" ? "Pow2" : "Explicit"} · tz ${enc.tz}.
+<p class="small">${n} rows · ${used} of ${enc.lowers.length} bins used · ${enc.table === "pow2" ? "Pow2" : "Explicit"} · tz ${enc.tz}.
 Stored: ${enc.binIds.length} B of bin IDs before entropy coding, ${offBytes} B of lane offsets, ${remBytes} B of remainders${enc.present ? " and 16 B of slack" : ""}. Offsets and slack are per column, so they matter only for tiny inputs.</p>
 <div class="pg-grid">
 <div><h3>Rows: value, ordered q, bin, remainder (high bit first)</h3><ol class="rows">${rowHtml}</ol>${note}</div>

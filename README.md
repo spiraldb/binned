@@ -58,11 +58,14 @@ vectors in [`tests/fixtures/v1`](tests/fixtures/v1) show its exact bytes.
 
 Every SIMD path writes and reads the same bytes as the scalar code.
 
-- **x86-64**: AVX2 and AVX-512 speed up Pow2 encoding, and BMI2 speeds up decoding.
+- **x86-64**: AVX2 and AVX-512 speed up Pow2 encoding. BMI2, AVX2 and AVX-512 (with
+  VBMI2 for integers) speed up decoding.
 - **AArch64** (little-endian): NEON encodes Pow2 values below `2^29`. SVE packs all four lanes
-  together when vectors are at least 256 bits wide. 128-bit SVE uses the NEON path.
+  together when vectors are at least 256 bits wide. 128-bit SVE uses the NEON path. NEON also
+  speeds up decoding.
 
-Select SVE with `-C target-feature=+sve`, or enable the `std` feature for runtime detection.
+Enable the `std` feature to detect the x86-64 extensions and SVE at run time. Without it, select
+them at compile time, for example with `-C target-feature=+sve`.
 
 ## Benchmarks
 

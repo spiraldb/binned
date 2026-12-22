@@ -13,7 +13,6 @@ from pathlib import Path
 DOCS = Path(__file__).resolve().parent.parent / "docs"
 SVG_DIR = DOCS / "format-v1"
 OUT = DOCS / "format-v1.html"
-N = [0]
 STANDALONE = {}
 
 # Standalone SVGs carry their own colours, light and dark, and system fonts.
@@ -36,9 +35,8 @@ text{fill:currentColor;font:14px system-ui,-apple-system,"Segoe UI",sans-serif}
 """
 
 
-def svg(name, w, h, label, body):
-    N[0] += 1
-    i = N[0]
+def svg(name, w, h, label, parts):
+    i = len(STANDALONE) + 1
     defs = (
         f'<defs><marker id="a{i}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" '
         f'markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/>'
@@ -46,7 +44,7 @@ def svg(name, w, h, label, body):
         f'patternTransform="rotate(45)"><line x1="0" y1="0" x2="0" y2="8" stroke="currentColor" '
         f'stroke-width="2" opacity=".35"/></pattern></defs>'
     )
-    body = body.replace("#A#", f"a{i}").replace("#H#", f"h{i}")
+    body = "".join(parts).replace("#A#", f"a{i}").replace("#H#", f"h{i}")
     STANDALONE[name] = (
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" '
         f'role="img" aria-label="{escape(label)}"><title>{escape(label)}</title>'
@@ -62,6 +60,10 @@ def r(x, y, w, h, cls="cell", rx=4, extra=""):
     return f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="{rx}" class="{cls}" {extra}/>'
 
 
+def hatched(x, y, w, h, rx=4):
+    return r(x, y, w, h, "slack", rx) + r(x, y, w, h, "", rx, 'fill="url(##H#)"')
+
+
 def t(x, y, s, cls="", anchor="middle"):
     return f'<text x="{x}" y="{y}" text-anchor="{anchor}" class="{cls}">{escape(str(s))}</text>'
 
@@ -72,6 +74,10 @@ def arrow(x1, y1, x2, y2, cls="ar"):
 
 def path_arrow(d, cls="ar"):
     return f'<path d="{d}" class="{cls}" fill="none" marker-end="url(##A#)"/>'
+
+
+def bracket(x1, x2, tip, bar):
+    return f'<path d="M{x1} {tip} V{bar} H{x2} V{tip}" class="ax" fill="none"/>'
 
 
 LANE = ["l0", "l1", "l2", "l3"]
@@ -116,12 +122,11 @@ b.append(t(cx, 300, "raw_bits (u8 child)", "lab", "start"))
 for i, (s, cls) in enumerate([("4d", "l0"), ("01", "l1"), ("00", "l2")]):
     b.append(r(cx + i * 52, 308, 48, 34, cls))
     b.append(t(cx + i * 52 + 24, 331, s, "mono on"))
-b.append(r(cx + 160, 308, 260, 34, "slack"))
-b.append(r(cx + 160, 308, 260, 34, "", 4, 'fill="url(##H#)"'))
+b.append(hatched(cx + 160, 308, 260, 34))
 b.append(t(cx + 290, 331, "16 zero bytes", "small"))
 b.append(path_arrow("M474 68 C520 68 520 177 552 177"))
 b.append(path_arrow("M474 200 C520 200 520 325 552 325"))
-HERO = svg("example", 1000, 372, "Seven values split into bin IDs and remainder bits, stored as metadata, bin_ids, raw_lane_offsets and raw_bits", "".join(b))
+HERO = svg("example", 1000, 372, "Seven values split into bin IDs and remainder bits, stored as metadata, bin_ids, raw_lane_offsets and raw_bits", b)
 
 # ---------------------------------------------------------------- metadata strip
 fields = [
@@ -131,17 +136,16 @@ fields = [
 ]
 b = []
 x = 20
-unit = 1
 for name, ty, w, ex in fields:
-    W = w * unit - 4
+    W = w - 4
     cls = "panel" if name not in ("lowers", "ebits") else "dash"
     b.append(r(x, 40, W, 70, cls))
     b.append(t(x + W / 2, 68, name, "lab"))
     b.append(t(x + W / 2, 94, ty, "mono small"))
     b.append(t(x + W / 2, 30, ex, "mono small acc"))
-    x += w * unit
+    x += w
 b.append(t(20, 140, "Fixed fields, then the explicit table: empty for Pow2, 1 to 256 bins for Explicit.", "small", "start"))
-META = svg("metadata", 1000, 150, "Metadata fields with their wire types", "".join(b))
+META = svg("metadata", 1000, 150, "Metadata fields with their wire types", b)
 
 # ---------------------------------------------------------------- float bijection
 b = []
@@ -172,7 +176,7 @@ b.append(arrow(M + 6, 84, M - 10, 214, "ar neg-s"))
 b.append(arrow(R - 10, 84, L + 6, 214, "ar neg-s"))
 b.append(t(L, 150, "sign 0: flip the top bit", "small pos-t", "start"))
 b.append(t(R, 150, "sign 1: flip every bit", "small neg-t", "end"))
-FLOAT = svg("float-order", 1000, 296, "The float bijection: positive values move to the top half, negative values reverse into the bottom half", "".join(b))
+FLOAT = svg("float-order", 1000, 296, "The float bijection: positive values move to the top half, negative values reverse into the bottom half", b)
 
 # ---------------------------------------------------------------- signed bijection
 b = []
@@ -189,7 +193,7 @@ b.append(t(R, 220, "255", "mono small", "end"))
 b.append(arrow(L + (M - L) / 2, 72, M + (M - L) / 2, 144, "ar pos-s"))
 b.append(arrow(M + (M - L) / 2, 72, L + (M - L) / 2, 144, "ar neg-s"))
 b.append(t(L, 112, "Explicit tables: flip the sign bit", "small", "start"))
-SIGNED = svg("signed-order", 1000, 232, "Signed integers in Explicit tables flip the sign bit, so negative values sort first", "".join(b))
+SIGNED = svg("signed-order", 1000, 232, "Signed integers in Explicit tables flip the sign bit, so negative values sort first", b)
 
 # ---------------------------------------------------------------- tz
 b = []
@@ -198,9 +202,7 @@ x = 20
 u = 960 / 64
 for name, w, cls in cells:
     W = w * u - 3
-    b.append(r(x, 30, W, 40, cls))
-    if cls == "slack":
-        b.append(r(x, 30, W, 40, "", 4, 'fill="url(##H#)"'))
+    b.append(hatched(x, 30, W, 40) if cls == "slack" else r(x, 30, W, 40, cls))
     if w > 5:
         b.append(t(x + W / 2, 56, name, "small"))
     else:
@@ -209,7 +211,7 @@ for name, w, cls in cells:
 b.append(arrow(20 + 52 * u / 2, 76, 20 + 52 * u / 2 + 6 * u, 104))
 b.append(r(20 + 12 * u, 110, 52 * u - 3, 40, "pos"))
 b.append(t(20 + 12 * u + 52 * u / 2, 136, "q: 64 − tz bits, then xor as above", "small on"))
-TZ = svg("float-tz", 1000, 160, "Floats whose low mantissa bits are all zero shift them out before the bijection", "".join(b))
+TZ = svg("float-tz", 1000, 160, "Floats whose low mantissa bits are all zero shift them out before the bijection", b)
 
 # ---------------------------------------------------------------- pow2
 b = []
@@ -223,7 +225,7 @@ for i, (bn, rg, eb) in enumerate(pb):
     b.append(t(x + 51, 110, f"{eb} bits", "small acc"))
 b.append(t(20 + 8 * 108 + 20, 84, "… bin 64:", "small", "start"))
 b.append(t(20 + 8 * 108 + 20, 108, "2^63 – max", "mono small", "start"))
-POW2 = svg("pow2-table", 1000, 140, "The implicit Pow2 table: bin b holds 2^(b-1) to 2^b - 1 with b - 1 remainder bits", "".join(b))
+POW2 = svg("pow2-table", 1000, 140, "The implicit Pow2 table: bin b holds 2^(b-1) to 2^b - 1 with b - 1 remainder bits", b)
 
 # ---------------------------------------------------------------- explicit
 b = []
@@ -246,12 +248,11 @@ for v in [0, 5, 8, 20, 21, 30]:
     b.append(f'<line x1="{X0 + v * S}" y1="{yA - 5}" x2="{X0 + v * S}" y2="{yA + 5}" class="ax"/>')
     b.append(t(X0 + v * S, yA + 22, v, "mono small"))
 b.append(t(X0 + 30 * S, yA - 12, "q", "small", "end"))
-EXPL = svg("explicit-table", 1000, 226, "Explicit bins: the width may reach past the next lower bound, but a value belongs to the last bin whose lower bound is at most the value", "".join(b))
+EXPL = svg("explicit-table", 1000, 226, "Explicit bins: the width may reach past the next lower bound, but a value belongs to the last bin whose lower bound is at most the value", b)
 
 # ---------------------------------------------------------------- blocks and lanes
 b = []
 cw, gap, x = 36, 22, 30
-pos = []
 for blk, (start, n) in enumerate([(0, 8), (8, 8), (16, 7)]):
     bx = x
     for j in range(n):
@@ -264,7 +265,7 @@ for blk, (start, n) in enumerate([(0, 8), (8, 8), (16, 7)]):
         if tail:
             b.append(t(x + (cw - 3) / 2, 106, "↑", "small acc"))
         x += cw
-    b.append(f'<path d="M{bx} 40 V32 H{x - 3} V40" class="ax" fill="none"/>')
+    b.append(bracket(bx, x - 3, 40, 32))
     b.append(t((bx + x - 3) / 2, 24, f"block {blk} · {n} rows", "small"))
     x += gap
 b.append(t(x - gap - 3, 124, "rows after the last full quad go to lane 0", "small acc", "end"))
@@ -275,7 +276,7 @@ for k in range(4):
 b.append(t(160, 166, "Each block's rows go round the four lanes in turn: row 4q + k to lane k.", "small", "start"))
 b.append(t(160, 196, "block_size is a multiple of 4, so only the final block can end in a partial quad.", "small", "start"))
 b.append(t(160, 226, "Lanes are rounded up to whole bytes at the end of each block.", "small", "start"))
-LANES = svg("blocks-and-lanes", 1000, 276, "23 rows in blocks of 8, each row coloured by its lane", "".join(b))
+LANES = svg("blocks-and-lanes", 1000, 276, "23 rows in blocks of 8, each row coloured by its lane", b)
 
 # ---------------------------------------------------------------- offsets
 b = []
@@ -296,24 +297,23 @@ for i, nm in enumerate(names):
 b.append(t(xx + 150, 205, "raw_bits", "lab", "start"))
 for i, w in enumerate(segs):
     b.append(r(starts[i], 182, w - 2, 36, LANE[i % 4], 2))
-b.append(r(xx, 182, 140, 36, "slack", 2))
-b.append(r(xx, 182, 140, 36, "", 2, 'fill="url(##H#)"'))
+b.append(hatched(xx, 182, 140, 36, 2))
 b.append(t(xx + 70, 205, "16 zero bytes", "small"))
-b.append(f'<path d="M40 228 V236 H{starts[4] - 4} V228" class="ax" fill="none"/>')
+b.append(bracket(40, starts[4] - 4, 228, 236))
 b.append(t((40 + starts[4]) / 2, 254, "block 0", "small"))
-b.append(f'<path d="M{starts[4]} 228 V236 H{xx - 4} V228" class="ax" fill="none"/>')
+b.append(bracket(starts[4], xx - 4, 228, 236))
 b.append(t((starts[4] + xx) / 2, 254, "block 1", "small"))
-OFFS = svg("lane-offsets", 1000, 266, "Each lane offset points at the start of its lane in raw_bits; the last entry points at the end, before 16 zero bytes", "".join(b))
+OFFS = svg("lane-offsets", 1000, 266, "Each lane offset points at the start of its lane in raw_bits; the last entry points at the end, before 16 zero bytes", b)
 
 # ---------------------------------------------------------------- bit order
 b = []
 bits = [1, 0, 1, 1, 0, 0, 1, 0]
-owner = [(0, 3, "row 0 · 13 − 8 = 5", 0), (3, 1, "row 4 · 1", 0), (4, 1, "row 5 · 0", 0), (5, 2, "row 6 · 2", 0), (7, 1, "unused", None)]
+owner = [(0, 3, "row 0 · 13 − 8 = 5"), (3, 1, "row 4 · 1"), (4, 1, "row 5 · 0"), (5, 2, "row 6 · 2"), (7, 1, "unused")]
 BX, BW = 120, 100
-for s, n, lab, lane in owner:
+for s, n, lab in owner:
     x0 = BX + s * BW
     x1 = BX + (s + n) * BW - 6
-    b.append(f'<path d="M{x0} 58 V50 H{x1} V58" class="ax" fill="none"/>')
+    b.append(bracket(x0, x1, 58, 50))
     b.append(t((x0 + x1) / 2, 40, lab, "small"))
 for i, v in enumerate(bits):
     cls = "l0" if i < 7 else "slack"
@@ -323,7 +323,7 @@ for i, v in enumerate(bits):
 b.append(t(20, 94, "lane 0", "lab", "start"))
 b.append(t(BX, 170, "Written high bit first, the byte reads 0100 1101 = 0x4d.", "lab", "start"))
 b.append(t(BX, 198, "Each remainder fills the next free bits from bit 0 up, low bit first, and spills into the next byte.", "small", "start"))
-BITS = svg("bit-order", 1000, 214, "Lane 0's first byte 0x4d holds four remainders written low bit first", "".join(b))
+BITS = svg("bit-order", 1000, 214, "Lane 0's first byte 0x4d holds four remainders written low bit first", b)
 
 # ---------------------------------------------------------------- buffers
 b = []
@@ -343,15 +343,14 @@ for k, (title, ids, offs, raw) in enumerate([
         for i, s in enumerate(offs):
             b.append(r(x0 + 120 + i * 50, 82, 46, 28, LANE[i] if i < 4 else "grey"))
             b.append(t(x0 + 143 + i * 50, 101, s, "mono small on"))
-        b.append(r(x0 + 120, 124, 240, 28, "slack"))
-        b.append(r(x0 + 120, 124, 240, 28, "", 4, 'fill="url(##H#)"'))
+        b.append(hatched(x0 + 120, 124, 240, 28))
         b.append(t(x0 + 240, 143, raw, "small"))
     else:
         b.append(r(x0 + 120, 82, 240, 28, "dash"))
         b.append(t(x0 + 240, 101, "0 bytes", "small"))
         b.append(r(x0 + 120, 124, 240, 28, "dash"))
         b.append(t(x0 + 240, 143, "0 bytes", "small"))
-BUF = svg("buffers", 1000, 166, "Remainder streams are both empty or both present", "".join(b))
+BUF = svg("buffers", 1000, 166, "Remainder streams are both empty or both present", b)
 
 # ---------------------------------------------------------------- slicing
 b = []
@@ -361,13 +360,13 @@ for row in range(16):
     b.append(r(x, 46, 52, 36, "pos" if inside else "cell", 3))
     b.append(t(x + 26, 70, row, "mono small on" if inside else "mono small"))
     x += 56 + (18 if row == 7 else 0)
-b.append(f'<path d="M30 36 V28 H{30 + 8 * 56 - 4} V36" class="ax" fill="none"/>')
+b.append(bracket(30, 30 + 8 * 56 - 4, 36, 28))
 b.append(t(30 + 4 * 56, 20, "block 0: kept whole", "small"))
-b.append(f'<path d="M{30 + 8 * 56 + 18} 36 V28 H{x - 4} V36" class="ax" fill="none"/>')
+b.append(bracket(30 + 8 * 56 + 18, x - 4, 36, 28))
 b.append(t(30 + 8 * 56 + 18 + 4 * 56, 20, "block 1: kept whole", "small"))
 b.append(t(30 + 3 * 56, 108, "host offset 3", "small acc", "start"))
 b.append(t(30 + 10 * 56 + 18, 108, "slice ends at row 10", "small acc", "end"))
-SLICE = svg("slicing", 1000, 122, "A host slice of rows 3 to 9 keeps the bin IDs of both whole blocks", "".join(b))
+SLICE = svg("slicing", 1000, 122, "A host slice of rows 3 to 9 keeps the bin IDs of both whole blocks", b)
 
 # ---------------------------------------------------------------- reading
 b = []
@@ -388,7 +387,7 @@ b.append(t(375, 180, "FormatError", "lab mono on"))
 b.append(t(375, 204, "names the rule and where", "small on"))
 b.append(arrow(375, 102, 375, 146, "ar err-s"))
 b.append(arrow(518, 185, 484, 185, "ar err-s"))
-READ = svg("reading", 1000, 232, "Reading: validate the parts, then decode; check_values optionally checks every row", "".join(b))
+READ = svg("reading", 1000, 232, "Reading: validate the parts, then decode; check_values optionally checks every row", b)
 
 # ---------------------------------------------------------------- extension
 b = []
@@ -407,7 +406,7 @@ for i in range(28):
     b.append(r(140 + i * 26, y + 6, 22, 28, "cell", 2))
     b.append(t(140 + i * 26 + 11, y + 26, "0", "mono small"))
 b.append(t(140 + 28 * 26 + 8, y + 26, "… 64 bits", "small", "start"))
-EXT = svg("extension", 1000, 220, "Extension points: new table and layout values, and feature bits, all rejected by readers that do not know them", "".join(b))
+EXT = svg("extension", 1000, 220, "Extension points: new table and layout values, and feature bits, all rejected by readers that do not know them", b)
 
 # ---------------------------------------------------------------- page
 sections = [
