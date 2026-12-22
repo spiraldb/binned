@@ -57,16 +57,6 @@ struct ColumnResult {
     metrics: Vec<Metrics>,
 }
 
-impl ColumnResult {
-    fn binned(name: &str, is_real: bool, raw: Metrics) -> Self {
-        Self {
-            name: name.to_owned(),
-            is_real,
-            metrics: vec![raw],
-        }
-    }
-}
-
 static BINNED_ONLY: LazyLock<bool> =
     LazyLock::new(|| std::env::args().any(|arg| arg == "--binned-only"));
 
