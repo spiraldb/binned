@@ -267,8 +267,7 @@ unsafe fn eb_tail_is_zero(eb: &[u8; 256], max_ebits: u8) -> bool {
 
 /// Unpacks one quad (4 elements) using 64-bit unaligned reads and in-register mask (`eb <= 57`).
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn unpack_quad_u64<const SHIFT: u32, const SPARSE: bool, S: QuadStore>(
+unsafe fn unpack_quad_u64<const SHIFT: u32, S: QuadStore>(
     s_word: u64,
     eb_word: u64,
     raw_ptr: *const u8,
@@ -306,7 +305,7 @@ unsafe fn unpack_quad_u64<const SHIFT: u32, const SPARSE: bool, S: QuadStore>(
         // Integers gain nothing from the vector add below, and the singleton
         // branch already consumes vector registers, so they stay on scalar
         // registers.
-        if SPARSE || !S::FLOAT {
+        if !S::FLOAT {
             let u0 = (*lo_ptr.add(s0)).wrapping_add(r0);
             let u1 = (*lo_ptr.add(s1)).wrapping_add(r1);
             let u2 = (*lo_ptr.add(s2)).wrapping_add(r2);
@@ -329,7 +328,6 @@ unsafe fn unpack_quad_u64<const SHIFT: u32, const SPARSE: bool, S: QuadStore>(
 
 /// Unpacks one quad (4 elements) using 128-bit unaligned reads and `luts.mask` (handles `eb <= 64`).
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
 unsafe fn unpack_quad_u128<const SHIFT: u32, S: QuadStore>(
     s_word: u64,
     raw_ptr: *const u8,
@@ -490,36 +488,10 @@ unsafe fn unpack_chunk16<
         }
 
         if !CHECK_WIDE || vmaxvq_u8(eb16) <= MAX_SINGLE_WORD_BITS {
-            unpack_quad_u64::<0, ZERO_CHUNKS, _>(
-                s_lo, eb_lo, raw_ptr, lo_ptr, dst_ptr, bits, store,
-            );
-            unpack_quad_u64::<32, ZERO_CHUNKS, _>(
-                s_lo,
-                eb_lo,
-                raw_ptr,
-                lo_ptr,
-                dst_ptr.add(4),
-                bits,
-                store,
-            );
-            unpack_quad_u64::<0, ZERO_CHUNKS, _>(
-                s_hi,
-                eb_hi,
-                raw_ptr,
-                lo_ptr,
-                dst_ptr.add(8),
-                bits,
-                store,
-            );
-            unpack_quad_u64::<32, ZERO_CHUNKS, _>(
-                s_hi,
-                eb_hi,
-                raw_ptr,
-                lo_ptr,
-                dst_ptr.add(12),
-                bits,
-                store,
-            );
+            unpack_quad_u64::<0, _>(s_lo, eb_lo, raw_ptr, lo_ptr, dst_ptr, bits, store);
+            unpack_quad_u64::<32, _>(s_lo, eb_lo, raw_ptr, lo_ptr, dst_ptr.add(4), bits, store);
+            unpack_quad_u64::<0, _>(s_hi, eb_hi, raw_ptr, lo_ptr, dst_ptr.add(8), bits, store);
+            unpack_quad_u64::<32, _>(s_hi, eb_hi, raw_ptr, lo_ptr, dst_ptr.add(12), bits, store);
         } else {
             unpack_quad_u128::<0, _>(s_lo, raw_ptr, lo_ptr, luts, dst_ptr, bits, store);
             unpack_quad_u128::<32, _>(s_lo, raw_ptr, lo_ptr, luts, dst_ptr.add(4), bits, store);
@@ -786,7 +758,8 @@ unsafe fn store_singletons<S: QuadStore>(
 
 // Each quad uses the same shift in all four lanes. Float output can
 // share that shift across two words and fuse the inverse transform.
-// Scalar loads and shifts work better for untransformed integers.
+// Scalar loads and shifts work better for untransformed integers, so
+// only float stores get here.
 #[inline(never)]
 unsafe fn unpack_uniform<S: QuadStore>(
     syms: &[u8],
@@ -812,22 +785,15 @@ unsafe fn unpack_uniform<S: QuadStore>(
                 u64::from_le(lanes[lane].add(bit >> 3).cast::<u64>().read_unaligned())
             };
             let base = |i: usize| lo[usize::from(ids[i])];
-            if S::FLOAT {
-                let shift = vdupq_n_s64(-((bit & 7) as i64));
-                for i in [0, 2] {
-                    let lower = vcombine_u64(vcreate_u64(base(i)), vcreate_u64(base(i + 1)));
-                    let words = vcombine_u64(vcreate_u64(read(i)), vcreate_u64(read(i + 1)));
-                    let extra = vandq_u64(vshlq_u64(words, shift), vdupq_n_u64(mask));
-                    vst1q_u64(
-                        as_words::<S>(p).add(i),
-                        store.transform_pair(vaddq_u64(lower, extra)),
-                    );
-                }
-            } else {
-                let [u0, u1, u2, u3] = core::array::from_fn(|lane| {
-                    base(lane).wrapping_add((read(lane) >> (bit & 7)) & mask)
-                });
-                store.store_quad(p, u0, u1, u2, u3);
+            let shift = vdupq_n_s64(-((bit & 7) as i64));
+            for i in [0, 2] {
+                let lower = vcombine_u64(vcreate_u64(base(i)), vcreate_u64(base(i + 1)));
+                let words = vcombine_u64(vcreate_u64(read(i)), vcreate_u64(read(i + 1)));
+                let extra = vandq_u64(vshlq_u64(words, shift), vdupq_n_u64(mask));
+                vst1q_u64(
+                    as_words::<S>(p).add(i),
+                    store.transform_pair(vaddq_u64(lower, extra)),
+                );
             }
             bit += width;
         }
