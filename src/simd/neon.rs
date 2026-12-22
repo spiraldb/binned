@@ -10,11 +10,6 @@
 //! use 128-bit reads throughout. For equal widths the four lane cursors
 //! coincide. Small zero-width dictionaries fit in four vector registers.
 
-#![expect(
-    clippy::inline_always,
-    reason = "inner-loop NEON unpack helpers must inline into the block loop to avoid spills"
-)]
-
 use core::arch::aarch64::int64x2_t;
 use core::arch::aarch64::uint8x16_t;
 use core::arch::aarch64::uint8x16x4_t;
@@ -80,6 +75,10 @@ trait QuadStore {
     const GATHER: bool = true;
 
     #[inline(always)]
+    #[expect(
+        clippy::inline_always,
+        reason = "inline into the block loop to avoid spills"
+    )]
     unsafe fn transform_pair(&self, ordered: uint64x2_t) -> uint64x2_t {
         ordered
     }
@@ -93,6 +92,10 @@ trait QuadStore {
 
     /// The output bits of `u`, for the stores that output `u64` words.
     #[inline(always)]
+    #[expect(
+        clippy::inline_always,
+        reason = "inline into the block loop to avoid spills"
+    )]
     fn transform_bits(&self, u: u64) -> u64 {
         u
     }
@@ -101,6 +104,10 @@ trait QuadStore {
 /// The output as `u64` words, for the vector stores that only `FLOAT` and
 /// `GATHER` stores reach. Those output `u64` bit patterns.
 #[inline(always)]
+#[expect(
+    clippy::inline_always,
+    reason = "inline into the block loop to avoid spills"
+)]
 fn as_words<S: QuadStore>(dst: *mut S::Out) -> *mut u64 {
     debug_assert!((S::FLOAT || S::GATHER) && size_of::<S::Out>() == 8);
     dst.cast()
@@ -117,6 +124,10 @@ impl QuadStore for StoreIdentity {
     // mixed-width loop on Graviton.
     const GATHER: bool = false;
     #[inline(always)]
+    #[expect(
+        clippy::inline_always,
+        reason = "inline into the block loop to avoid spills"
+    )]
     unsafe fn store_quad(&self, dst: *mut u64, u0: u64, u1: u64, u2: u64, u3: u64) {
         // SAFETY: Caller guarantees `dst` has >= 4 writable elements.
         unsafe {
@@ -128,6 +139,10 @@ impl QuadStore for StoreIdentity {
     }
 
     #[inline(always)]
+    #[expect(
+        clippy::inline_always,
+        reason = "inline into the block loop to avoid spills"
+    )]
     fn transform_scalar(&self, u: u64) -> u64 {
         u
     }
@@ -142,6 +157,10 @@ impl<T: Narrow> QuadStore for StoreNarrow<T> {
     const GATHER: bool = false;
 
     #[inline(always)]
+    #[expect(
+        clippy::inline_always,
+        reason = "inline into the block loop to avoid spills"
+    )]
     unsafe fn store_quad(&self, dst: *mut T, u0: u64, u1: u64, u2: u64, u3: u64) {
         // SAFETY: Caller guarantees `dst` has >= 4 writable elements.
         unsafe {
@@ -153,6 +172,10 @@ impl<T: Narrow> QuadStore for StoreNarrow<T> {
     }
 
     #[inline(always)]
+    #[expect(
+        clippy::inline_always,
+        reason = "inline into the block loop to avoid spills"
+    )]
     fn transform_scalar(&self, u: u64) -> T {
         T::truncate(u)
     }
@@ -165,6 +188,10 @@ impl QuadStore for StoreF64Tz0 {
     type Out = u64;
 
     #[inline(always)]
+    #[expect(
+        clippy::inline_always,
+        reason = "inline into the block loop to avoid spills"
+    )]
     unsafe fn transform_pair(&self, ordered: uint64x2_t) -> uint64x2_t {
         // SAFETY: NEON is enabled. Ordered positives have their sign
         // bit flipped. Ordered negatives have all their bits flipped.
@@ -176,22 +203,34 @@ impl QuadStore for StoreF64Tz0 {
     }
 
     #[inline(always)]
+    #[expect(
+        clippy::inline_always,
+        reason = "inline into the block loop to avoid spills"
+    )]
     unsafe fn store_quad(&self, dst: *mut u64, u0: u64, u1: u64, u2: u64, u3: u64) {
         // SAFETY: Caller guarantees `dst` has >= 4 writable elements.
         unsafe {
-            *dst = ordered_to_f64_tz0(u0).to_bits();
-            *dst.add(1) = ordered_to_f64_tz0(u1).to_bits();
-            *dst.add(2) = ordered_to_f64_tz0(u2).to_bits();
-            *dst.add(3) = ordered_to_f64_tz0(u3).to_bits();
+            *dst = self.transform_bits(u0);
+            *dst.add(1) = self.transform_bits(u1);
+            *dst.add(2) = self.transform_bits(u2);
+            *dst.add(3) = self.transform_bits(u3);
         }
     }
 
     #[inline(always)]
+    #[expect(
+        clippy::inline_always,
+        reason = "inline into the block loop to avoid spills"
+    )]
     fn transform_scalar(&self, u: u64) -> u64 {
-        ordered_to_f64_tz0(u).to_bits()
+        self.transform_bits(u)
     }
 
     #[inline(always)]
+    #[expect(
+        clippy::inline_always,
+        reason = "inline into the block loop to avoid spills"
+    )]
     fn transform_bits(&self, u: u64) -> u64 {
         ordered_to_f64_tz0(u).to_bits()
     }
@@ -214,6 +253,10 @@ impl QuadStore for StoreF64Quant {
     const GATHER: bool = false;
 
     #[inline(always)]
+    #[expect(
+        clippy::inline_always,
+        reason = "inline into the block loop to avoid spills"
+    )]
     unsafe fn transform_pair(&self, ordered: uint64x2_t) -> uint64x2_t {
         // SAFETY: NEON is enabled.
         unsafe {
@@ -223,6 +266,10 @@ impl QuadStore for StoreF64Quant {
     }
 
     #[inline(always)]
+    #[expect(
+        clippy::inline_always,
+        reason = "inline into the block loop to avoid spills"
+    )]
     unsafe fn store_quad(&self, dst: *mut u64, u0: u64, u1: u64, u2: u64, u3: u64) {
         // SAFETY: Caller guarantees `dst` has >= 4 writable elements and NEON is enabled.
         unsafe {
@@ -234,11 +281,19 @@ impl QuadStore for StoreF64Quant {
     }
 
     #[inline(always)]
+    #[expect(
+        clippy::inline_always,
+        reason = "inline into the block loop to avoid spills"
+    )]
     fn transform_scalar(&self, u: u64) -> u64 {
-        ordered_quant_to_f64(u, self.tz, self.width_mask, self.top_bit).to_bits()
+        self.transform_bits(u)
     }
 
     #[inline(always)]
+    #[expect(
+        clippy::inline_always,
+        reason = "inline into the block loop to avoid spills"
+    )]
     fn transform_bits(&self, u: u64) -> u64 {
         ordered_quant_to_f64(u, self.tz, self.width_mask, self.top_bit).to_bits()
     }
@@ -247,6 +302,10 @@ impl QuadStore for StoreF64Quant {
 /// Returns `true` if no entry in `eb[64..256]` is in `1..=max_ebits`, allowing a single
 /// `vqtbl4q_u8` lookup over `eb[0..64]` for all symbols that can legally appear in the block.
 #[inline(always)]
+#[expect(
+    clippy::inline_always,
+    reason = "inline into the block loop to avoid spills"
+)]
 unsafe fn eb_tail_is_zero(eb: &[u8; 256], max_ebits: u8) -> bool {
     // SAFETY: `eb` has 256 bytes, so reads at offsets 64..256 are in bounds.
     unsafe {
@@ -267,8 +326,11 @@ unsafe fn eb_tail_is_zero(eb: &[u8; 256], max_ebits: u8) -> bool {
 
 /// Unpacks one quad (4 elements) using 64-bit unaligned reads and in-register mask (`eb <= 57`).
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn unpack_quad_u64<const SHIFT: u32, const SPARSE: bool, S: QuadStore>(
+#[expect(
+    clippy::inline_always,
+    reason = "inline into the block loop to avoid spills"
+)]
+unsafe fn unpack_quad_u64<const SHIFT: u32, S: QuadStore>(
     s_word: u64,
     eb_word: u64,
     raw_ptr: *const u8,
@@ -306,7 +368,7 @@ unsafe fn unpack_quad_u64<const SHIFT: u32, const SPARSE: bool, S: QuadStore>(
         // Integers gain nothing from the vector add below, and the singleton
         // branch already consumes vector registers, so they stay on scalar
         // registers.
-        if SPARSE || !S::FLOAT {
+        if !S::FLOAT {
             let u0 = (*lo_ptr.add(s0)).wrapping_add(r0);
             let u1 = (*lo_ptr.add(s1)).wrapping_add(r1);
             let u2 = (*lo_ptr.add(s2)).wrapping_add(r2);
@@ -329,7 +391,10 @@ unsafe fn unpack_quad_u64<const SHIFT: u32, const SPARSE: bool, S: QuadStore>(
 
 /// Unpacks one quad (4 elements) using 128-bit unaligned reads and `luts.mask` (handles `eb <= 64`).
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::inline_always,
+    reason = "inline into the block loop to avoid spills"
+)]
 unsafe fn unpack_quad_u128<const SHIFT: u32, S: QuadStore>(
     s_word: u64,
     raw_ptr: *const u8,
@@ -376,6 +441,10 @@ unsafe fn unpack_quad_u128<const SHIFT: u32, S: QuadStore>(
 /// Decode four quads at once. The four 16-byte windows form one 64-byte
 /// lookup table. Each TBL picks four unaligned little-endian u32s from it.
 #[inline(always)]
+#[expect(
+    clippy::inline_always,
+    reason = "inline into the block loop to avoid spills"
+)]
 unsafe fn unpack_u32x16<S: QuadStore>(
     store: &S,
     symbols: [u64; 2],
@@ -454,7 +523,14 @@ unsafe fn unpack_u32x16<S: QuadStore>(
 
 /// Unpacks 16 elements (4 quads) given preloaded `s16` and `eb16`.
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::inline_always,
+    reason = "inline into the block loop to avoid spills"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "bundling the block state could spill it"
+)]
 unsafe fn unpack_chunk16<
     const CHECK_WIDE: bool,
     const ZERO_CHUNKS: bool,
@@ -490,36 +566,10 @@ unsafe fn unpack_chunk16<
         }
 
         if !CHECK_WIDE || vmaxvq_u8(eb16) <= MAX_SINGLE_WORD_BITS {
-            unpack_quad_u64::<0, ZERO_CHUNKS, _>(
-                s_lo, eb_lo, raw_ptr, lo_ptr, dst_ptr, bits, store,
-            );
-            unpack_quad_u64::<32, ZERO_CHUNKS, _>(
-                s_lo,
-                eb_lo,
-                raw_ptr,
-                lo_ptr,
-                dst_ptr.add(4),
-                bits,
-                store,
-            );
-            unpack_quad_u64::<0, ZERO_CHUNKS, _>(
-                s_hi,
-                eb_hi,
-                raw_ptr,
-                lo_ptr,
-                dst_ptr.add(8),
-                bits,
-                store,
-            );
-            unpack_quad_u64::<32, ZERO_CHUNKS, _>(
-                s_hi,
-                eb_hi,
-                raw_ptr,
-                lo_ptr,
-                dst_ptr.add(12),
-                bits,
-                store,
-            );
+            unpack_quad_u64::<0, _>(s_lo, eb_lo, raw_ptr, lo_ptr, dst_ptr, bits, store);
+            unpack_quad_u64::<32, _>(s_lo, eb_lo, raw_ptr, lo_ptr, dst_ptr.add(4), bits, store);
+            unpack_quad_u64::<0, _>(s_hi, eb_hi, raw_ptr, lo_ptr, dst_ptr.add(8), bits, store);
+            unpack_quad_u64::<32, _>(s_hi, eb_hi, raw_ptr, lo_ptr, dst_ptr.add(12), bits, store);
         } else {
             unpack_quad_u128::<0, _>(s_lo, raw_ptr, lo_ptr, luts, dst_ptr, bits, store);
             unpack_quad_u128::<32, _>(s_lo, raw_ptr, lo_ptr, luts, dst_ptr.add(4), bits, store);
@@ -530,7 +580,14 @@ unsafe fn unpack_chunk16<
 }
 
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::inline_always,
+    reason = "inline into the block loop to avoid spills"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "bundling the block state could spill it"
+)]
 unsafe fn unpack_integer<S: QuadStore>(
     syms: &[u8],
     lane_byte_offs: [usize; 4],
@@ -570,7 +627,14 @@ unsafe fn unpack_integer<S: QuadStore>(
 }
 
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::inline_always,
+    reason = "inline into the block loop to avoid spills"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "bundling the block state could spill it"
+)]
 unsafe fn unpack_block<const ZERO_CHUNKS: bool, S: QuadStore>(
     syms: &[u8],
     lane_byte_offs: [usize; 4],
@@ -673,7 +737,10 @@ unsafe fn unpack_wide<S: QuadStore>(
 // Keep the different widths in separate loops so their lookup tables and
 // shift constants do not compete for registers.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "bundling the block state could spill it"
+)]
 unsafe fn unpack_block_core<
     const CHECK_WIDE: bool,
     const ZERO_CHUNKS: bool,
@@ -769,6 +836,10 @@ unsafe fn unpack_block_core<
 
 /// Expand eight zero-width symbols without touching the lane cursors.
 #[inline(always)]
+#[expect(
+    clippy::inline_always,
+    reason = "inline into the block loop to avoid spills"
+)]
 unsafe fn store_singletons<S: QuadStore>(
     symbols: u64,
     lo: *const u64,
@@ -786,7 +857,8 @@ unsafe fn store_singletons<S: QuadStore>(
 
 // Each quad uses the same shift in all four lanes. Float output can
 // share that shift across two words and fuse the inverse transform.
-// Scalar loads and shifts work better for untransformed integers.
+// Scalar loads and shifts work better for untransformed integers, so
+// only float stores get here.
 #[inline(never)]
 unsafe fn unpack_uniform<S: QuadStore>(
     syms: &[u8],
@@ -812,22 +884,15 @@ unsafe fn unpack_uniform<S: QuadStore>(
                 u64::from_le(lanes[lane].add(bit >> 3).cast::<u64>().read_unaligned())
             };
             let base = |i: usize| lo[usize::from(ids[i])];
-            if S::FLOAT {
-                let shift = vdupq_n_s64(-((bit & 7) as i64));
-                for i in [0, 2] {
-                    let lower = vcombine_u64(vcreate_u64(base(i)), vcreate_u64(base(i + 1)));
-                    let words = vcombine_u64(vcreate_u64(read(i)), vcreate_u64(read(i + 1)));
-                    let extra = vandq_u64(vshlq_u64(words, shift), vdupq_n_u64(mask));
-                    vst1q_u64(
-                        as_words::<S>(p).add(i),
-                        store.transform_pair(vaddq_u64(lower, extra)),
-                    );
-                }
-            } else {
-                let [u0, u1, u2, u3] = core::array::from_fn(|lane| {
-                    base(lane).wrapping_add((read(lane) >> (bit & 7)) & mask)
-                });
-                store.store_quad(p, u0, u1, u2, u3);
+            let shift = vdupq_n_s64(-((bit & 7) as i64));
+            for i in [0, 2] {
+                let lower = vcombine_u64(vcreate_u64(base(i)), vcreate_u64(base(i + 1)));
+                let words = vcombine_u64(vcreate_u64(read(i)), vcreate_u64(read(i + 1)));
+                let extra = vandq_u64(vshlq_u64(words, shift), vdupq_n_u64(mask));
+                vst1q_u64(
+                    as_words::<S>(p).add(i),
+                    store.transform_pair(vaddq_u64(lower, extra)),
+                );
             }
             bit += width;
         }
@@ -892,8 +957,12 @@ unsafe fn expand_transformed<S: QuadStore>(syms: &[u8], lo: &[u64; 256], dst: *m
     unsafe { unpack_zero_ebits(syms, table.as_ptr(), dst, &StoreIdentity) }
 }
 
-/// Fast `max_ebits == 0` unpacker (8-way unrolled, batch-loaded `syms`, NEON store).
+/// Fast `max_ebits == 0` unpacker (8-way unrolled, batch-loaded `syms`).
 #[inline(always)]
+#[expect(
+    clippy::inline_always,
+    reason = "inline into the block loop to avoid spills"
+)]
 unsafe fn unpack_zero_ebits<S: QuadStore>(
     syms: &[u8],
     lo_ptr: *const u64,

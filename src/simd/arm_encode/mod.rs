@@ -4,9 +4,9 @@
 //! Narrow `Pow2` packing: classify four values with CLZ, then pack two quads
 //! into four independent 64-bit bit buffers.
 
-#![expect(clippy::inline_always, reason = "keep SIMD bit buffers in registers")]
-
 mod sve;
+
+pub(super) use sve::pack_sve;
 
 use core::arch::aarch64::uint32x4_t;
 use core::arch::aarch64::uint64x2_t;
@@ -39,6 +39,7 @@ use core::arch::aarch64::vuzp1q_u32;
 /// Classifies four values known to fit in 29 bits, returning symbols,
 /// remainder widths, and remainders.
 #[inline(always)]
+#[expect(clippy::inline_always, reason = "keep SIMD bit buffers in registers")]
 unsafe fn classify(ptr: *const u64) -> (uint32x4_t, uint32x4_t, uint32x4_t) {
     // SAFETY: Caller guarantees four readable values, all less than 2^29.
     // On little-endian targets, UZP1 selects the low u32 from each u64.
@@ -52,6 +53,7 @@ unsafe fn classify(ptr: *const u64) -> (uint32x4_t, uint32x4_t, uint32x4_t) {
 }
 
 #[inline(always)]
+#[expect(clippy::inline_always, reason = "keep SIMD bit buffers in registers")]
 unsafe fn pack_pair(
     a: uint64x2_t,
     b: uint64x2_t,
@@ -87,9 +89,9 @@ unsafe fn pack_pair(
     }
 }
 
-/// Caller upholds `try_pack_pow2`'s safety contract.
-#[inline(always)]
-unsafe fn pack_pow2_narrow(vals: &[u64], syms: &mut [u8], lanes: [*mut u8; 4]) -> [usize; 4] {
+/// Packs with NEON. The caller upholds `try_pack_pow2`'s safety contract.
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn pack_neon(vals: &[u64], syms: &mut [u8], lanes: [*mut u8; 4]) -> [usize; 4] {
     // SAFETY: Every vector load covers eight values in the current block;
     // stores stay within the caller-provided symbols and padded lane buffers.
     unsafe {
@@ -155,17 +157,6 @@ unsafe fn pack_pow2_narrow(vals: &[u64], syms: &mut [u8], lanes: [*mut u8; 4]) -
         }
         offsets
     }
-}
-
-#[target_feature(enable = "sve")]
-pub(super) unsafe fn pack_sve(vals: &[u64], syms: &mut [u8], lanes: [*mut u8; 4]) -> [usize; 4] {
-    // SAFETY: The caller supplies valid narrow inputs and padded buffers; SVE is enabled.
-    unsafe { sve::pack(vals, syms, lanes) }
-}
-#[target_feature(enable = "neon")]
-pub(super) unsafe fn pack_neon(vals: &[u64], syms: &mut [u8], lanes: [*mut u8; 4]) -> [usize; 4] {
-    // SAFETY: The caller supplies valid narrow inputs and padded buffers; NEON is enabled.
-    unsafe { pack_pow2_narrow(vals, syms, lanes) }
 }
 
 #[cfg(test)]
