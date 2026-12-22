@@ -43,6 +43,10 @@ pub const fn pow2_sym(v: u64) -> u8 {
 ///
 /// Returns `(bin_ids, raw_lane_offsets, raw_bits, max_ebits)`.
 #[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "each width range has its own tuned loop"
+)]
 pub fn encode_pow2_u64(vals: &[u64], block_size: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>, u8) {
     let n = vals.len();
     if n == 0 {

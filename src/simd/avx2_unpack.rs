@@ -253,6 +253,10 @@ unsafe fn unpack_u64<const SIGNED: bool>(
     clippy::many_single_char_names,
     reason = "the names follow the layout notes at the top of the module"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one kernel, whose state stays in registers"
+)]
 unsafe fn unpack_u64_pow2<const SIGNED: bool>(
     syms: &[u8],
     lane_byte_offs: [usize; 4],
@@ -529,6 +533,10 @@ unsafe fn unpack_u16<const SIGNED: bool>(
 #[expect(
     clippy::many_single_char_names,
     reason = "the names follow the layout notes at the top of the module"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one kernel, whose state stays in registers"
 )]
 unsafe fn unpack_u16_with<const SIGNED: bool, const W: u8>(
     syms: &[u8],

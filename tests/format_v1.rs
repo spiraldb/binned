@@ -233,6 +233,7 @@ fn f64_bits(values: &[f64]) -> Vec<u64> {
 }
 
 /// Every vector, by file name.
+#[expect(clippy::too_many_lines, reason = "a flat list of test vectors")]
 fn cases() -> Vec<(&'static str, Vector)> {
     let wide: Vec<u64> = vec![
         0,

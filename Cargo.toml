@@ -53,11 +53,8 @@ cast_possible_truncation = "allow"
 cast_possible_wrap = "allow"
 cast_precision_loss = "allow"
 cast_sign_loss = "allow"
-missing_errors_doc = "allow"
-needless_range_loop = "allow"
-too_many_lines = "allow"
 # opt-in to members of the "restrictions" lint group
-# suppress a lint with `#[expect(..., reason = "...")]` on the item, never with `allow`
+# suppress a lint with `#[expect(..., reason = "...")]` on the item; see AGENTS.md
 allow_attributes = "deny"
 allow_attributes_without_reason = "deny"
 if_then_some_else_none = "deny"
