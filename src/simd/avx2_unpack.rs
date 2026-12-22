@@ -155,6 +155,28 @@ static PAIR_COUNTS: [[Vector; 2]; 2] = [
 #[repr(C, align(32))]
 struct Addresses([u32; 16]);
 
+/// The 16-byte windows at `address(low)` and `address(high)`, one per half.
+///
+/// # Safety
+///
+/// Both windows must lie in `bits`.
+#[inline]
+#[target_feature(enable = "avx2,bmi2")]
+unsafe fn windows(
+    bits: *const u8,
+    address: impl Fn(usize) -> usize,
+    low: usize,
+    high: usize,
+) -> __m256i {
+    // SAFETY: The caller checked that the windows lie in `bits`.
+    unsafe {
+        _mm256_inserti128_si256::<1>(
+            _mm256_castsi128_si256(_mm_loadu_si128(bits.add(address(low)).cast())),
+            _mm_loadu_si128(bits.add(address(high)).cast()),
+        )
+    }
+}
+
 /// What a step's prologue leaves for the step.
 #[derive(Clone, Copy)]
 struct Front {
@@ -230,6 +252,10 @@ unsafe fn unpack_u64<const SIGNED: bool>(
 #[expect(
     clippy::many_single_char_names,
     reason = "the names follow the layout notes at the top of the module"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one kernel, whose state stays in registers"
 )]
 unsafe fn unpack_u64_pow2<const SIGNED: bool>(
     syms: &[u8],
@@ -320,12 +346,7 @@ unsafe fn unpack_u64_pow2<const SIGNED: bool>(
             for p in 0..2 {
                 let fields: [__m256i; 2] = core::array::from_fn(|g| {
                     // SAFETY: The windows were checked against the end of `raw_bits`.
-                    let win = unsafe {
-                        _mm256_inserti128_si256::<1>(
-                            _mm256_castsi128_si256(_mm_loadu_si128(bits.add(a(4 * p + g)).cast())),
-                            _mm_loadu_si128(bits.add(a(4 * p + g + 2)).cast()),
-                        )
-                    };
+                    let win = unsafe { windows(bits, a, 4 * p + g, 4 * p + g + 2) };
                     let take = _mm256_add_epi8(
                         opaque(_mm256_shuffle_epi8(bytes, pair_rows[p][g])),
                         qword_bytes,
@@ -369,8 +390,8 @@ unsafe fn unpack_u64_pow2<const SIGNED: bool>(
     i
 }
 
-/// Where the `u16` kernel takes widths and bounds from: a 16- or 32-entry table, the Pow2 rule,
-/// or gathered entries.
+/// Where the `u16` kernel takes widths and bounds from: a 16-entry table, the Pow2 rule, a
+/// 32-entry table, or gathered entries.
 const W16: u8 = 0;
 const WPOW2: u8 = 1;
 const W32: u8 = 2;
@@ -475,9 +496,9 @@ impl<T: Narrow> Kernel<T> for Avx2Bmi2 {
     }
 }
 
-/// Unpacks a block into the low 16 bits of each value, with bit 15 flipped when `SIGNED`. Returns the rows the vector loop decoded,
-/// or `None`, writing nothing, for a block of 2 GiB or more, whose byte addresses don't fit the
-/// 32-bit lanes.
+/// Unpacks a block into the low 16 bits of each value, with bit 15 flipped when `SIGNED`.
+/// Returns the rows the vector loop decoded, or `None`, writing nothing, for a block of 2 GiB or
+/// more, whose byte addresses don't fit the 32-bit lanes.
 ///
 /// # Safety
 ///
@@ -500,7 +521,8 @@ unsafe fn unpack_u16<const SIGNED: bool>(
         (_, ..=32) => unpack_u16_with::<SIGNED, W32>,
         _ => unpack_u16_with::<SIGNED, WGATHER>,
     };
-    // SAFETY: As in `unpack_u64`.
+    // SAFETY: The caller upholds the block requirements, and each arm only reads the table
+    // entries that the shape covers.
     Some(unsafe { unpack(syms, lane_byte_offs, raw_bits, luts, shape.bins, dst) })
 }
 
@@ -511,6 +533,10 @@ unsafe fn unpack_u16<const SIGNED: bool>(
 #[expect(
     clippy::many_single_char_names,
     reason = "the names follow the layout notes at the top of the module"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one kernel, whose state stays in registers"
 )]
 unsafe fn unpack_u16_with<const SIGNED: bool, const W: u8>(
     syms: &[u8],
@@ -550,11 +576,8 @@ unsafe fn unpack_u16_with<const SIGNED: bool, const W: u8>(
     let one = _mm256_set1_epi32(1);
     let low16 = _mm256_set1_epi32(0xffff);
 
-    let byte_at = lane_byte_offs.map(|o| o as i32);
-    let mut at = _mm256_setr_epi32(
-        byte_at[0], byte_at[1], byte_at[2], byte_at[3], byte_at[0], byte_at[1], byte_at[2],
-        byte_at[3],
-    );
+    let [a, b, c, d] = lane_byte_offs.map(|o| o as i32);
+    let mut at = _mm256_setr_epi32(a, b, c, d, a, b, c, d);
     let mut bit = _mm256_set1_epi32(0);
     let mut addresses = Addresses([0; 16]);
     let slots = addresses.0.as_mut_ptr();
@@ -629,12 +652,7 @@ unsafe fn unpack_u16_with<const SIGNED: bool, const W: u8>(
             }
             let rows: [__m256i; 2] = core::array::from_fn(|k| {
                 // SAFETY: The windows were checked against the end of `raw_bits`.
-                let win = unsafe {
-                    _mm256_inserti128_si256::<1>(
-                        _mm256_castsi128_si256(_mm_loadu_si128(bits.add(a(2 * k)).cast())),
-                        _mm_loadu_si128(bits.add(a(2 * k + 1)).cast()),
-                    )
-                };
+                let win = unsafe { windows(bits, a, 2 * k, 2 * k + 1) };
                 let take = _mm256_add_epi8(
                     opaque(_mm256_shuffle_epi8(c.bytes, lane_bytes[k])),
                     byte_steps,
