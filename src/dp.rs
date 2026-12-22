@@ -135,18 +135,14 @@ pub fn learn_bins_dp(
     };
     // Walk the partition backwards, filling gaps between sampled ranges.
     let mut j = m;
-    if sample[sn - 1] < global_max {
-        push(sample[sn - 1] + 1, global_max);
+    if last[m] < global_max {
+        push(last[m] + 1, global_max);
     }
     while j > 0 {
         let l = parent[j];
-        let lo = sample[offsets[l]];
-        push(lo, sample[offsets[j] - 1]);
-        let gap_lo = if l == 0 {
-            global_min
-        } else {
-            sample[offsets[l] - 1] + 1
-        };
+        let lo = first[l];
+        push(lo, last[j]);
+        let gap_lo = if l == 0 { global_min } else { last[l] + 1 };
         if gap_lo < lo {
             push(gap_lo, lo - 1);
         }
