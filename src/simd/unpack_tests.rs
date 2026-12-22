@@ -67,7 +67,7 @@ fn laid_out(rng: &mut StdRng, luts: &DecodeLuts, ids: Vec<u8>, order: [usize; 4]
 
 fn check(luts: &DecodeLuts, b: &Block) {
     let mut want = vec![0u64; b.ids.len()];
-    // SAFETY: `block` sized the lanes from the IDs' widths and added 16 bytes of padding.
+    // SAFETY: `laid_out` sized the lanes from the IDs' widths and added 16 bytes of padding.
     unsafe {
         unpack_scalar(
             &b.ids,
