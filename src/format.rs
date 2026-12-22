@@ -397,6 +397,10 @@ impl<'a> BinnedParts<'a> {
     /// Checks every rule of format v1 that holds without decoding remainders.
     ///
     /// This reads every bin ID once. On success the column decodes without `unsafe`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first rule that the column breaks.
     pub fn validate(&self) -> Result<Validated<'a>, FormatError> {
         let unknown = self.features & !KNOWN_FEATURES;
         if unknown != 0 {
@@ -608,6 +612,10 @@ impl<'a> Validated<'a> {
 
     /// Checks the per-row rules: each value lies in its bin without wrapping, below the next
     /// bin's lower bound, and within the value type.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormatError::ValueOutOfRange`] for the first row that breaks a rule.
     pub fn check_values(&self) -> Result<(), FormatError> {
         let parts = &self.parts;
         let max = parts.value_type.max_ordered(parts.tz);
@@ -628,6 +636,10 @@ impl<'a> Validated<'a> {
     }
 
     /// Decodes a `u8`, `u16`, `u32` or `u64` column.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormatError::WrongValueType`] for any other value type.
     pub fn decode_u64(&self) -> Result<Vec<u64>, FormatError> {
         let value_type = self.parts.value_type;
         if value_type.is_float() || value_type.is_signed_int() {
@@ -637,6 +649,10 @@ impl<'a> Validated<'a> {
     }
 
     /// Decodes an `i8`, `i16`, `i32` or `i64` column.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormatError::WrongValueType`] for any other value type.
     pub fn decode_i64(&self) -> Result<Vec<i64>, FormatError> {
         let value_type = self.parts.value_type;
         if !value_type.is_signed_int() {
@@ -656,6 +672,10 @@ impl<'a> Validated<'a> {
     }
 
     /// Decodes an `f64` column.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormatError::WrongValueType`] for any other value type.
     pub fn decode_f64(&self) -> Result<Vec<f64>, FormatError> {
         if self.parts.value_type != ValueType::F64 {
             return Err(FormatError::WrongValueType(self.parts.value_type));
@@ -670,6 +690,10 @@ impl<'a> Validated<'a> {
     }
 
     /// Decodes an `f32` column.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormatError::WrongValueType`] for any other value type.
     pub fn decode_f32(&self) -> Result<Vec<f32>, FormatError> {
         if self.parts.value_type != ValueType::F32 {
             return Err(FormatError::WrongValueType(self.parts.value_type));
@@ -684,6 +708,10 @@ impl<'a> Validated<'a> {
     }
 
     /// Decodes an `f16` column to its binary16 bit patterns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormatError::WrongValueType`] for any other value type.
     pub fn decode_f16_bits(&self) -> Result<Vec<u16>, FormatError> {
         if self.parts.value_type != ValueType::F16 {
             return Err(FormatError::WrongValueType(self.parts.value_type));
@@ -836,7 +864,10 @@ mod tests {
             },
             FormatError::Pow2TableNotEmpty,
         );
+    }
 
+    #[test]
+    fn rejects_bad_explicit_tables() {
         let explicit = BinnedParts {
             table: TableKind::Explicit,
             lowers: &[0, 10],
