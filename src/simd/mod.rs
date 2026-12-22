@@ -4,12 +4,12 @@
 //! ISA-specific SIMD kernels for 4-way interleaved packing and unpacking.
 //!
 //! On x86-64, AVX-512 with VBMI2 unpacks `u64` and `i64` remainders of up to
-//! 57 bits, and 32- and 16-bit outputs whose remainders fit them. AVX2 does so
-//! for `u64` and `i64` with Pow2 tables, and BMI2 extracts the rest and wide
-//! unshifted float remainders. AVX2 and AVX-512 also vectorize the float
-//! conversion when each remainder fits in a single unaligned word. Zero-width
-//! dictionaries of at most eight (AVX2) or sixteen (AVX-512F) entries use
-//! permutations.
+//! 57 bits, and 32- and 16-bit outputs whose remainders fit them. AVX2 with
+//! BMI2 does so for `u64` and `i64` with Pow2 tables, and for `u16` and `i16`
+//! with any table. BMI2 extracts the rest and wide unshifted float remainders.
+//! AVX2 and AVX-512 also vectorize the float conversion when each remainder
+//! fits in a single unaligned word. Zero-width dictionaries of at most eight
+//! (AVX2) or sixteen (AVX-512F) entries use permutations.
 
 use crate::pack::DecodeLuts;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
