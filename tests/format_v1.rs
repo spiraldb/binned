@@ -7,8 +7,6 @@
 //! Add or change a case in [`cases`] and run `cargo test --test format_v1 -- --ignored bless` to
 //! rewrite every file, so a format change shows up as a diff of the vectors.
 
-#![expect(clippy::tests_outside_test_module, reason = "integration test crate")]
-
 mod common;
 
 use std::collections::BTreeMap;
@@ -29,7 +27,6 @@ use binned::encode_u64_pow2;
 use binned::learn_bins_dp;
 use binned::pack_4way_from_ordered;
 use common::reference_ordered;
-use common::to_ordered;
 
 /// One stored column.
 struct Vector {
@@ -145,6 +142,22 @@ impl Vector {
             raw_bits: hex("raw_bits"),
             values: list_hex("values"),
         }
+    }
+}
+
+/// The forward bijection from a value's raw bits (zero-extended) to its ordered value `q`.
+fn to_ordered(value_type: ValueType, table: TableKind, tz: u8, bits: u64) -> u64 {
+    let width = u32::from(value_type.bit_width());
+    let ones = u64::MAX >> (64 - width);
+    if value_type.is_float() {
+        let negative = (bits >> (width - 1)) & 1 == 1;
+        let width_mask = ones >> tz;
+        let top_bit = 1u64 << (width - 1 - u32::from(tz));
+        (bits >> tz) ^ if negative { width_mask } else { top_bit }
+    } else if value_type.is_signed_int() && table == TableKind::Explicit {
+        bits ^ (1u64 << (width - 1))
+    } else {
+        bits
     }
 }
 
@@ -500,6 +513,7 @@ fn check_vector(name: &str, vector: &Vector) {
 }
 
 #[test]
+#[expect(clippy::tests_outside_test_module, reason = "integration test crate")]
 fn every_case_has_a_vector() {
     for (name, _) in cases() {
         assert!(
@@ -510,6 +524,7 @@ fn every_case_has_a_vector() {
 }
 
 #[test]
+#[expect(clippy::tests_outside_test_module, reason = "integration test crate")]
 fn vectors_decode_and_repack() {
     let mut count = 0;
     for entry in std::fs::read_dir(fixture_dir()).unwrap() {
@@ -523,6 +538,7 @@ fn vectors_decode_and_repack() {
 }
 
 #[test]
+#[expect(clippy::tests_outside_test_module, reason = "integration test crate")]
 fn cases_match_their_vectors() {
     // A changed case would no longer describe its vector. Learned bins may change between
     // releases, so this compares only cases whose bytes follow from the format alone.
@@ -539,6 +555,7 @@ fn cases_match_their_vectors() {
 }
 
 #[test]
+#[expect(clippy::tests_outside_test_module, reason = "integration test crate")]
 #[ignore = "rewrites every vector; run with --ignored bless"]
 fn bless() {
     std::fs::create_dir_all(fixture_dir()).unwrap();

@@ -3,11 +3,8 @@
 
 //! A reference reader written from `FORMAT.md` alone, sharing no code with the crate's decoders.
 
-#![allow(dead_code, reason = "each test crate uses a different subset")]
-
 use binned::BinnedParts;
 use binned::TableKind;
-use binned::ValueType;
 
 /// The implicit `Pow2` table, built from the spec: bin `b` starts at `0`, `1`, then `2^(b-1)`.
 pub fn pow2_table() -> (Vec<u64>, Vec<u8>) {
@@ -57,20 +54,4 @@ pub fn reference_ordered(parts: &BinnedParts<'_>) -> Vec<u64> {
         }
     }
     out
-}
-
-/// The forward bijection from a value's raw bits (zero-extended) to its ordered value `q`.
-pub fn to_ordered(value_type: ValueType, table: TableKind, tz: u8, bits: u64) -> u64 {
-    let width = u32::from(value_type.bit_width());
-    let ones = u64::MAX >> (64 - width);
-    if value_type.is_float() {
-        let negative = (bits >> (width - 1)) & 1 == 1;
-        let width_mask = ones >> tz;
-        let top_bit = 1u64 << (width - 1 - u32::from(tz));
-        (bits >> tz) ^ if negative { width_mask } else { top_bit }
-    } else if value_type.is_signed_int() && table == TableKind::Explicit {
-        bits ^ (1u64 << (width - 1))
-    } else {
-        bits
-    }
 }

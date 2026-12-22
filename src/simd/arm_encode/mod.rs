@@ -4,8 +4,6 @@
 //! Narrow `Pow2` packing: classify four values with CLZ, then pack two quads
 //! into four independent 64-bit bit buffers.
 
-#![expect(clippy::inline_always, reason = "keep SIMD bit buffers in registers")]
-
 mod sve;
 
 pub(super) use sve::pack_sve;
@@ -41,6 +39,7 @@ use core::arch::aarch64::vuzp1q_u32;
 /// Classifies four values known to fit in 29 bits, returning symbols,
 /// remainder widths, and remainders.
 #[inline(always)]
+#[expect(clippy::inline_always, reason = "keep SIMD bit buffers in registers")]
 unsafe fn classify(ptr: *const u64) -> (uint32x4_t, uint32x4_t, uint32x4_t) {
     // SAFETY: Caller guarantees four readable values, all less than 2^29.
     // On little-endian targets, UZP1 selects the low u32 from each u64.
@@ -54,6 +53,7 @@ unsafe fn classify(ptr: *const u64) -> (uint32x4_t, uint32x4_t, uint32x4_t) {
 }
 
 #[inline(always)]
+#[expect(clippy::inline_always, reason = "keep SIMD bit buffers in registers")]
 unsafe fn pack_pair(
     a: uint64x2_t,
     b: uint64x2_t,

@@ -3,8 +3,6 @@
 
 //! Hegel property-based test suite for `binned`'s `Pow2` and DP-learned codecs.
 
-#![expect(clippy::tests_outside_test_module, reason = "integration test crate")]
-
 mod common;
 
 use binned::BinnedParts;
@@ -77,6 +75,7 @@ fn decode_u64(enc: &EncodedBinned, luts: &DecodeLuts, block_size: usize) -> Vec<
 }
 
 #[hegel::test(prop_settings())]
+#[expect(clippy::tests_outside_test_module, reason = "integration test crate")]
 fn prop_u64_pow2_and_learned_roundtrip(tc: TestCase) {
     let block_size = tc.draw(gs::sampled_from(vec![1usize, 7, 64, 256, 8192]));
     let vals: Vec<u64> = tc.draw(gs::vecs(gs::integers::<u64>()).max_size(600));
@@ -93,6 +92,7 @@ fn prop_u64_pow2_and_learned_roundtrip(tc: TestCase) {
 }
 
 #[hegel::test(prop_settings())]
+#[expect(clippy::tests_outside_test_module, reason = "integration test crate")]
 fn prop_i64_and_floats_roundtrip(tc: TestCase) {
     let block_size = tc.draw(gs::sampled_from(vec![3usize, 32, 128, 8192]));
     let i64_vals: Vec<i64> = tc.draw(gs::vecs(gs::integers::<i64>()).max_size(400));
@@ -143,6 +143,7 @@ fn prop_i64_and_floats_roundtrip(tc: TestCase) {
 /// Packs random tables and values, optionally corrupts one stream, and checks that anything
 /// `validate` accepts decodes like the reference reader without touching memory out of bounds.
 #[hegel::test(prop_settings())]
+#[expect(clippy::tests_outside_test_module, reason = "integration test crate")]
 fn prop_validated_columns_decode_like_the_reference(tc: TestCase) {
     let small = |tc: &TestCase, n: usize| tc.draw(gs::integers::<usize>()) % n;
     let value_type = ValueType::ALL[small(&tc, ValueType::ALL.len())];

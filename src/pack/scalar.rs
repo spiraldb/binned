@@ -3,11 +3,6 @@
 
 //! Scalar bin lookup and four-lane packing for explicit tables.
 
-#![expect(
-    clippy::cast_ptr_alignment,
-    reason = "all u64/u128 pointer casts use read_unaligned/write_unaligned"
-)]
-
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -18,6 +13,10 @@ use crate::dp::find_bin_256;
 pub(crate) unsafe fn write_bits_u128(ptr: *mut u8, bit_off: usize, delta: u64) {
     // SAFETY: Caller guarantees `ptr` has >= 16 bytes slack past `bit_off >> 3`.
     unsafe {
+        #[expect(
+            clippy::cast_ptr_alignment,
+            reason = "only used for unaligned accesses"
+        )]
         let p = ptr.add(bit_off >> 3).cast::<u128>();
         p.write_unaligned(p.read_unaligned() | (u128::from(delta) << (bit_off & 7)));
     }
