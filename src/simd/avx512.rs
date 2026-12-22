@@ -38,16 +38,12 @@ use crate::pack::decode::unpack_fixed;
 /// Decodes 2 consecutive quads (8 elements) into a single AVX-512 `__m512i`.
 #[inline]
 #[target_feature(enable = "avx512f")]
-#[allow(clippy::too_many_arguments)]
 unsafe fn decode_oct_avx512(
     syms: &[u8],
     base: usize,
     raw_ptr: *const u8,
     luts: &DecodeLuts,
-    bo0: &mut usize,
-    bo1: &mut usize,
-    bo2: &mut usize,
-    bo3: &mut usize,
+    bits: &mut [usize; 4],
 ) -> __m512i {
     // SAFETY: Caller guarantees `base + 7 < syms.len()` and `raw_ptr` has >= 16B trailing slack.
     unsafe {
@@ -57,20 +53,20 @@ unsafe fn decode_oct_avx512(
         let s2 = usize::from(*syms.get_unchecked(base + 2));
         let s3 = usize::from(*syms.get_unchecked(base + 3));
 
-        let w0 = raw_ptr.add(*bo0 >> 3).cast::<u64>().read_unaligned();
-        let w1 = raw_ptr.add(*bo1 >> 3).cast::<u64>().read_unaligned();
-        let w2 = raw_ptr.add(*bo2 >> 3).cast::<u64>().read_unaligned();
-        let w3 = raw_ptr.add(*bo3 >> 3).cast::<u64>().read_unaligned();
+        let w0 = raw_ptr.add(bits[0] >> 3).cast::<u64>().read_unaligned();
+        let w1 = raw_ptr.add(bits[1] >> 3).cast::<u64>().read_unaligned();
+        let w2 = raw_ptr.add(bits[2] >> 3).cast::<u64>().read_unaligned();
+        let w3 = raw_ptr.add(bits[3] >> 3).cast::<u64>().read_unaligned();
 
-        let sh0 = (*bo0 & 7) as i64;
-        let sh1 = (*bo1 & 7) as i64;
-        let sh2 = (*bo2 & 7) as i64;
-        let sh3 = (*bo3 & 7) as i64;
+        let sh0 = (bits[0] & 7) as i64;
+        let sh1 = (bits[1] & 7) as i64;
+        let sh2 = (bits[2] & 7) as i64;
+        let sh3 = (bits[3] & 7) as i64;
 
-        *bo0 += usize::from(*luts.eb.get_unchecked(s0));
-        *bo1 += usize::from(*luts.eb.get_unchecked(s1));
-        *bo2 += usize::from(*luts.eb.get_unchecked(s2));
-        *bo3 += usize::from(*luts.eb.get_unchecked(s3));
+        bits[0] += usize::from(*luts.eb.get_unchecked(s0));
+        bits[1] += usize::from(*luts.eb.get_unchecked(s1));
+        bits[2] += usize::from(*luts.eb.get_unchecked(s2));
+        bits[3] += usize::from(*luts.eb.get_unchecked(s3));
 
         // Quad 1
         let s4 = usize::from(*syms.get_unchecked(base + 4));
@@ -78,20 +74,20 @@ unsafe fn decode_oct_avx512(
         let s6 = usize::from(*syms.get_unchecked(base + 6));
         let s7 = usize::from(*syms.get_unchecked(base + 7));
 
-        let w4 = raw_ptr.add(*bo0 >> 3).cast::<u64>().read_unaligned();
-        let w5 = raw_ptr.add(*bo1 >> 3).cast::<u64>().read_unaligned();
-        let w6 = raw_ptr.add(*bo2 >> 3).cast::<u64>().read_unaligned();
-        let w7 = raw_ptr.add(*bo3 >> 3).cast::<u64>().read_unaligned();
+        let w4 = raw_ptr.add(bits[0] >> 3).cast::<u64>().read_unaligned();
+        let w5 = raw_ptr.add(bits[1] >> 3).cast::<u64>().read_unaligned();
+        let w6 = raw_ptr.add(bits[2] >> 3).cast::<u64>().read_unaligned();
+        let w7 = raw_ptr.add(bits[3] >> 3).cast::<u64>().read_unaligned();
 
-        let sh4 = (*bo0 & 7) as i64;
-        let sh5 = (*bo1 & 7) as i64;
-        let sh6 = (*bo2 & 7) as i64;
-        let sh7 = (*bo3 & 7) as i64;
+        let sh4 = (bits[0] & 7) as i64;
+        let sh5 = (bits[1] & 7) as i64;
+        let sh6 = (bits[2] & 7) as i64;
+        let sh7 = (bits[3] & 7) as i64;
 
-        *bo0 += usize::from(*luts.eb.get_unchecked(s4));
-        *bo1 += usize::from(*luts.eb.get_unchecked(s5));
-        *bo2 += usize::from(*luts.eb.get_unchecked(s6));
-        *bo3 += usize::from(*luts.eb.get_unchecked(s7));
+        bits[0] += usize::from(*luts.eb.get_unchecked(s4));
+        bits[1] += usize::from(*luts.eb.get_unchecked(s5));
+        bits[2] += usize::from(*luts.eb.get_unchecked(s6));
+        bits[3] += usize::from(*luts.eb.get_unchecked(s7));
 
         let w = _mm512_set_epi64(
             w7 as i64, w6 as i64, w5 as i64, w4 as i64, w3 as i64, w2 as i64, w1 as i64, w0 as i64,
@@ -124,16 +120,12 @@ unsafe fn decode_oct_avx512(
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
 unsafe fn decode_tail_u64(
     syms: &[u8],
     start: usize,
     raw_ptr: *const u8,
     luts: &DecodeLuts,
-    bo0: &mut usize,
-    bo1: &mut usize,
-    bo2: &mut usize,
-    bo3: &mut usize,
+    bits: &mut [usize; 4],
     mut write: impl FnMut(usize, u64),
 ) {
     let blen = syms.len();
@@ -145,48 +137,48 @@ unsafe fn decode_tail_u64(
             let s1 = usize::from(*syms.get_unchecked(pos + 1));
             let s2 = usize::from(*syms.get_unchecked(pos + 2));
             let s3 = usize::from(*syms.get_unchecked(pos + 3));
-            let w0 = raw_ptr.add(*bo0 >> 3).cast::<u64>().read_unaligned();
-            let w1 = raw_ptr.add(*bo1 >> 3).cast::<u64>().read_unaligned();
-            let w2 = raw_ptr.add(*bo2 >> 3).cast::<u64>().read_unaligned();
-            let w3 = raw_ptr.add(*bo3 >> 3).cast::<u64>().read_unaligned();
+            let w0 = raw_ptr.add(bits[0] >> 3).cast::<u64>().read_unaligned();
+            let w1 = raw_ptr.add(bits[1] >> 3).cast::<u64>().read_unaligned();
+            let w2 = raw_ptr.add(bits[2] >> 3).cast::<u64>().read_unaligned();
+            let w3 = raw_ptr.add(bits[3] >> 3).cast::<u64>().read_unaligned();
             write(
                 pos,
                 luts.lo
                     .get_unchecked(s0)
-                    .wrapping_add((w0 >> (*bo0 & 7)) & *luts.mask.get_unchecked(s0)),
+                    .wrapping_add((w0 >> (bits[0] & 7)) & *luts.mask.get_unchecked(s0)),
             );
             write(
                 pos + 1,
                 luts.lo
                     .get_unchecked(s1)
-                    .wrapping_add((w1 >> (*bo1 & 7)) & *luts.mask.get_unchecked(s1)),
+                    .wrapping_add((w1 >> (bits[1] & 7)) & *luts.mask.get_unchecked(s1)),
             );
             write(
                 pos + 2,
                 luts.lo
                     .get_unchecked(s2)
-                    .wrapping_add((w2 >> (*bo2 & 7)) & *luts.mask.get_unchecked(s2)),
+                    .wrapping_add((w2 >> (bits[2] & 7)) & *luts.mask.get_unchecked(s2)),
             );
             write(
                 pos + 3,
                 luts.lo
                     .get_unchecked(s3)
-                    .wrapping_add((w3 >> (*bo3 & 7)) & *luts.mask.get_unchecked(s3)),
+                    .wrapping_add((w3 >> (bits[3] & 7)) & *luts.mask.get_unchecked(s3)),
             );
-            *bo0 += usize::from(*luts.eb.get_unchecked(s0));
-            *bo1 += usize::from(*luts.eb.get_unchecked(s1));
-            *bo2 += usize::from(*luts.eb.get_unchecked(s2));
-            *bo3 += usize::from(*luts.eb.get_unchecked(s3));
+            bits[0] += usize::from(*luts.eb.get_unchecked(s0));
+            bits[1] += usize::from(*luts.eb.get_unchecked(s1));
+            bits[2] += usize::from(*luts.eb.get_unchecked(s2));
+            bits[3] += usize::from(*luts.eb.get_unchecked(s3));
             pos += 4;
         }
         for i in pos..blen {
             let s = usize::from(*syms.get_unchecked(i));
-            let w = raw_ptr.add(*bo0 >> 3).cast::<u64>().read_unaligned();
+            let w = raw_ptr.add(bits[0] >> 3).cast::<u64>().read_unaligned();
             let u = luts
                 .lo
                 .get_unchecked(s)
-                .wrapping_add((w >> (*bo0 & 7)) & *luts.mask.get_unchecked(s));
-            *bo0 += usize::from(*luts.eb.get_unchecked(s));
+                .wrapping_add((w >> (bits[0] & 7)) & *luts.mask.get_unchecked(s));
+            bits[0] += usize::from(*luts.eb.get_unchecked(s));
             write(i, u);
         }
     }
@@ -268,12 +260,12 @@ pub(crate) unsafe fn unpack_block_4way_f64_avx512(
     let octs = blen / 8;
     let raw_ptr = raw_bits.as_ptr();
     let dst_ptr = dst.as_mut_ptr();
-    let (mut bo0, mut bo1, mut bo2, mut bo3) = (
+    let mut bits = [
         lane_byte_offs[0] * 8,
         lane_byte_offs[1] * 8,
         lane_byte_offs[2] * 8,
         lane_byte_offs[3] * 8,
-    );
+    ];
 
     if tz == 0 {
         let sign = _mm512_set1_epi64(i64::MIN);
@@ -282,24 +274,14 @@ pub(crate) unsafe fn unpack_block_4way_f64_avx512(
         unsafe {
             for o in 0..octs {
                 let base = o * 8;
-                let u = decode_oct_avx512(
-                    syms, base, raw_ptr, luts, &mut bo0, &mut bo1, &mut bo2, &mut bo3,
-                );
+                let u = decode_oct_avx512(syms, base, raw_ptr, luts, &mut bits);
                 let flipped = _mm512_xor_si512(u, sign);
                 let mask = _mm512_or_si512(_mm512_srav_epi64(flipped, shift63), sign);
                 _mm512_storeu_si512(dst_ptr.add(base).cast(), _mm512_xor_si512(u, mask));
             }
-            decode_tail_u64(
-                syms,
-                octs * 8,
-                raw_ptr,
-                luts,
-                &mut bo0,
-                &mut bo1,
-                &mut bo2,
-                &mut bo3,
-                |i, u| *dst.get_unchecked_mut(i) = ordered_to_f64_tz0(u),
-            );
+            decode_tail_u64(syms, octs * 8, raw_ptr, luts, &mut bits, |i, u| {
+                *dst.get_unchecked_mut(i) = ordered_to_f64_tz0(u);
+            });
         }
     } else {
         let width_mask = u64::MAX >> tz;
@@ -311,25 +293,15 @@ pub(crate) unsafe fn unpack_block_4way_f64_avx512(
         unsafe {
             for o in 0..octs {
                 let base = o * 8;
-                let u = decode_oct_avx512(
-                    syms, base, raw_ptr, luts, &mut bo0, &mut bo1, &mut bo2, &mut bo3,
-                );
+                let u = decode_oct_avx512(syms, base, raw_ptr, luts, &mut bits);
                 let has_top = _mm512_test_epi64_mask(u, tb_v);
                 let mask = _mm512_mask_mov_epi64(wm_v, has_top, tb_v);
                 let out = _mm512_sllv_epi64(_mm512_xor_si512(u, mask), shift_v);
                 _mm512_storeu_si512(dst_ptr.add(base).cast(), out);
             }
-            decode_tail_u64(
-                syms,
-                octs * 8,
-                raw_ptr,
-                luts,
-                &mut bo0,
-                &mut bo1,
-                &mut bo2,
-                &mut bo3,
-                |i, u| *dst.get_unchecked_mut(i) = ordered_quant_to_f64(u, tz, width_mask, top_bit),
-            );
+            decode_tail_u64(syms, octs * 8, raw_ptr, luts, &mut bits, |i, u| {
+                *dst.get_unchecked_mut(i) = ordered_quant_to_f64(u, tz, width_mask, top_bit);
+            });
         }
     }
 }
