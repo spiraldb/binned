@@ -27,6 +27,32 @@ use crate::float::ordered_quant_to_f64;
 use crate::float::ordered_to_f64_tz0;
 use crate::pack::DecodeLuts;
 
+/// Decodes one row of a lane and moves the lane's cursor past it.
+///
+/// # Safety
+///
+/// `*bit` addresses a remainder of at most 57 bits in a lane of `raw_ptr` with 16 bytes of
+/// trailing slack.
+#[inline]
+pub(super) unsafe fn decode_row(
+    id: u8,
+    raw_ptr: *const u8,
+    luts: &DecodeLuts,
+    bit: &mut usize,
+) -> u64 {
+    let s = usize::from(id);
+    // SAFETY: The caller guarantees the slack, and the tables have 256 entries.
+    unsafe {
+        let w = raw_ptr.add(*bit >> 3).cast::<u64>().read_unaligned();
+        let u = luts
+            .lo
+            .get_unchecked(s)
+            .wrapping_add((w >> (*bit & 7)) & *luts.mask.get_unchecked(s));
+        *bit += usize::from(*luts.eb.get_unchecked(s));
+        u
+    }
+}
+
 /// Decodes one quad `(s0, s1, s2, s3)` into a single AVX2 `__m256i` (4 `u64` lanes).
 #[inline]
 #[target_feature(enable = "avx2")]
@@ -117,13 +143,7 @@ pub(crate) unsafe fn unpack_block_4way_f64_avx2(
                 );
             }
             for i in (quads * 4)..blen {
-                let s = usize::from(*syms.get_unchecked(i));
-                let w = raw_ptr.add(bits[0] >> 3).cast::<u64>().read_unaligned();
-                let u = luts
-                    .lo
-                    .get_unchecked(s)
-                    .wrapping_add((w >> (bits[0] & 7)) & *luts.mask.get_unchecked(s));
-                bits[0] += usize::from(*luts.eb.get_unchecked(s));
+                let u = decode_row(*syms.get_unchecked(i), raw_ptr, luts, &mut bits[0]);
                 *dst.get_unchecked_mut(i) = ordered_to_f64_tz0(u);
             }
         }
@@ -144,13 +164,7 @@ pub(crate) unsafe fn unpack_block_4way_f64_avx2(
                 _mm256_storeu_si256(dst_ptr.add(base).cast::<__m256i>(), out);
             }
             for i in (quads * 4)..blen {
-                let s = usize::from(*syms.get_unchecked(i));
-                let w = raw_ptr.add(bits[0] >> 3).cast::<u64>().read_unaligned();
-                let u = luts
-                    .lo
-                    .get_unchecked(s)
-                    .wrapping_add((w >> (bits[0] & 7)) & *luts.mask.get_unchecked(s));
-                bits[0] += usize::from(*luts.eb.get_unchecked(s));
+                let u = decode_row(*syms.get_unchecked(i), raw_ptr, luts, &mut bits[0]);
                 *dst.get_unchecked_mut(i) = ordered_quant_to_f64(u, tz, width_mask, top_bit);
             }
         }
