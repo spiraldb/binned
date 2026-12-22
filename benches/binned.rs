@@ -7,6 +7,7 @@ use binned::DEFAULT_BLOCK_SIZE;
 use binned::DecodeLuts;
 use binned::POW2_EBITS;
 use binned::POW2_LOWERS;
+use binned::ValueType;
 use binned::encode_f64_learned;
 use binned::encode_u64_learned;
 use binned::encode_u64_pow2;
@@ -111,6 +112,28 @@ fn f64_learned_decode(bencher: Bencher) {
             }
             divan::black_box(&out);
         });
+}
+
+/// Benchmarks the structural checks a reader runs before decoding an untrusted column.
+fn bench_validate(bencher: Bencher, block_size: usize) {
+    let input = gen_u64_skewed();
+    let enc = encode_u64_learned(&input, block_size);
+    let parts = enc.parts(ValueType::U64, block_size as u32);
+    assert!(parts.validate().is_ok());
+    bencher
+        .counter(divan::counter::ItemsCount::new(input.len()))
+        .bench_local(|| divan::black_box(divan::black_box(&parts).validate().is_ok()));
+}
+
+#[divan::bench(name = concat!("validate_block8192", env!("BINNED_BENCH_SUFFIX")))]
+fn validate_block8192(bencher: Bencher) {
+    bench_validate(bencher, DEFAULT_BLOCK_SIZE);
+}
+
+/// Small blocks spend a larger share of the time on lane offsets.
+#[divan::bench(name = concat!("validate_block64", env!("BINNED_BENCH_SUFFIX")))]
+fn validate_block64(bencher: Bencher) {
+    bench_validate(bencher, 64);
 }
 
 /// The widest remainder in the grid, which every kernel takes.
