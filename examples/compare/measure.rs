@@ -5,12 +5,32 @@ use std::hint::black_box;
 use std::time::Duration;
 use std::time::Instant;
 
+use crate::Metrics;
+
 /// Minimum timing window per codec measurement.
 const MIN_BENCH_TIME: Duration = Duration::from_millis(80);
 /// Minimum timed iterations per codec measurement.
 const MIN_ITERS: usize = 5;
 
-pub(super) fn time_median<T>(mut f: impl FnMut() -> T) -> Duration {
+impl Metrics {
+    /// Times `encode` and `decode` over a column of `rows` 64-bit values stored in
+    /// `encoded_bytes`.
+    pub(super) fn measure<E, D>(
+        rows: usize,
+        encoded_bytes: usize,
+        encode: impl FnMut() -> E,
+        decode: impl FnMut() -> D,
+    ) -> Self {
+        let raw_bytes = rows * 8;
+        Self {
+            bpv: encoded_bytes as f64 * 8.0 / rows as f64,
+            enc_gbs: to_gbs(raw_bytes, time_median(encode)),
+            dec_gbs: to_gbs(raw_bytes, time_median(decode)),
+        }
+    }
+}
+
+fn time_median<T>(mut f: impl FnMut() -> T) -> Duration {
     // One warmup iteration.
     black_box(f());
     let mut times = Vec::with_capacity(16);
@@ -27,7 +47,7 @@ pub(super) fn time_median<T>(mut f: impl FnMut() -> T) -> Duration {
     times[times.len() / 2]
 }
 
-pub(super) fn to_gbs(raw_bytes: usize, dur: Duration) -> f64 {
+fn to_gbs(raw_bytes: usize, dur: Duration) -> f64 {
     let secs = dur.as_secs_f64();
     if secs <= 0.0 {
         0.0

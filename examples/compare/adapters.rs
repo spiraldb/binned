@@ -6,6 +6,9 @@ use std::hint::black_box;
 use binned::DEFAULT_BLOCK_SIZE;
 use binned::DecodeLuts;
 use binned::EncodedBinned;
+use binned::POW2_EBITS;
+use binned::POW2_LOWERS;
+use binned::TableKind;
 use binned::read_lane_offsets;
 use binned::unpack_block_4way_f64;
 use binned::unpack_block_4way_i64;
@@ -19,8 +22,6 @@ use pco::standalone::simple_compress;
 use pco::standalone::simple_decompress;
 
 use crate::Metrics;
-use crate::measure::time_median;
-use crate::measure::to_gbs;
 
 pub(super) struct FlU8Packed {
     len: usize,
@@ -169,8 +170,8 @@ impl FlForU64 {
     }
 }
 
-pub(super) fn binned_meta_and_raw_bytes(enc: &EncodedBinned) -> usize {
-    let table_bytes = if enc.table == binned::TableKind::Pow2 {
+fn binned_meta_and_raw_bytes(enc: &EncodedBinned) -> usize {
+    let table_bytes = if enc.table == TableKind::Pow2 {
         0
     } else {
         enc.lowers.len() * 8 + enc.ebits.len()
@@ -239,6 +240,70 @@ pub(super) fn decode_binned_f64(
     });
 }
 
+/// Measures `binned` with raw bin IDs and, unless `--binned-only` is set, with `FastLanes`
+/// bitpacked bin IDs.
+pub(super) fn bench_binned<T: Copy + Default>(
+    name: &str,
+    input: &[T],
+    to_bytes: fn(T) -> [u8; 8],
+    encode: impl Fn(&[T]) -> EncodedBinned,
+    decode: impl Fn(&EncodedBinned, &[u8], &DecodeLuts, &mut [T]),
+) -> Vec<Metrics> {
+    let n = input.len();
+    // Compare bytes, so that NaNs and signed zeros have to match exactly.
+    let matches_input = |out: &[T]| {
+        out.iter()
+            .copied()
+            .map(to_bytes)
+            .eq(input.iter().copied().map(to_bytes))
+    };
+
+    // binned-raw
+    let enc = encode(input);
+    let luts = if enc.table == TableKind::Pow2 {
+        DecodeLuts::from_slices(&POW2_LOWERS, &POW2_EBITS)
+    } else {
+        DecodeLuts::from_slices(&enc.lowers, &enc.ebits)
+    };
+    let mut out = vec![T::default(); n];
+    decode(&enc, &enc.bin_ids, &luts, &mut out);
+    assert!(matches_input(&out), "binned-raw roundtrip failed on {name}");
+    let mut metrics = vec![Metrics::measure(
+        n,
+        binned_meta_and_raw_bytes(&enc) + enc.bin_ids.len(),
+        || encode(black_box(input)),
+        || {
+            decode(&enc, black_box(&enc.bin_ids), &luts, &mut out);
+            out[0]
+        },
+    )];
+    if *crate::BINNED_ONLY {
+        return metrics;
+    }
+
+    // binned + fastlanes(bp u8)
+    let syms_fl = fl_pack_u8(&enc.bin_ids);
+    let mut syms_buf = vec![0u8; n];
+    fl_unpack_u8(&syms_fl, &mut syms_buf);
+    decode(&enc, &syms_buf, &luts, &mut out);
+    assert!(matches_input(&out), "binned+fl roundtrip failed on {name}");
+    metrics.push(Metrics::measure(
+        n,
+        binned_meta_and_raw_bytes(&enc) + syms_fl.total_bytes(),
+        || {
+            let enc = encode(black_box(input));
+            let s = fl_pack_u8(&enc.bin_ids);
+            (enc, s)
+        },
+        || {
+            fl_unpack_u8(black_box(&syms_fl), &mut syms_buf);
+            decode(&enc, &syms_buf, &luts, &mut out);
+            out[0]
+        },
+    ));
+    metrics
+}
+
 pub(super) fn bench_baselines<T: Number>(input: &[T], to_bytes: fn(T) -> [u8; 8]) -> [Metrics; 5] {
     let bytes: Vec<_> = input.iter().copied().flat_map(to_bytes).collect();
     let raw_bytes = bytes.len();
@@ -252,33 +317,23 @@ pub(super) fn bench_baselines<T: Number>(input: &[T], to_bytes: fn(T) -> [u8; 8]
                 .eq(bytes.iter().copied()),
             "Pcodec roundtrip failed"
         );
-        Metrics {
-            bpv: compressed.len() as f64 * 8.0 / input.len() as f64,
-            enc_gbs: to_gbs(
-                raw_bytes,
-                time_median(|| simple_compress(black_box(input), &config).unwrap()),
-            ),
-            dec_gbs: to_gbs(
-                raw_bytes,
-                time_median(|| simple_decompress::<T>(black_box(&compressed)).unwrap()),
-            ),
-        }
+        Metrics::measure(
+            input.len(),
+            compressed.len(),
+            || simple_compress(black_box(input), &config).unwrap(),
+            || simple_decompress::<T>(black_box(&compressed)).unwrap(),
+        )
     };
     let zstd = |level| {
         let compressed = zstd::bulk::compress(&bytes, level).unwrap();
         let decoded = zstd::bulk::decompress(&compressed, raw_bytes).unwrap();
         assert_eq!(decoded, bytes, "Zstd level {level} roundtrip failed");
-        Metrics {
-            bpv: compressed.len() as f64 * 8.0 / input.len() as f64,
-            enc_gbs: to_gbs(
-                raw_bytes,
-                time_median(|| zstd::bulk::compress(black_box(&bytes), level).unwrap()),
-            ),
-            dec_gbs: to_gbs(
-                raw_bytes,
-                time_median(|| zstd::bulk::decompress(black_box(&compressed), raw_bytes).unwrap()),
-            ),
-        }
+        Metrics::measure(
+            input.len(),
+            compressed.len(),
+            || zstd::bulk::compress(black_box(&bytes), level).unwrap(),
+            || zstd::bulk::decompress(black_box(&compressed), raw_bytes).unwrap(),
+        )
     };
     [
         pcodec(ChunkConfig::default().with_delta_spec(DeltaSpec::NoOp)),
