@@ -97,29 +97,33 @@ pub(super) fn gen_f64_continuous() -> Vec<f64> {
         .collect()
 }
 
-pub(super) fn load_u64_file(path: &Path) -> Vec<u64> {
-    let bytes = fs::read(path).unwrap();
-    let count = (bytes.len() / 8).min(MAX_REAL_ROWS);
-    bytes[..count * 8]
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|&c| u64::from_le_bytes(c))
-        .collect()
+/// Loads each column of at least 1024 values from the `ext` files in `dir`, with its file stem.
+pub(super) fn load_columns<T>(
+    dir: &Path,
+    ext: &str,
+    from_le_bytes: fn([u8; 8]) -> T,
+) -> impl Iterator<Item = (String, Vec<T>)> {
+    list_files_with_ext(dir, ext)
+        .into_iter()
+        .filter_map(move |path| {
+            let bytes = fs::read(&path).expect("failed to read a column file");
+            let vals: Vec<T> = bytes
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .take(MAX_REAL_ROWS)
+                .map(|&c| from_le_bytes(c))
+                .collect();
+            let stem = path
+                .file_stem()
+                .expect("listed files have a name")
+                .to_string_lossy()
+                .into_owned();
+            (vals.len() >= 1024).then_some((stem, vals))
+        })
 }
 
-pub(super) fn load_f64_file(path: &Path) -> Vec<f64> {
-    let bytes = fs::read(path).unwrap();
-    let count = (bytes.len() / 8).min(MAX_REAL_ROWS);
-    bytes[..count * 8]
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|&c| f64::from_le_bytes(c))
-        .collect()
-}
-
-pub(super) fn list_files_with_ext(dir: &Path, ext: &str) -> Vec<PathBuf> {
+fn list_files_with_ext(dir: &Path, ext: &str) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };

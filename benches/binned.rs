@@ -141,7 +141,7 @@ impl Packed {
     /// on values, so their speed depends only on the table shape and the widest remainder.
     fn new(shape: Shape) -> Self {
         let mut rng = StdRng::seed_from_u64(48);
-        match shape {
+        let ebits: Vec<u8> = match shape {
             Shape::Pow2 => {
                 let input: Vec<u64> = (0..ROWS)
                     .map(|_| match rng.random_range(0..=GRID_MAX_EBITS) {
@@ -150,46 +150,42 @@ impl Packed {
                     })
                     .collect();
                 let enc = encode_u64_pow2(&input, DEFAULT_BLOCK_SIZE);
-                Self {
+                return Self {
                     bin_ids: enc.bin_ids,
                     raw_lane_offsets: enc.raw_lane_offsets,
                     raw_bits: enc.raw_bits,
                     luts: DecodeLuts::from_slices(&POW2_LOWERS, &POW2_EBITS),
                     max_ebits: enc.max_ebits,
-                }
-            }
-            Shape::Bins(_) | Shape::Dict(_) | Shape::One => {
-                let ebits: Vec<u8> = match shape {
-                    // Widths cycle through 0..=12 bits, so neighbouring rows differ.
-                    Shape::Bins(bins) => (0..bins).map(|k| (k * 5 % 13) as u8).collect(),
-                    Shape::Dict(bins) => vec![0; bins],
-                    _ => vec![GRID_MAX_EBITS as u8],
                 };
-                let bins = ebits.len();
-                let lowers: Vec<u64> = ebits
-                    .iter()
-                    .scan(0u64, |next, &e| {
-                        let lower = *next;
-                        *next += 1 << e;
-                        Some(lower)
-                    })
-                    .collect();
-                let input: Vec<u64> = (0..ROWS)
-                    .map(|_| {
-                        let k = rng.random_range(0..bins);
-                        lowers[k] + rng.random_range(0..1u64 << ebits[k])
-                    })
-                    .collect();
-                let (bin_ids, raw_lane_offsets, raw_bits) =
-                    pack_4way_from_ordered(&input, &lowers, &ebits, DEFAULT_BLOCK_SIZE);
-                Self {
-                    bin_ids,
-                    raw_lane_offsets,
-                    raw_bits,
-                    luts: DecodeLuts::from_slices(&lowers, &ebits),
-                    max_ebits: ebits.iter().copied().max().unwrap_or(0),
-                }
             }
+            // Widths cycle through 0..=12 bits, so neighbouring rows differ.
+            Shape::Bins(bins) => (0..bins).map(|k| (k * 5 % 13) as u8).collect(),
+            Shape::Dict(bins) => vec![0; bins],
+            Shape::One => vec![GRID_MAX_EBITS as u8],
+        };
+        let bins = ebits.len();
+        let lowers: Vec<u64> = ebits
+            .iter()
+            .scan(0u64, |next, &e| {
+                let lower = *next;
+                *next += 1 << e;
+                Some(lower)
+            })
+            .collect();
+        let input: Vec<u64> = (0..ROWS)
+            .map(|_| {
+                let k = rng.random_range(0..bins);
+                lowers[k] + rng.random_range(0..1u64 << ebits[k])
+            })
+            .collect();
+        let (bin_ids, raw_lane_offsets, raw_bits) =
+            pack_4way_from_ordered(&input, &lowers, &ebits, DEFAULT_BLOCK_SIZE);
+        Self {
+            bin_ids,
+            raw_lane_offsets,
+            raw_bits,
+            luts: DecodeLuts::from_slices(&lowers, &ebits),
+            max_ebits: ebits.iter().copied().max().unwrap_or(0),
         }
     }
 }

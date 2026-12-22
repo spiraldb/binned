@@ -16,8 +16,6 @@
 //! To include real columns, place raw little-endian `*.u64` or `*.f64` files under
 //! `.bench-data/ints/` and `.bench-data/floats/` (or point `BINNED_BENCH_DATA` at a directory).
 
-#![allow(clippy::panic, clippy::similar_names, clippy::unwrap_used)]
-
 mod adapters;
 mod floats;
 mod input;
@@ -36,9 +34,7 @@ use crate::input::gen_f64_multimodal;
 use crate::input::gen_i64_clustered;
 use crate::input::gen_u64_skewed;
 use crate::input::gen_u64_zipf;
-use crate::input::list_files_with_ext;
-use crate::input::load_f64_file;
-use crate::input::load_u64_file;
+use crate::input::load_columns;
 use crate::integers::INT_CODECS;
 use crate::integers::bench_i64_column;
 use crate::integers::bench_u64_column;
@@ -55,16 +51,6 @@ struct ColumnResult {
     name: String,
     is_real: bool,
     metrics: Vec<Metrics>,
-}
-
-impl ColumnResult {
-    fn binned(name: &str, is_real: bool, raw: Metrics) -> Self {
-        Self {
-            name: name.to_owned(),
-            is_real,
-            metrics: vec![raw],
-        }
-    }
 }
 
 static BINNED_ONLY: LazyLock<bool> =
@@ -87,18 +73,14 @@ fn main() {
         bench_i64_column("synth/i64_clustered", false, &gen_i64_clustered()),
     ];
 
-    for path in list_files_with_ext(&data_root.join("ints"), "u64") {
-        let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
-        let vals = load_u64_file(&path);
-        if vals.len() >= 1024 {
-            // Use learned bins for arbitrary real columns (handles shifted offsets like EventTime).
-            int_results.push(bench_u64_column(
-                &format!("real/{stem}"),
-                true,
-                &vals,
-                false,
-            ));
-        }
+    for (stem, vals) in load_columns(&data_root.join("ints"), "u64", u64::from_le_bytes) {
+        // Use learned bins for arbitrary real columns (handles shifted offsets like EventTime).
+        int_results.push(bench_u64_column(
+            &format!("real/{stem}"),
+            true,
+            &vals,
+            false,
+        ));
     }
 
     let tsv = std::env::args().any(|arg| arg == "--tsv");
@@ -114,12 +96,8 @@ fn main() {
         bench_f64_column("synth/f64_continuous", false, &gen_f64_continuous()),
     ];
 
-    for path in list_files_with_ext(&data_root.join("floats"), "f64") {
-        let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
-        let vals = load_f64_file(&path);
-        if vals.len() >= 1024 {
-            float_results.push(bench_f64_column(&format!("real/{stem}"), true, &vals));
-        }
+    for (stem, vals) in load_columns(&data_root.join("floats"), "f64", f64::from_le_bytes) {
+        float_results.push(bench_f64_column(&format!("real/{stem}"), true, &vals));
     }
 
     if !tsv {
