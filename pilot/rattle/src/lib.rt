@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright 2026 SpiralDB, Inc. and the Vortex contributors
+
+//! One block of `binned` format v1: a scalar packer and reader, proved to invert each other.
+//! `specs/Lib.antt` holds the reader that the contracts refer to.
+
+#![total]
+#![targets("x86_64-linux")]
+
+/// A lane being written: whole bytes, and up to 7 bits that wait for more.
+#[derive(Drop)]
+pub struct Writer {
+    pub bytes: Vec<u8>,
+    pub pending: u8,
+    pub count: u32,
+}
+
+impl Writer {
+    pub fn new() -> Writer
+        ensures ready { specs.Ready result }
+        ensures empty { specs.lane_of result ≡ specs.Lanes.empty }
+    {
+        Writer { bytes: Vec::new(), pending: 0, count: 0 }
+    }
+
+    /// Appends the `width` bits of `extra`, LSB first.
+    pub fn push(&mut self, extra: u64, width: u32)
+        requires ready { specs.Ready self.old }
+        requires wide { width ≤ 64 }
+        requires fits { extra < 2 ^ width }
+        ensures ready { specs.Ready self.new }
+        ensures pushed { specs.lane_of self.new ≡ specs.Lanes.push (specs.lane_of self.old) extra width }
+    {
+        let mut pending = self.pending as u128 + ((extra as u128) << self.count);
+        let mut count = self.count + width;
+        'bytes: while count >= 8 {
+            self.bytes.push((pending % 256) as u8);
+            pending /= 256;
+            count -= 8;
+        }
+        self.pending = pending as u8;
+        self.count = count;
+    }
+
+    /// Rounds the lane up to whole bytes, with zeros above it.
+    pub fn finish(self) -> Vec<u8>
+        requires { specs.Ready self }
+        ensures value { specs.number result ≡ (specs.lane_of self).value }
+        ensures room { length result ≡ ((specs.lane_of self).bits + 7) / 8 }
+    {
+        let Writer { mut bytes, pending, count } = self;
+        if count > 0 {
+            bytes.push(pending);
+        }
+        bytes
+    }
+}
+
+/// `width` bits from bit `at`. It loads 8 bytes for up to 57 bits, and else 16, as `unpack_fixed` does.
+pub fn read(raw: &[u8], at: usize, width: u32) -> u64
+    requires wide { width ≤ 64 }
+    requires slack { at / 8 + 16 ≤ length raw.now }
+    ensures { result ≡ specs.field raw.now at width }
+{
+    let (from, shift) = (at / 8, (at % 8) as u32);
+    let rest = raw.split_at(from).1;
+    if width <= 57 {
+        let word = u64::from_le_bytes(*rest.first_chunk::<8>().unwrap());
+        (word >> shift) & ((1 << width) - 1)
+    } else {
+        let word = u128::from_le_bytes(*rest.first_chunk::<16>().unwrap());
+        ((word >> shift) % (1 << width)) as u64
+    }
+}
+
+/// A block's remainders, with the byte where each lane starts. 16 zero bytes follow the last lane.
+#[derive(Drop)]
+pub struct Block {
+    pub raw: Vec<u8>,
+    pub b: usize,
+    pub c: usize,
+    pub d: usize,
+}
+
+fn put(lane: &mut Writer, lowers: &[u64; 256], ebits: &[u8; 256], id: u8, v: u64)
+    requires ready { specs.Ready lane.old }
+    requires wide { get_or ebits.now id 0 ≤ 64 }
+    requires above { get_or lowers.now id 0 ≤ v }
+    requires below { v < get_or lowers.now id 0 + 2 ^ get_or ebits.now id 0 }
+    ensures ready { specs.Ready lane.new }
+    ensures put { specs.lane_of lane.new ≡ specs.Lanes.put lowers.now ebits.now (specs.lane_of lane.old) id v }
+{
+    lane.push(v - lowers[id as usize], ebits[id as usize] as u32);
+}
+
+/// Packs the remainders of a block whose bins are known.
+pub fn pack(lowers: &[u64; 256], ebits: &[u8; 256], ids: &[u8], values: &[u64]) -> Block
+    requires wide { specs.Widths ebits.now }
+    requires fits { specs.Fits lowers.now ebits.now ids.now values.now }
+    ensures slack { 16 ≤ length result.raw }
+    ensures inside { specs.ReadsOf ebits.now result.raw 0 result.b result.c result.d ids.now }
+    ensures back { specs.unpacked lowers.now ebits.now result.raw 0 result.b result.c result.d ids.now ≡ values.now }
+{
+    let (mut a, mut b, mut c, mut d) = (Writer::new(), Writer::new(), Writer::new(), Writer::new());
+    let mut i = 0;
+    'quads: while ids.len() - i >= 4 {
+        put(&mut a, lowers, ebits, ids[i], values[i]);
+        put(&mut b, lowers, ebits, ids[i + 1], values[i + 1]);
+        put(&mut c, lowers, ebits, ids[i + 2], values[i + 2]);
+        put(&mut d, lowers, ebits, ids[i + 3], values[i + 3]);
+        i += 4;
+    }
+    'tail: while i < ids.len() {
+        put(&mut a, lowers, ebits, ids[i], values[i]);
+        i += 1;
+    }
+    join(a.finish(), b.finish(), c.finish(), d.finish())
+}
+
+fn join(a: Vec<u8>, b: Vec<u8>, c: Vec<u8>, d: Vec<u8>) -> Block
+    ensures raw { result.raw ≡ a ++ (b ++ (c ++ (d ++ specs.slack))) }
+    ensures b { result.b ≡ length a }
+    ensures c { result.c ≡ length a + length b }
+    ensures d { result.d ≡ length a + length b + length c }
+{
+    let mut raw = a;
+    let at_b = raw.len();
+    raw.extend_from_slice(&b);
+    let at_c = raw.len();
+    raw.extend_from_slice(&c);
+    let at_d = raw.len();
+    raw.extend_from_slice(&d);
+    raw.extend_from_slice(&[0; 16]);
+    Block { raw, b: at_b, c: at_c, d: at_d }
+}
+
+fn get(lowers: &[u64; 256], ebits: &[u8; 256], raw: &[u8], id: u8, at: usize) -> u64
+    requires wide { get_or ebits.now id 0 ≤ 64 }
+    requires slack { at / 8 + 16 ≤ length raw.now }
+    ensures { result ≡ specs.row lowers.now ebits.now raw.now id at }
+{
+    lowers[id as usize].wrapping_add(read(raw, at, ebits[id as usize] as u32))
+}
+
+/// Unpacks a block. Its `requires` are the `# Safety` section of `unpack_block_4way_u64`.
+pub fn unpack(
+    lowers: &[u64; 256],
+    ebits: &[u8; 256],
+    ids: &[u8],
+    raw: &[u8],
+    offsets: (usize, usize, usize, usize),
+) -> Vec<u64>
+    requires wide { specs.Widths ebits.now }
+    requires slack { 16 ≤ length raw.now }
+    requires positions { 8 * length raw.now < 2 ^ 64 }
+    requires inside { specs.ReadsOf ebits.now raw.now offsets.0 offsets.1 offsets.2 offsets.3 ids.now }
+    ensures { result ≡ specs.unpacked lowers.now ebits.now raw.now offsets.0 offsets.1 offsets.2 offsets.3 ids.now }
+{
+    let (mut a, mut b, mut c, mut d) = (8 * offsets.0, 8 * offsets.1, 8 * offsets.2, 8 * offsets.3);
+    let mut out = Vec::new();
+    let mut i = 0;
+    'quads: while ids.len() - i >= 4 {
+        out.push(get(lowers, ebits, raw, ids[i], a));
+        out.push(get(lowers, ebits, raw, ids[i + 1], b));
+        out.push(get(lowers, ebits, raw, ids[i + 2], c));
+        out.push(get(lowers, ebits, raw, ids[i + 3], d));
+        a += ebits[ids[i] as usize] as usize;
+        b += ebits[ids[i + 1] as usize] as usize;
+        c += ebits[ids[i + 2] as usize] as usize;
+        d += ebits[ids[i + 3] as usize] as usize;
+        i += 4;
+    }
+    'tail: while i < ids.len() {
+        out.push(get(lowers, ebits, raw, ids[i], a));
+        a += ebits[ids[i] as usize] as usize;
+        i += 1;
+    }
+    out
+}
+
+/// The theorem: packing and unpacking gives back every value.
+pub fn round_trip(lowers: &[u64; 256], ebits: &[u8; 256], ids: &[u8], values: &[u64]) -> Vec<u64>
+    requires wide { specs.Widths ebits.now }
+    requires fits { specs.Fits lowers.now ebits.now ids.now values.now }
+    requires small { 64 * length ids.now + 256 < 2 ^ 60 }
+    ensures { result ≡ values.now }
+{
+    let block = pack(lowers, ebits, ids, values);
+    unpack(lowers, ebits, ids, &block.raw, (0, block.b, block.c, block.d))
+}

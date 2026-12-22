@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 SpiralDB, Inc. and the Vortex contributors
+
+"""A proved scalar packer and reader for one block of format v1."""
+
+# Point this at a checkout of github.com/anthropics/rattle whose compiler is built (rattle/bootstrap.sh).
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../../../anthropics/rattle/rattle",
+)

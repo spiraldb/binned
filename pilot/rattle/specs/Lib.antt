@@ -1,0 +1,82 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: Copyright 2026 SpiralDB, Inc. and the Vortex contributors
+
+-- The reader of one block of format v1, as FORMAT.md describes it. Every contract refers to it.
+
+pub mod Lanes
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use of_little_endian
+from native.List use get_or, length, replicate
+from std.List use List, [], ◌∷◌
+from std.Logic use ⊥
+
+-- `width` bits of a byte string, LSB first, from bit `at`.
+abbrev pub field : (raw : List ℕ) (at width : ℕ) → ℕ
+field raw at width = of_little_endian raw / 2 ^ at % 2 ^ width
+
+-- A row's value: its bin's lower bound plus its remainder.
+abbrev pub row : (lowers ebits raw : List ℕ) (id at : ℕ) → ℕ
+row lowers ebits raw id at = (get_or lowers id 0 + field raw at (get_or ebits id 0)) % 2 ^ 64
+
+-- Rows that follow each other in one lane.
+abbrev pub in_lane : (lowers ebits raw : List ℕ) (at : ℕ) (ids : List ℕ) → List ℕ
+in_lane _ _ _ _ [] = []
+in_lane lowers ebits raw at (i ∷ ids) =
+    row lowers ebits raw i at ∷ in_lane lowers ebits raw (at + get_or ebits i 0) ids
+
+-- A block. a, b, c and d are the bits where the four lanes go on. The last one to three rows are in lane 0.
+abbrev pub block : (lowers ebits raw : List ℕ) (a b c d : ℕ) (ids : List ℕ) → List ℕ
+block lowers ebits raw a b c d (i ∷ j ∷ k ∷ l ∷ ids) =
+    row lowers ebits raw i a
+    ∷ row lowers ebits raw j b
+    ∷ row lowers ebits raw k c
+    ∷ row lowers ebits raw l d
+    ∷ block lowers ebits raw (a + get_or ebits i 0) (b + get_or ebits j 0) (c + get_or ebits k 0)
+        (d + get_or ebits l 0) ids
+block lowers ebits raw a _ _ _ [] = []
+block lowers ebits raw a _ _ _ (i ∷ []) = in_lane lowers ebits raw a (i ∷ [])
+block lowers ebits raw a _ _ _ (i ∷ j ∷ []) = in_lane lowers ebits raw a (i ∷ j ∷ [])
+block lowers ebits raw a _ _ _ (i ∷ j ∷ k ∷ []) = in_lane lowers ebits raw a (i ∷ j ∷ k ∷ [])
+
+-- Each value lies in its row's bin.
+abbrev pub Fits : (lowers ebits ids values : List ℕ) → Type 0
+Fits _ _ [] [] = Unit {0}
+Fits lowers ebits (i ∷ ids) (v ∷ values) =
+    (get_or lowers i 0 ≤ v)
+    × (v < get_or lowers i 0 + 2 ^ get_or ebits i 0)
+    × (v < 2 ^ 64)
+    × Fits lowers ebits ids values
+Fits _ _ [] (_ ∷ _) = ⊥
+Fits _ _ (_ ∷ _) [] = ⊥
+
+-- Every remainder ends by bit `end`, so that a load from the slack bytes after it stays inside.
+abbrev pub ReadsLane : (ebits : List ℕ) (end at : ℕ) (ids : List ℕ) → Type 0
+ReadsLane _ _ _ [] = Unit {0}
+ReadsLane ebits end at (i ∷ ids) =
+    (at + get_or ebits i 0 ≤ end) × ReadsLane ebits end (at + get_or ebits i 0) ids
+
+abbrev pub Reads : (ebits : List ℕ) (end a b c d : ℕ) (ids : List ℕ) → Type 0
+Reads ebits end a b c d (i ∷ j ∷ k ∷ l ∷ ids) =
+    (a + get_or ebits i 0 ≤ end)
+    × (b + get_or ebits j 0 ≤ end)
+    × (c + get_or ebits k 0 ≤ end)
+    × (d + get_or ebits l 0 ≤ end)
+    × Reads ebits end (a + get_or ebits i 0) (b + get_or ebits j 0) (c + get_or ebits k 0)
+        (d + get_or ebits l 0) ids
+Reads ebits end a _ _ _ ids = ReadsLane ebits end a ids
+
+abbrev pub Widths : (ebits : List ℕ) → Type 0
+Widths ebits = (i : ℕ) → get_or ebits i 0 ≤ 64
+
+-- The same, from the byte where each lane starts.
+abbrev pub ReadsOf : (ebits raw : List ℕ) (a b c d : ℕ) (ids : List ℕ) → Type 0
+ReadsOf ebits raw a b c d ids = Reads ebits (8 * (length raw - 16)) (8 * a) (8 * b) (8 * c) (8 * d) ids
+
+abbrev pub unpacked : (lowers ebits raw : List ℕ) (a b c d : ℕ) (ids : List ℕ) → List ℕ
+unpacked lowers ebits raw a b c d ids = block lowers ebits raw (8 * a) (8 * b) (8 * c) (8 * d) ids
+
+abbrev pub slack : List ℕ
+slack = replicate 16 0
+
+abbrev pub number : List ℕ → ℕ
+number = of_little_endian

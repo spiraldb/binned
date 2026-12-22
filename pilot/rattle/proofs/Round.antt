@@ -1,0 +1,322 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: Copyright 2026 SpiralDB, Inc. and the Vortex contributors
+
+-- Reading a block gives back the values that were packed. This file is mathematics, and cites no goal.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.binned.specs use Fits, block, field, in_lane, row
+from Rattle.binned.specs.Lanes use Four, Lane, empty, pack, push, put, puts
+from Rattle.core.specs.Numbers.Bits use of_little_endian
+from Rattle.lemmas.specs.Base use digits_div, digits_mod, field_of, mod-mod-pow, shr-shr
+from native.Bits use two-pow-pos
+from native.List use get_or, length
+from native.Nat use
+    add-mul-mod_self_left, add_assoc, add_comm, mod-eq_of_lt, mul_assoc, mul_comm, pow-add
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use absurd
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- lanes that grow
+
+-- A lane whose number has no bits above its count.
+abbrev pub Small : Lane → Type 0
+Small s = s.value < 2 ^ s.bits
+
+-- The lane t starts with the bits of s.
+pub record Starts (s t : Lane) : Type 0 where
+  pub bits : s.bits ≤ t.bits
+  pub value : t.value % 2 ^ s.bits ≡ s.value
+
+pub starts_self : (s : Lane) → Small s → Starts s s
+starts_self s small = record { bits = omega; value = mod-eq_of_lt small }
+
+pub starts_trans : (r s t : Lane) → Starts r s → Starts s t → Starts r t
+starts_trans r s t one two = record {
+  bits = omega (one.bits, two.bits);
+  value =
+      sym (mod-mod-pow t.value r.bits s.bits one.bits)
+      ∙ ap (λ v. v % 2 ^ r.bits) two.value
+      ∙ one.value;
+}
+
+pub push_small : (s : Lane) (x w : ℕ) → Small s → x < 2 ^ w → Small (push s x w)
+push_small s x w small fits = go (2 ^ s.bits) (2 ^ w) small fits (pow-add 2 s.bits w)
+  where
+    go : (p q : ℕ) → s.value < p → x < q → 2 ^ (s.bits + w) ≡ p * q → s.value + x * p < 2 ^ (s.bits + w)
+    go p q low high both = grind
+
+pub push_starts : (s : Lane) (x w : ℕ) → Small s → Starts s (push s x w)
+push_starts s x w small = record {
+  bits = omega;
+  value = ap (λ v. v % 2 ^ s.bits) (add_comm s.value (x * 2 ^ s.bits)) ∙ digits_mod x small;
+}
+
+-- The bits that a push adds, read back from any lane that starts with the result.
+pub pushed : (s t : Lane) (x w : ℕ)
+    → Small s
+    → x < 2 ^ w
+    → Starts (push s x w) t
+    → t.value / 2 ^ s.bits % 2 ^ w ≡ x
+pushed s t x w small fits start =
+    sym (field_of t.value w s.bits)
+    ∙ ap (λ k. t.value % 2 ^ k / 2 ^ s.bits) (add_comm w s.bits)
+    ∙ ap (λ v. v / 2 ^ s.bits) (start.value ∙ add_comm s.value (x * 2 ^ s.bits))
+    ∙ digits_div x small
+
+-- ---- lanes in a byte string
+
+-- The lane's bits are in `raw` from bit `at`.
+abbrev pub Holds : (raw : List ℕ) (at : ℕ) → Lane → Type 0
+Holds raw at t = field raw at t.bits ≡ t.value
+
+pub reread : (raw : List ℕ) (at : ℕ) (s t : Lane) (w : ℕ)
+    → Holds raw at t
+    → s.bits + w ≤ t.bits
+    → field raw (at + s.bits) w ≡ t.value / 2 ^ s.bits % 2 ^ w
+reread raw at s t w holds within =
+    let n = of_little_endian raw / 2 ^ at in
+    ap (λ v. v % 2 ^ w) (sym (shr-shr (of_little_endian raw) at s.bits))
+    ∙ sym (field_of n w s.bits)
+    ∙ ap (λ v. v / 2 ^ s.bits)
+        (sym (mod-mod-pow n (w + s.bits) t.bits omega) ∙ ap (λ v. v % 2 ^ (w + s.bits)) holds)
+    ∙ field_of t.value w s.bits
+
+pub one_row : (lowers ebits raw : List ℕ) (at i v : ℕ) (s t : Lane)
+    → Holds raw at t
+    → Small s
+    → get_or lowers i 0 ≤ v
+    → v < get_or lowers i 0 + 2 ^ get_or ebits i 0
+    → v < 2 ^ 64
+    → Starts (put lowers ebits s i v) t
+    → row lowers ebits raw i (at + s.bits) ≡ v
+one_row lowers ebits raw at i v s t holds small above below word start =
+    let lo = get_or lowers i 0 in
+    let w = get_or ebits i 0 in
+    let extra : field raw (at + s.bits) w ≡ v - lo =
+      reread raw at s t w holds start.bits ∙ pushed s t (v - lo) w small omega start in
+    ap (λ x. (lo + x) % 2 ^ 64) extra ∙ ap (λ x. x % 2 ^ 64) omega ∙ mod-eq_of_lt word
+
+-- ---- rows in one lane
+
+pub extra_fits : (lo v w : ℕ) → lo ≤ v → v < lo + 2 ^ w → v - lo < 2 ^ w
+extra_fits lo v w above below = omega
+
+pub put_small : (lowers ebits : List ℕ) (s : Lane) (i v : ℕ)
+    → Small s
+    → get_or lowers i 0 ≤ v
+    → v < get_or lowers i 0 + 2 ^ get_or ebits i 0
+    → Small (put lowers ebits s i v)
+put_small lowers ebits s i v small above below =
+    push_small s (v - get_or lowers i 0) (get_or ebits i 0) small (extra_fits _ _ _ above below)
+
+pub put_starts : (lowers ebits : List ℕ) (s : Lane) (i v : ℕ) → Small s → Starts s (put lowers ebits s i v)
+put_starts lowers ebits s i v = push_starts s (v - get_or lowers i 0) (get_or ebits i 0)
+
+pub puts_small : (lowers ebits : List ℕ) (s : Lane) (ids values : List ℕ)
+    → Small s
+    → Fits lowers ebits ids values
+    → Small (puts lowers ebits s ids values)
+puts_small lowers ebits s [] values small fits = small
+puts_small lowers ebits s (i ∷ ids) [] small fits = small
+puts_small lowers ebits s (i ∷ ids) (v ∷ values) small fits =
+    puts_small lowers ebits (put lowers ebits s i v) ids values
+      (put_small lowers ebits s i v small fits.0 fits.1) fits.3
+
+pub puts_starts : (lowers ebits : List ℕ) (s : Lane) (ids values : List ℕ)
+    → Small s
+    → Fits lowers ebits ids values
+    → Starts s (puts lowers ebits s ids values)
+puts_starts lowers ebits s [] values small fits = starts_self s small
+puts_starts lowers ebits s (i ∷ ids) [] small fits = starts_self s small
+puts_starts lowers ebits s (i ∷ ids) (v ∷ values) small fits =
+    let next = put lowers ebits s i v in
+    starts_trans s next (puts lowers ebits next ids values) (put_starts lowers ebits s i v small)
+      (puts_starts lowers ebits next ids values (put_small lowers ebits s i v small fits.0 fits.1)
+        fits.3)
+
+pub lane_back : (lowers ebits raw : List ℕ) (at : ℕ) (s : Lane) (ids values : List ℕ)
+    → Small s
+    → Fits lowers ebits ids values
+    → Holds raw at (puts lowers ebits s ids values)
+    → in_lane lowers ebits raw (at + s.bits) ids ≡ values
+lane_back lowers ebits raw at s [] [] small fits holds = refl
+lane_back lowers ebits raw at s [] (_ ∷ _) small fits holds = absurd fits
+lane_back lowers ebits raw at s (_ ∷ _) [] small fits holds = absurd fits
+lane_back lowers ebits raw at s (i ∷ ids) (v ∷ values) small fits holds =
+    let next = put lowers ebits s i v in
+    let still = put_small lowers ebits s i v small fits.0 fits.1 in
+    ap₂ ◌∷◌
+      (one_row lowers ebits raw at i v s (puts lowers ebits next ids values) holds small fits.0
+        fits.1 fits.2 (puts_starts lowers ebits next ids values still fits.3))
+      (ap (λ c. in_lane lowers ebits raw c ids) (add_assoc at s.bits (get_or ebits i 0))
+        ∙ lane_back lowers ebits raw at next ids values still fits.3 holds)
+
+-- ---- a block
+
+pub record AllSmall (s : Four) : Type 0 where
+  pub a : Small s.a
+  pub b : Small s.b
+  pub c : Small s.c
+  pub d : Small s.d
+
+pub record AllStart (s t : Four) : Type 0 where
+  pub a : Starts s.a t.a
+  pub b : Starts s.b t.b
+  pub c : Starts s.c t.c
+  pub d : Starts s.d t.d
+
+pub record AllHeld (raw : List ℕ) (a b c d : ℕ) (t : Four) : Type 0 where
+  pub a : Holds raw a t.a
+  pub b : Holds raw b t.b
+  pub c : Holds raw c t.c
+  pub d : Holds raw d t.d
+
+abbrev pub packed : (lowers ebits : List ℕ) → Four → (ids values : List ℕ) → Four
+packed lowers ebits s ids values = pack lowers ebits s.a s.b s.c s.d ids values
+
+abbrev pub quad : (lowers ebits : List ℕ) → Four → (i j k l u v w x : ℕ) → Four
+quad lowers ebits s i j k l u v w x = record {
+  a = put lowers ebits s.a i u;
+  b = put lowers ebits s.b j v;
+  c = put lowers ebits s.c k w;
+  d = put lowers ebits s.d l x;
+}
+
+quad_small : (lowers ebits : List ℕ) (s : Four) (i j k l u v w x : ℕ) (ids values : List ℕ)
+    → AllSmall s
+    → Fits lowers ebits (i ∷ j ∷ k ∷ l ∷ ids) (u ∷ v ∷ w ∷ x ∷ values)
+    → AllSmall (quad lowers ebits s i j k l u v w x)
+quad_small lowers ebits s i j k l u v w x ids values small fits = record {
+  a = put_small lowers ebits s.a i u small.a fits.0 fits.1;
+  b = put_small lowers ebits s.b j v small.b fits.3.0 fits.3.1;
+  c = put_small lowers ebits s.c k w small.c fits.3.3.0 fits.3.3.1;
+  d = put_small lowers ebits s.d l x small.d fits.3.3.3.0 fits.3.3.3.1;
+}
+
+short : (lowers ebits : List ℕ) (s : Four) (ids values : List ℕ)
+    → AllSmall s
+    → Fits lowers ebits ids values
+    → AllStart s (record s { a = puts lowers ebits s.a ids values })
+short lowers ebits s ids values small fits = record {
+  a = puts_starts lowers ebits s.a ids values small.a fits;
+  b = starts_self s.b small.b;
+  c = starts_self s.c small.c;
+  d = starts_self s.d small.d;
+}
+
+pub pack_starts : (lowers ebits : List ℕ) (s : Four) (ids values : List ℕ)
+    → AllSmall s
+    → Fits lowers ebits ids values
+    → AllStart s (packed lowers ebits s ids values)
+pack_starts lowers ebits s [] values small fits = short lowers ebits s [] values small fits
+pack_starts lowers ebits s (i ∷ []) values small fits =
+    short lowers ebits s (i ∷ []) values small fits
+pack_starts lowers ebits s (i ∷ j ∷ []) values small fits =
+    short lowers ebits s (i ∷ j ∷ []) values small fits
+pack_starts lowers ebits s (i ∷ j ∷ k ∷ []) values small fits =
+    short lowers ebits s (i ∷ j ∷ k ∷ []) values small fits
+pack_starts lowers ebits s (i ∷ j ∷ k ∷ l ∷ ids) [] small fits = absurd fits
+pack_starts lowers ebits s (i ∷ j ∷ k ∷ l ∷ ids) (u ∷ []) small fits = absurd fits.3
+pack_starts lowers ebits s (i ∷ j ∷ k ∷ l ∷ ids) (u ∷ v ∷ []) small fits = absurd fits.3.3
+pack_starts lowers ebits s (i ∷ j ∷ k ∷ l ∷ ids) (u ∷ v ∷ w ∷ []) small fits = absurd fits.3.3.3
+pack_starts lowers ebits s (i ∷ j ∷ k ∷ l ∷ ids) (u ∷ v ∷ w ∷ x ∷ values) small fits =
+    let next = quad lowers ebits s i j k l u v w x in
+    let end = packed lowers ebits next ids values in
+    let rest =
+      pack_starts lowers ebits next ids values
+        (quad_small lowers ebits s i j k l u v w x ids values small fits) fits.3.3.3.3 in
+    record {
+      a = starts_trans s.a next.a end.a (put_starts lowers ebits s.a i u small.a) rest.a;
+      b = starts_trans s.b next.b end.b (put_starts lowers ebits s.b j v small.b) rest.b;
+      c = starts_trans s.c next.c end.c (put_starts lowers ebits s.c k w small.c) rest.c;
+      d = starts_trans s.d next.d end.d (put_starts lowers ebits s.d l x small.d) rest.d;
+    }
+
+pub block_back : (lowers ebits raw : List ℕ) (a b c d : ℕ) (s : Four) (ids values : List ℕ)
+    → AllSmall s
+    → Fits lowers ebits ids values
+    → AllHeld raw a b c d (packed lowers ebits s ids values)
+    → block lowers ebits raw (a + s.a.bits) (b + s.b.bits) (c + s.c.bits) (d + s.d.bits) ids ≡ values
+block_back lowers ebits raw a b c d s [] values small fits holds =
+    lane_back lowers ebits raw a s.a [] values small.a fits holds.a
+block_back lowers ebits raw a b c d s (i ∷ []) values small fits holds =
+    lane_back lowers ebits raw a s.a (i ∷ []) values small.a fits holds.a
+block_back lowers ebits raw a b c d s (i ∷ j ∷ []) values small fits holds =
+    lane_back lowers ebits raw a s.a (i ∷ j ∷ []) values small.a fits holds.a
+block_back lowers ebits raw a b c d s (i ∷ j ∷ k ∷ []) values small fits holds =
+    lane_back lowers ebits raw a s.a (i ∷ j ∷ k ∷ []) values small.a fits holds.a
+block_back lowers ebits raw a b c d s (i ∷ j ∷ k ∷ l ∷ ids) [] small fits holds = absurd fits
+block_back lowers ebits raw a b c d s (i ∷ j ∷ k ∷ l ∷ ids) (u ∷ []) small fits holds =
+    absurd fits.3
+block_back lowers ebits raw a b c d s (i ∷ j ∷ k ∷ l ∷ ids) (u ∷ v ∷ []) small fits holds =
+    absurd fits.3.3
+block_back lowers ebits raw a b c d s (i ∷ j ∷ k ∷ l ∷ ids) (u ∷ v ∷ w ∷ []) small fits holds =
+    absurd fits.3.3.3
+block_back lowers ebits raw a b c d s (i ∷ j ∷ k ∷ l ∷ ids) (u ∷ v ∷ w ∷ x ∷ values) small fits holds =
+    let next = quad lowers ebits s i j k l u v w x in
+    let still = quad_small lowers ebits s i j k l u v w x ids values small fits in
+    let end = packed lowers ebits next ids values in
+    let rest = pack_starts lowers ebits next ids values still fits.3.3.3.3 in
+    let one = one_row lowers ebits raw in
+    ap₂ ◌∷◌ (one a i u s.a end.a holds.a small.a fits.0 fits.1 fits.2 rest.a)
+      (ap₂ ◌∷◌ (one b j v s.b end.b holds.b small.b fits.3.0 fits.3.1 fits.3.2 rest.b)
+        (ap₂ ◌∷◌ (one c k w s.c end.c holds.c small.c fits.3.3.0 fits.3.3.1 fits.3.3.2 rest.c)
+          (ap₂ ◌∷◌
+            (one d l x s.d end.d holds.d small.d fits.3.3.3.0 fits.3.3.3.1 fits.3.3.3.2 rest.d)
+            (moved _ _ _ _ _ _ _ _ (add_assoc a s.a.bits _) (add_assoc b s.b.bits _)
+                (add_assoc c s.c.bits _) (add_assoc d s.d.bits _)
+              ∙ block_back lowers ebits raw a b c d next ids values still fits.3.3.3.3 holds))))
+  where
+    moved : (e f g h e' f' g' h' : ℕ) → e ≡ e' → f ≡ f' → g ≡ g' → h ≡ h'
+        → block lowers ebits raw e f g h ids ≡ block lowers ebits raw e' f' g' h' ids
+    moved e f g h e' f' g' h' p q r t = rw (p, q, r, t) refl
+
+-- ---- lanes as bytes
+
+pub of_append : (xs ys : List ℕ)
+    → of_little_endian (xs ++ ys) ≡ of_little_endian xs + 2 ^ (8 * length xs) * of_little_endian ys
+of_append [] ys = omega
+of_append (x ∷ xs) ys =
+    let bigger : 2 ^ (8 * suc (length xs)) ≡ 256 * 2 ^ (8 * length xs) =
+      ap (λ k. 2 ^ k) omega ∙ pow-add 2 8 (8 * length xs) in
+    ap (λ n. x + 256 * n) (of_append xs ys)
+    ∙ regroup x (of_little_endian xs) (2 ^ (8 * length xs)) (of_little_endian ys)
+    ∙ ap (λ p. x + 256 * of_little_endian xs + p * of_little_endian ys) (sym bigger)
+  where
+    regroup : (x n p m : ℕ) → x + 256 * (n + p * m) ≡ x + 256 * n + 256 * p * m
+    regroup x n p m = omega
+
+-- Bytes below 256.
+pub of_small : (xs : List ℕ) → ((i : ℕ) → get_or xs i 0 < 256) → of_little_endian xs < 2 ^ (8 * length xs)
+of_small [] each = omega
+of_small (x ∷ xs) each =
+    let bigger : 2 ^ (8 * suc (length xs)) ≡ 256 * 2 ^ (8 * length xs) =
+      ap (λ k. 2 ^ k) omega ∙ pow-add 2 8 (8 * length xs) in
+    omega (bigger, each 0, of_small xs (λ i. each (suc i)))
+
+-- A lane's bytes hold it, whatever lies on either side.
+pub lane_held : (before lane after : List ℕ) (t : Lane)
+    → of_little_endian before < 2 ^ (8 * length before)
+    → of_little_endian lane ≡ t.value
+    → t.bits ≤ 8 * length lane
+    → Small t
+    → Holds (before ++ (lane ++ after)) (8 * length before) t
+lane_held before lane after t low same room small =
+    let at = 8 * length before in
+    let n = of_little_endian (lane ++ after) in
+    let from : of_little_endian (before ++ (lane ++ after)) / 2 ^ at ≡ n =
+      ap (λ m. m / 2 ^ at)
+        (of_append before (lane ++ after)
+          ∙ add_comm _ _
+          ∙ ap (λ m. m + of_little_endian before) (mul_comm (2 ^ at) n))
+      ∙ digits_div n low in
+    let upper = of_little_endian after in
+    let high : 2 ^ (8 * length lane) ≡ 2 ^ t.bits * 2 ^ (8 * length lane - t.bits) =
+      ap (λ k. 2 ^ k) omega ∙ pow-add 2 t.bits (8 * length lane - t.bits) in
+    ap (λ m. m % 2 ^ t.bits)
+      (from
+        ∙ of_append lane after
+        ∙ ap₂ (λ v p. v + p * upper) same high
+        ∙ ap (λ m. t.value + m) (mul_assoc (2 ^ t.bits) _ upper))
+    ∙ add-mul-mod_self_left t.value (2 ^ t.bits) _
+    ∙ mod-eq_of_lt small

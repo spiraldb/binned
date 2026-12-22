@@ -1,0 +1,47 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: Copyright 2026 SpiralDB, Inc. and the Vortex contributors
+
+-- What the packer writes, with a lane as a number and its count of bits.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from native.List use get_or
+from std.List use List, [], ◌∷◌
+
+pub record Lane : Type 0 where
+  pub value : ℕ
+  pub bits : ℕ
+
+pub record Four : Type 0 where
+  pub a : Lane
+  pub b : Lane
+  pub c : Lane
+  pub d : Lane
+
+abbrev pub empty : Lane
+empty = record { value = 0; bits = 0 }
+
+abbrev pub push : (lane : Lane) (extra width : ℕ) → Lane
+push lane extra width = record {
+  value = lane.value + extra * 2 ^ lane.bits;
+  bits = lane.bits + width;
+}
+
+abbrev pub put : (lowers ebits : List ℕ) → Lane → (id v : ℕ) → Lane
+put lowers ebits lane id v = push lane (v - get_or lowers id 0) (get_or ebits id 0)
+
+abbrev pub puts : (lowers ebits : List ℕ) → Lane → (ids values : List ℕ) → Lane
+puts lowers ebits lane (i ∷ ids) (v ∷ values) =
+    puts lowers ebits (put lowers ebits lane i v) ids values
+puts _ _ lane [] _ = lane
+puts _ _ lane (_ ∷ _) [] = lane
+
+abbrev pub pack : (lowers ebits : List ℕ) → (a b c d : Lane) → (ids values : List ℕ) → Four
+pack lowers ebits a b c d (i ∷ j ∷ k ∷ l ∷ ids) (u ∷ v ∷ w ∷ x ∷ values) =
+    pack lowers ebits (put lowers ebits a i u) (put lowers ebits b j v) (put lowers ebits c k w)
+      (put lowers ebits d l x) ids values
+pack lowers ebits a b c d ids values = record {
+  a = puts lowers ebits a ids values;
+  b = b;
+  c = c;
+  d = d;
+}
