@@ -16,8 +16,6 @@
 //! To include real columns, place raw little-endian `*.u64` or `*.f64` files under
 //! `.bench-data/ints/` and `.bench-data/floats/` (or point `BINNED_BENCH_DATA` at a directory).
 
-#![allow(clippy::panic, clippy::similar_names, clippy::unwrap_used)]
-
 mod adapters;
 mod floats;
 mod input;

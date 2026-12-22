@@ -308,8 +308,8 @@ pub(super) fn bench_baselines<T: Number>(input: &[T], to_bytes: fn(T) -> [u8; 8]
     let bytes: Vec<_> = input.iter().copied().flat_map(to_bytes).collect();
     let raw_bytes = bytes.len();
     let pcodec = |config: ChunkConfig| {
-        let compressed = simple_compress(input, &config).unwrap();
-        let decoded = simple_decompress::<T>(&compressed).unwrap();
+        let compressed = simple_compress(input, &config).expect("Pcodec failed to compress");
+        let decoded = simple_decompress::<T>(&compressed).expect("Pcodec failed to decompress");
         assert!(
             decoded
                 .into_iter()
@@ -320,19 +320,23 @@ pub(super) fn bench_baselines<T: Number>(input: &[T], to_bytes: fn(T) -> [u8; 8]
         Metrics::measure(
             input.len(),
             compressed.len(),
-            || simple_compress(black_box(input), &config).unwrap(),
-            || simple_decompress::<T>(black_box(&compressed)).unwrap(),
+            || simple_compress(black_box(input), &config).expect("Pcodec failed to compress"),
+            || simple_decompress::<T>(black_box(&compressed)).expect("Pcodec failed to decompress"),
         )
     };
     let zstd = |level| {
-        let compressed = zstd::bulk::compress(&bytes, level).unwrap();
-        let decoded = zstd::bulk::decompress(&compressed, raw_bytes).unwrap();
+        let compressed = zstd::bulk::compress(&bytes, level).expect("Zstd failed to compress");
+        let decoded =
+            zstd::bulk::decompress(&compressed, raw_bytes).expect("Zstd failed to decompress");
         assert_eq!(decoded, bytes, "Zstd level {level} roundtrip failed");
         Metrics::measure(
             input.len(),
             compressed.len(),
-            || zstd::bulk::compress(black_box(&bytes), level).unwrap(),
-            || zstd::bulk::decompress(black_box(&compressed), raw_bytes).unwrap(),
+            || zstd::bulk::compress(black_box(&bytes), level).expect("Zstd failed to compress"),
+            || {
+                zstd::bulk::decompress(black_box(&compressed), raw_bytes)
+                    .expect("Zstd failed to decompress")
+            },
         )
     };
     [

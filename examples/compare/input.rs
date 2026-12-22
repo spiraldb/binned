@@ -106,7 +106,7 @@ pub(super) fn load_columns<T>(
     list_files_with_ext(dir, ext)
         .into_iter()
         .filter_map(move |path| {
-            let bytes = fs::read(&path).unwrap();
+            let bytes = fs::read(&path).expect("failed to read a column file");
             let vals: Vec<T> = bytes
                 .as_chunks::<8>()
                 .0
@@ -114,7 +114,11 @@ pub(super) fn load_columns<T>(
                 .take(MAX_REAL_ROWS)
                 .map(|&c| from_le_bytes(c))
                 .collect();
-            let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+            let stem = path
+                .file_stem()
+                .expect("listed files have a name")
+                .to_string_lossy()
+                .into_owned();
             (vals.len() >= 1024).then_some((stem, vals))
         })
 }
