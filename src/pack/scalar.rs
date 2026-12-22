@@ -306,6 +306,8 @@ pub fn pack_4way_streaming(
 mod tests {
     use super::*;
     use crate::pack::read_lane_offsets;
+    use crate::pack::tests::pack_streamed;
+    use crate::pack::tests::two_bin_values;
 
     #[test]
     fn direct_and_batched_search_match_sorted_boundaries() {
@@ -345,9 +347,7 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(&packed.2[..5], &[3, 5, 5, 5, 5]);
-        let streamed = pack_4way_streaming(values.len(), &[0, 8], &[3, 0], 4, |i, dst| {
-            dst.copy_from_slice(&values[i..i + dst.len()]);
-        });
+        let streamed = pack_streamed(&values, &[0, 8], &[3, 0], 4);
         assert_eq!(streamed, packed);
     }
 
@@ -360,23 +360,12 @@ mod tests {
 
     fn check_learned_lane_bytes(len: u64) {
         for width in [1, 7, 28, 56, 57, 58, 63, 64] {
-            let mask = u64::MAX >> (64 - width);
             let lowers = [0, 1];
             let widths = [0, width];
-            let values: Vec<_> = (0..len)
-                .map(|i| match i % 9 {
-                    0..=2 => 0,
-                    3 => mask,
-                    4 => mask.saturating_add(1),
-                    _ => i.wrapping_mul(0x9e37_79b9_7f4a_7c15) & mask,
-                })
-                .collect();
+            let values = two_bin_values(len, width);
             for size in [1, 3, 4, 7, 16, 19, 32, 63, 8192] {
                 let (ids, offsets, raw) = pack_4way_from_ordered(&values, &lowers, &widths, size);
-                let streamed =
-                    pack_4way_streaming(values.len(), &lowers, &widths, size, |start, dst| {
-                        dst.copy_from_slice(&values[start..start + dst.len()]);
-                    });
+                let streamed = pack_streamed(&values, &lowers, &widths, size);
                 assert_eq!(ids, streamed.0);
                 assert_eq!(offsets, streamed.1);
                 assert_eq!(raw, streamed.2);
