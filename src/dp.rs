@@ -31,7 +31,8 @@ pub(crate) fn log2_f64(x: f64) -> f64 {
     #[cfg(not(feature = "std"))]
     {
         // Decompose `x = m * 2^e` with `m in [1.0, 2.0)` and approximate `log2(m)` via a
-        // degree-3 minimax polynomial in `(m - 1)` (max error < 1e-3, plenty for DP cost).
+        // cubic in `(m - 1)`, continuous across powers of two (max error < 0.014, enough for
+        // DP cost).
         let bits = x.to_bits();
         let exp = ((bits >> 52) & 0x7ff) as i32 - 1023;
         let mant = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | (1023u64 << 52));
