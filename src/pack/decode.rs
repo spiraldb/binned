@@ -662,6 +662,7 @@ mod tests {
 
     use super::*;
     use crate::pack::pack_4way_from_ordered;
+    use crate::pack::tests::two_bin_values;
 
     #[test]
     fn float_chunks_keep_bit_offsets_across_width_changes() {
@@ -774,6 +775,17 @@ mod tests {
         }
     }
 
+    /// Packs `values` as one block, checks every decoder and returns the IDs.
+    fn check_packed(values: &[u64], lowers: &[u64], widths: &[u8], max: u8, tzs: &[u8]) -> Vec<u8> {
+        let luts = DecodeLuts::from_slices(lowers, widths);
+        let (ids, offsets, raw) = pack_4way_from_ordered(values, lowers, widths, values.len());
+        let starts = read_lane_offsets(&offsets, 0);
+        for &tz in tzs {
+            check_block(values, &ids, starts, &raw, &luts, max, tz);
+        }
+        ids
+    }
+
     #[test]
     fn repeated_bin_all_widths_and_tails() {
         for width in 0..=64u8 {
@@ -852,20 +864,10 @@ mod tests {
                                 + ((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) & lut.mask[id])
                         })
                         .collect();
-                    let (ids, offsets, raw) = pack_4way_from_ordered(&values, &lowers, &widths, n);
+                    let tzs = [0, (60 - width).min(19)];
+                    let ids = check_packed(&values, &lowers, &widths, width, &tzs);
                     assert_eq!(uniform_width(&ids, &widths, width, true), !mixed);
                     assert_eq!(uniform_width(&ids, &widths, width, false), !mixed);
-                    for tz in [0, (60 - width).min(19)] {
-                        check_block(
-                            &values,
-                            &ids,
-                            read_lane_offsets(&offsets, 0),
-                            &raw,
-                            &lut,
-                            width,
-                            tz,
-                        );
-                    }
                 }
             }
         }
@@ -905,18 +907,7 @@ mod tests {
                 lowers[id] + ((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) & luts.mask[id])
             });
             for n in 256..264 {
-                let (ids, offsets, raw) = pack_4way_from_ordered(&values[..n], &lowers, &widths, n);
-                for tz in [0, 1] {
-                    check_block(
-                        &values[..n],
-                        &ids,
-                        read_lane_offsets(&offsets, 0),
-                        &raw,
-                        &luts,
-                        57,
-                        tz,
-                    );
-                }
+                check_packed(&values[..n], &lowers, &widths, 57, &[0, 1]);
             }
         }
     }
@@ -925,7 +916,6 @@ mod tests {
     fn wide_probes_are_only_a_hint() {
         let lowers = [0, 1 << 13];
         let widths = [13, 64];
-        let luts = DecodeLuts::from_slices(&lowers, &widths);
         for n in 256..264 {
             for dense in [false, true] {
                 // Force both probe positions to misrepresent the whole block.
@@ -939,17 +929,8 @@ mod tests {
                         }
                     })
                     .collect();
-                let (ids, off, raw) = pack_4way_from_ordered(&values, &lowers, &widths, n);
+                let ids = check_packed(&values, &lowers, &widths, 64, &[0]);
                 assert_eq!(prefer_wide_loop(&ids, &widths), !dense);
-                check_block(
-                    &values,
-                    &ids,
-                    read_lane_offsets(&off, 0),
-                    &raw,
-                    &luts,
-                    64,
-                    0,
-                );
             }
         }
     }
@@ -978,16 +959,7 @@ mod tests {
                 })
                 .collect();
             for n in 160..=175 {
-                let (ids, off, raw) = pack_4way_from_ordered(&values[..n], &lowers, &widths, n);
-                check_block(
-                    &values[..n],
-                    &ids,
-                    read_lane_offsets(&off, 0),
-                    &raw,
-                    &luts,
-                    width,
-                    0,
-                );
+                check_packed(&values[..n], &lowers, &widths, width, &[0]);
             }
         }
     }
@@ -995,18 +967,10 @@ mod tests {
     #[test]
     fn typed_decode_across_word_boundaries() {
         for width in [1, 7, 28, 56, 57, 58, 63, 64] {
-            let mask = u64::MAX >> (64 - width);
             let lowers = [0, 1];
             let widths = [0, width];
             let luts = DecodeLuts::from_slices(&lowers, &widths);
-            let values: Vec<_> = (0..259u64)
-                .map(|i| match i % 9 {
-                    0..=2 => 0,
-                    3 => mask,
-                    4 => mask.saturating_add(1),
-                    _ => i.wrapping_mul(0x9e37_79b9_7f4a_7c15) & mask,
-                })
-                .collect();
+            let values = two_bin_values(259, width);
             for size in [1, 3, 4, 7, 16, 19, 32, 63, 64, 127, 128, 129, 8192] {
                 let (ids, offsets, raw) = pack_4way_from_ordered(&values, &lowers, &widths, size);
                 for (b, (block, syms)) in values.chunks(size).zip(ids.chunks(size)).enumerate() {
