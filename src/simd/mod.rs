@@ -368,6 +368,17 @@ impl Narrow for i16 {
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 const FLIP_COPY_ROWS: usize = 512;
 
+/// A copy of `luts` whose lower bounds have their `sign` bit flipped.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline]
+fn flip_lowers(luts: &DecodeLuts, sign: u64) -> DecodeLuts {
+    DecodeLuts {
+        lo: luts.lo.map(|lower| lower ^ sign),
+        eb: luts.eb,
+        mask: luts.mask,
+    }
+}
+
 /// Dispatches to an ISA-specific 4-way unpacker into a narrow output if available. Returns
 /// `true` if handled.
 ///
@@ -392,11 +403,10 @@ pub(crate) unsafe fn try_unpack_4way_narrow<T: Narrow>(
             max_ebits,
         };
         // SAFETY: The caller upholds the block bounds.
-        if unsafe { avx512_vbmi::Avx512Vbmi2::try_unpack(block, luts, dst) }
+        let taken = unsafe { avx512_vbmi::Avx512Vbmi2::try_unpack(block, luts, dst) }
             // SAFETY: As above.
-            .or_else(|| unsafe { avx2_unpack::Avx2Bmi2::try_unpack(block, luts, dst) })
-            .is_some()
-        {
+            .or_else(|| unsafe { avx2_unpack::Avx2Bmi2::try_unpack(block, luts, dst) });
+        if taken.is_some() {
             return true;
         }
     }
@@ -405,11 +415,7 @@ pub(crate) unsafe fn try_unpack_4way_narrow<T: Narrow>(
         if T::SIGN != 0 && syms.len() >= FLIP_COPY_ROWS {
             // Flipping a copy of the bounds keeps the XOR out of the per-row loop: the low bits
             // of `(lower ^ sign) + extra` are those of `(lower + extra) ^ sign`.
-            let flipped = DecodeLuts {
-                lo: luts.lo.map(|lower| lower ^ T::SIGN),
-                eb: luts.eb,
-                mask: luts.mask,
-            };
+            let flipped = flip_lowers(luts, T::SIGN);
             // SAFETY: BMI2 was checked and the caller upholds the block bounds.
             unsafe {
                 bmi2::unpack(
@@ -495,11 +501,7 @@ pub(crate) unsafe fn try_unpack_4way_i64(
         // Flipping a copy of the bounds keeps the XOR out of the per-row loop, once the block
         // has enough rows to pay for the copy.
         if syms.len() >= FLIP_COPY_ROWS {
-            let flipped = DecodeLuts {
-                lo: luts.lo.map(|lower| lower ^ 1 << 63),
-                eb: luts.eb,
-                mask: luts.mask,
-            };
+            let flipped = flip_lowers(luts, 1 << 63);
             // SAFETY: BMI2 was checked and the caller upholds the block bounds.
             unsafe {
                 bmi2::unpack(
