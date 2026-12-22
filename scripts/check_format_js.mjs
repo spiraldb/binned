@@ -28,14 +28,17 @@ for (const file of files) {
       }),
   );
   const list = (s) => s.split(",").filter(Boolean);
+  const bigints = (s) => list(s).map((x) => BigInt("0x" + x));
+  const type = F.TYPES[Number(fields.value_type)];
+  const raws = bigints(fields.values);
   const table = fields.table === "0" ? "pow2" : "explicit";
   const enc = F.encode({
-    type: F.TYPES[Number(fields.value_type)],
+    type,
     table,
     blockSize: Number(fields.block_size),
     tz: Number(fields.tz),
-    raws: list(fields.values).map((x) => BigInt("0x" + x)),
-    lowers: table === "explicit" ? list(fields.lowers).map((x) => BigInt("0x" + x)) : undefined,
+    raws,
+    lowers: table === "explicit" ? bigints(fields.lowers) : undefined,
     ebits: table === "explicit" ? list(fields.ebits).map(Number) : undefined,
   });
   const got = { bin_ids: hex(enc.binIds), raw_lane_offsets: u32(enc.laneOffsets), raw_bits: hex(enc.rawBits) };
@@ -46,8 +49,7 @@ for (const file of files) {
     }
   }
   // Detecting tz from the values must agree with the stored tz.
-  const raws = list(fields.values).map((x) => BigInt("0x" + x));
-  if (table === "explicit" && F.detectTz(F.TYPES[Number(fields.value_type)], raws) !== Number(fields.tz)) {
+  if (table === "explicit" && F.detectTz(type, raws) !== Number(fields.tz)) {
     failures++;
     console.error(`${file}: detected tz differs`);
   }
