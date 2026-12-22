@@ -19,7 +19,6 @@ fn print_metric_table(
     codecs: &[&str],
     results: &[ColumnResult],
     extract: impl Fn(&Metrics) -> f64,
-    decimals: usize,
 ) {
     println!("\n### {title}\n");
     print!("| {:<30} |", "column");
@@ -37,7 +36,7 @@ fn print_metric_table(
         print!("| {:<30} |", r.name);
         for m in &r.metrics {
             let v = extract(m);
-            print!(" {v:>12.decimals$} |");
+            print!(" {v:>12.2} |");
         }
         println!();
     }
@@ -62,7 +61,7 @@ fn print_metric_table(
         for ci in 0..codecs.len() {
             let vals: Vec<f64> = subset.iter().map(|r| extract(&r.metrics[ci])).collect();
             let gm = geomean(&vals);
-            print!(" **{gm:>8.decimals$}** |");
+            print!(" **{gm:>8.2}** |");
         }
         println!();
     }
@@ -83,25 +82,13 @@ pub(super) fn print_suite(title: &str, codecs: &[&str], results: &[ColumnResult]
     }
 
     println!("## {title} Columns (262,144 rows)");
-    print_metric_table(
-        "Size (bits/value, lower is better)",
-        codecs,
-        results,
-        |m| m.bpv,
-        2,
-    );
-    print_metric_table(
-        "Encode (GB/s, higher is better)",
-        codecs,
-        results,
-        |m| m.enc_gbs,
-        2,
-    );
-    print_metric_table(
-        "Decode (GB/s, higher is better)",
-        codecs,
-        results,
-        |m| m.dec_gbs,
-        2,
-    );
+    print_metric_table("Size (bits/value, lower is better)", codecs, results, |m| {
+        m.bpv
+    });
+    print_metric_table("Encode (GB/s, higher is better)", codecs, results, |m| {
+        m.enc_gbs
+    });
+    print_metric_table("Decode (GB/s, higher is better)", codecs, results, |m| {
+        m.dec_gbs
+    });
 }
