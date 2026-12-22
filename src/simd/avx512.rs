@@ -29,6 +29,7 @@ use core::arch::x86_64::_mm512_storeu_si512;
 use core::arch::x86_64::_mm512_test_epi64_mask;
 use core::arch::x86_64::_mm512_xor_si512;
 
+use super::avx2::decode_row;
 use crate::float::ordered_quant_to_f64;
 use crate::float::ordered_to_f64_tz0;
 use crate::pack::DecodeLuts;
@@ -172,13 +173,7 @@ unsafe fn decode_tail_u64(
             pos += 4;
         }
         for i in pos..blen {
-            let s = usize::from(*syms.get_unchecked(i));
-            let w = raw_ptr.add(bits[0] >> 3).cast::<u64>().read_unaligned();
-            let u = luts
-                .lo
-                .get_unchecked(s)
-                .wrapping_add((w >> (bits[0] & 7)) & *luts.mask.get_unchecked(s));
-            bits[0] += usize::from(*luts.eb.get_unchecked(s));
+            let u = decode_row(*syms.get_unchecked(i), raw_ptr, luts, &mut bits[0]);
             write(i, u);
         }
     }
