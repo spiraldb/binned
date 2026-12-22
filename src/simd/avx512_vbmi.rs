@@ -212,32 +212,44 @@ static QWORD_LANE: Vector = vector!(8, |k| (k % 4) << 8);
 #[derive(Clone, Copy)]
 struct Qwords([u64; 8]);
 
-/// The window addresses of one chunk: step `s` of lane `l` at `[s / 2].0[2 * l + s % 2]`.
-type Addresses = [Qwords; 2];
+/// The byte addresses of two windows per lane: window `k` of lane `l` at `[2 * l + k]`.
+type Addresses = Qwords;
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2")]
-fn address(a: &Addresses, lane: usize, step: usize) -> usize {
+fn address(a: &Addresses, lane: usize, k: usize) -> usize {
     // A volatile read keeps the stored addresses in memory. Moving them through vector
     // registers instead costs more than the store-to-load forwarding.
     // SAFETY: The index is in bounds and the reference is valid.
-    unsafe { core::ptr::read_volatile(&raw const a[step / 2].0[2 * lane + step % 2]) as usize }
+    unsafe { core::ptr::read_volatile(&raw const a.0[2 * lane + k]) as usize }
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2")]
+fn store_addresses(out: &mut Addresses, bytes: __m512i) {
+    let p = out.0.as_mut_ptr();
+    // Two ymm stores: a zmm store does not forward to loads from its upper half.
+    // SAFETY: `Qwords` is 64 bytes and 64-byte aligned.
+    unsafe {
+        _mm256_store_si256(p.cast(), _mm512_castsi512_si256(bytes));
+        _mm256_store_si256(p.add(4).cast(), _mm512_extracti64x4_epi64::<1>(bytes));
+    }
 }
 
 /// Two 32-byte windows per register: lanes 0 and 1, then lanes 2 and 3.
 ///
 /// # Safety
 ///
-/// Every window of `step` must lie in `bits`.
+/// Window `k` of every lane must lie in `bits`.
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2")]
-unsafe fn windows(bits: *const u8, a: &Addresses, step: usize) -> (__m512i, __m512i) {
+unsafe fn windows(bits: *const u8, a: &Addresses, k: usize) -> (__m512i, __m512i) {
     // SAFETY: The caller checked that the windows lie in `bits`.
     unsafe {
         let pair = |l: usize| {
             _mm512_inserti64x4::<1>(
-                _mm512_castsi256_si512(_mm256_loadu_si256(bits.add(address(a, l, step)).cast())),
-                _mm256_loadu_si256(bits.add(address(a, l + 1, step)).cast()),
+                _mm512_castsi256_si512(_mm256_loadu_si256(bits.add(address(a, l, k)).cast())),
+                _mm256_loadu_si256(bits.add(address(a, l + 1, k)).cast()),
             )
         };
         (pair(0), pair(2))
@@ -263,7 +275,8 @@ impl Prologue {
     }
 
     /// Returns the widths and in-window bit offsets of the 64 rows in lane order, and moves the
-    /// lane cursors in `v` (qwords `2 * lane` and `2 * lane + 1`) past the chunk.
+    /// lane cursors in `v` (qwords `2 * lane` and `2 * lane + 1`) past the chunk. Stores the
+    /// window of step `s` as window `s % 2` of `out[s / 2]`.
     #[inline]
     #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2")]
     fn run<const T: u8>(
@@ -271,7 +284,7 @@ impl Prologue {
         ids: __m512i,
         widths: &ByteTable,
         v: &mut __m512i,
-        out: &mut Addresses,
+        out: &mut [Addresses; 2],
     ) -> (__m512i, __m512i) {
         let w = widths.get::<T>(_mm512_permutexvar_epi8(self.lane_order, ids));
         // Inclusive running totals of the four widths in each dword.
@@ -292,16 +305,8 @@ impl Prologue {
         *v = _mm512_add_epi64(*v, _mm512_maskz_shuffle_epi32(0x5555, incl, _MM_PERM_DDDD));
         let early_bytes = _mm512_srli_epi64::<3>(early);
         let late_bytes = _mm512_srli_epi64::<3>(late);
-        // Two ymm stores: a zmm store does not forward to loads from its upper half.
-        // SAFETY: Each `Qwords` is 64 bytes and 64-byte aligned.
-        unsafe {
-            let p = out[0].0.as_mut_ptr();
-            _mm256_store_si256(p.cast(), _mm512_castsi512_si256(early_bytes));
-            _mm256_store_si256(p.add(4).cast(), _mm512_extracti64x4_epi64::<1>(early_bytes));
-            let p = out[1].0.as_mut_ptr();
-            _mm256_store_si256(p.cast(), _mm512_castsi512_si256(late_bytes));
-            _mm256_store_si256(p.add(4).cast(), _mm512_extracti64x4_epi64::<1>(late_bytes));
-        }
+        store_addresses(&mut out[0], early_bytes);
+        store_addresses(&mut out[1], late_bytes);
         let cursor_bits = _mm512_and_si512(
             _mm512_permutex2var_epi32(early, self.cursors, late),
             _mm512_set1_epi8(7),
@@ -474,7 +479,9 @@ unsafe fn unpack_u64_with<const SIGNED: bool, const T: u8, const L: u8>(
         while i + CHUNK <= n {
             let a = addresses[(i / CHUNK) & 1];
             // The callers do not promise that lane 3 comes last in memory.
-            let last = (0..4).map(|lane| address(&a, lane, 3)).fold(0, usize::max);
+            let last = (0..4)
+                .map(|lane| address(&a[1], lane, 1))
+                .fold(0, usize::max);
             if last + WINDOW > raw_bits.len() {
                 break;
             }
@@ -492,7 +499,7 @@ unsafe fn unpack_u64_with<const SIGNED: bool, const T: u8, const L: u8>(
                 let rw = opaque(_mm512_permutex2var_epi64(cr, step_rows[half], cw));
                 for u in 0..2 {
                     let s = 2 * half + u;
-                    let (ta, tb) = windows(bits, &a, s);
+                    let (ta, tb) = windows(bits, &a[half], u);
                     for h in 0..2 {
                         // Byte 0 is the offset, byte 1 the lane and byte 2 the width.
                         let y = _mm512_ternarylogic_epi64::<0xEA>(
@@ -640,7 +647,9 @@ unsafe fn unpack_u32_with<const SIGNED: bool, const T: u8, const L: u8>(
         }
         while i + CHUNK <= n {
             let a = addresses[(i / CHUNK) & 1];
-            let last = (0..4).map(|lane| address(&a, lane, 3)).fold(0, usize::max);
+            let last = (0..4)
+                .map(|lane| address(&a[1], lane, 1))
+                .fold(0, usize::max);
             if last + WINDOW > raw_bits.len() {
                 break;
             }
@@ -658,7 +667,7 @@ unsafe fn unpack_u32_with<const SIGNED: bool, const T: u8, const L: u8>(
                 let rw = opaque(_mm512_permutex2var_epi64(cr, step_rows[half], cw));
                 for u in 0..2 {
                     let s = 2 * half + u;
-                    let (ta, tb) = windows(bits, &a, s);
+                    let (ta, tb) = windows(bits, &a[half], u);
                     // Byte 0 is the offset, byte 1 the lane and byte 2 the width.
                     let y = _mm512_ternarylogic_epi32::<0xEA>(
                         opaque(_mm512_permutexvar_epi8(row_dwords[u], rw)),
@@ -753,7 +762,7 @@ impl Prologue16 {
     }
 
     /// Returns the offsets, the widths and lanes (`w << 3 | lane`), and the lower bounds of
-    /// rows 0..32 and 32..64. Stores the window of group `g` of lane `l` at `out.0[2 * l + g]`.
+    /// rows 0..32 and 32..64. Stores the window of group `g` as window `g` of `out`.
     #[inline]
     #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2")]
     fn run<const T: u8>(
@@ -762,7 +771,7 @@ impl Prologue16 {
         widths: &ByteTable,
         lowers: &[ByteTable; 2],
         v: &mut __m512i,
-        out: &mut Qwords,
+        out: &mut Addresses,
     ) -> [__m512i; 4] {
         let w = widths.get::<T>(_mm512_permutexvar_epi8(self.lane_order, ids));
         // Inclusive running totals of the eight widths in each qword.
@@ -775,13 +784,7 @@ impl Prologue16 {
             *v,
             _mm512_add_epi64(group, _mm512_shuffle_epi32::<0x4E>(group)),
         );
-        let bytes = _mm512_srli_epi64::<3>(at);
-        // SAFETY: `Qwords` is 64 bytes and 64-byte aligned.
-        unsafe {
-            let p = out.0.as_mut_ptr();
-            _mm256_store_si256(p.cast(), _mm512_castsi512_si256(bytes));
-            _mm256_store_si256(p.add(4).cast(), _mm512_extracti64x4_epi64::<1>(bytes));
-        }
+        store_addresses(out, _mm512_srli_epi64::<3>(at));
         let cursor = _mm512_and_si512(
             _mm512_shuffle_epi8(at, self.qword_byte0),
             _mm512_set1_epi8(7),
@@ -883,10 +886,8 @@ unsafe fn unpack_u16_with<const SIGNED: bool, const T: u8>(
         }
         while i + CHUNK <= n {
             let a = addresses[(i / CHUNK) & 1];
-            let at = |lane: usize, g: usize| {
-                core::ptr::read_volatile(&raw const a.0[2 * lane + g]) as usize
-            };
-            if (0..4).map(|lane| at(lane, 1)).fold(0, usize::max) + WINDOW > raw_bits.len() {
+            let last = (0..4).map(|lane| address(&a, lane, 1)).fold(0, usize::max);
+            if last + WINDOW > raw_bits.len() {
                 break;
             }
             let [offsets, lanes, lo_a, lo_b] = state;
@@ -901,13 +902,7 @@ unsafe fn unpack_u16_with<const SIGNED: bool, const T: u8>(
                 );
             }
             for (g, base) in [lo_a, lo_b].into_iter().enumerate() {
-                let pair = |l: usize| {
-                    _mm512_inserti64x4::<1>(
-                        _mm512_castsi256_si512(_mm256_loadu_si256(bits.add(at(l, g)).cast())),
-                        _mm256_loadu_si256(bits.add(at(l + 1, g)).cast()),
-                    )
-                };
-                let (ta, tb) = (pair(0), pair(2));
+                let (ta, tb) = windows(bits, &a, g);
                 let y = _mm512_permutex2var_epi8(offsets, group_words[g], lanes);
                 // `y >> 3` is the row's byte in its window plus 32 bytes per lane.
                 let low = _mm512_add_epi16(_mm512_multishift_epi64_epi8(word_byte, y), next_byte);
