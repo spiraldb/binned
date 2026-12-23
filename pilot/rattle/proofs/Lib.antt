@@ -1,14 +1,339 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- SPDX-FileCopyrightText: Copyright 2026 SpiralDB, Inc. and the Vortex contributors
 
+-- The goals that the default tactic leaves. The mathematics is in the modules below.
+
 from RattleGenerated.Prelude use ThisTarget
 mod proofs {𝓁} ⦃this_target : ThisTarget⦄ where
 pub mod Round
 pub mod Code
 pub mod Whole
+pub mod Steps
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.binned.crate.needs {𝓁} as needs
+from Rattle.binned.crate.proofs.Code use added, bytes_more, closed, fewer, fits_length, loaded, moved, pack_done
+from Rattle.binned.crate.proofs.Round use push_small
+from Rattle.binned.crate.proofs.Steps use
+    Bytes_of, fits_found, four_inside, four_reads, four_rows, got, no_rows, pack_quad, pack_single, single_row
+from Rattle.binned.crate.proofs.Whole use Finished, Packed, all_packed, joined, start
+from Rattle.binned.specs use Bytes, Fits, field, lane_at, lane_of, slack
+from Rattle.binned.specs.Lanes use Four, Lane, pack
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists, with_powers
-from native.List use elements, lengths
-from std.List use append-nil, append_assoc
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.core.specs.Numbers.Bits use of_little_endian
+from Rattle.core.specs.Traits.Clone use Appends, Equal
+from Rattle.lemmas.specs.Base use and_mask
+from native.List use drop, elements, length, lengths, replicate, take
+from native.Bits use two-pow-le-two-pow, two-pow-lt-two-pow
+from native.Nat use mod-eq_of_lt, mul-le-mul
+from native.List use get_elem?
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from RattleGenerated.Prelude use Some
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_clones
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
 
 pub ruleset default_tactic =
     (auto, with_elements, with_lists, with_powers, elements, lengths, append-nil, append_assoc)
+
+-- ---- Writer
+
+shifted : (x w c : ℕ) → x < 2 ^ w → w ≤ 64 → c < 8 → x * 2 ^ c % 2 ^ 128 ≡ x * 2 ^ c
+shifted x w c fits wide few = mod-eq_of_lt (below (2 ^ c) (two-pow-le-two-pow c 7 omega) (two-pow-le-two-pow w 64 wide))
+  where
+    below : (p : ℕ) → p ≤ 2 ^ 7 → 2 ^ w ≤ 2 ^ 64 → x * p < 2 ^ 128
+    below p small big = omega (mul-le-mul {n₁ = x} {m₁ = p} {n₂ = 2 ^ 64} {m₂ = 2 ^ 7} (omega (fits, big)) small)
+
+pub impl-Writer-push-bytes-init : needs.impl-Writer-push-bytes-init-goal
+impl-Writer-push-bytes-init known =
+    let self = known.args.self.old in
+    let x = known.args.extra in
+    let w = known.args.width in
+    let ready = known.requires.ready in
+    let is : known.pending.result ≡ self.pending + x * 2 ^ self.count =
+      known.pending.is
+      ∙ ap (λ v. self.pending + v) (shifted x w self.count known.requires.fits known.requires.wide ready.2) in
+    rw (is, known.count.is)
+      ( ready.0
+      , push_small (record { value = self.pending; bits = self.count }) x w ready.1 known.requires.fits
+      , omega (ready.2, known.requires.wide)
+      , added self.bytes self.pending self.count x w )
+
+pub impl-Writer-push-bytes-preserved : needs.impl-Writer-push-bytes-preserved-goal
+impl-Writer-push-bytes-preserved known =
+    let now = known.bytes in
+    let old = now.invariant in
+    let pushed = known.push.ensures.value in
+    rw (pushed, known.pending-2.is, known.count-2.is)
+      ( bytes_more now.self-bytes (now.pending % 256) old.0 omega
+      , fewer now.pending now.count known.bytes-test.is old.1
+      , omega old.2
+      , moved now.self-bytes now.pending now.count known.bytes-test.is ∙ old.3 )
+
+pub impl-Writer-finish-returns : needs.impl-Writer-finish-returns-goal
+impl-Writer-finish-returns known =
+    let self = known.args.self in
+    elim known.if-count-gt0.branch [
+      | inl way ↦ ap of_little_endian (way.bytes-is ∙ way.push.ensures.value) ∙ closed self.bytes self.pending
+      | inr way ↦
+        ap of_little_endian way.bytes-is
+        ∙ none self.count self.pending (2 ^ (8 * length self.bytes)) (of_little_endian self.bytes)
+            way.if-count-gt0.is known.requires.1
+    ]
+  where
+    none : (c p q n : ℕ) → c ≤ 0 → p < 2 ^ c → n ≡ n + p * q
+    none c p q n zero low =
+        let still : c ≡ 0 = omega in
+        let nothing : p ≡ 0 = omega (subst (λ k. p < 2 ^ k) still low) in
+        rw nothing omega
+
+-- ---- read
+
+pub read-returns : needs.read-returns-goal
+read-returns known =
+    let raw = known.args.raw.now in
+    let at = known.args.at in
+    let w = known.args.width in
+    let bytes = Bytes_of raw known.ranges.raw-items in
+    let rest = known.split_at-rest.ensures.rest in
+    elim known.if-width-le57.branch [
+      | inl way ↦
+        let word : way.from_le_bytes-word.result ≡ of_little_endian (take 8 (drop (at / 8) raw)) =
+          grind only (way.from_le_bytes-word.ensures.value, way.unwrap.ensures.value,
+            way.first_chunk.ensures.value, rest) in
+        let mask : 1 * 2 ^ w % 2 ^ 64 ≡ 2 ^ w =
+          one_shift w 64 (omega way.if-width-le57.is) in
+        way.value-is
+        ∙ ap₂ (λ v m. bit_and (v / 2 ^ (at % 8)) (m - 1)) word mask
+        ∙ and_mask _ w
+        ∙ loaded raw 8 at w bytes omega (omega way.if-width-le57.is)
+      | inr way ↦
+        let word : way.from_le_bytes-word-else-width-le57.result
+            ≡ of_little_endian (take 16 (drop (at / 8) raw)) =
+          grind only (way.from_le_bytes-word-else-width-le57.ensures.value,
+            way.unwrap-else-width-le57.ensures.value, way.first_chunk-else-width-le57.ensures.value, rest) in
+        way.value-is
+        ∙ ap₂ (λ v m. v / 2 ^ (at % 8) % m) word (one_shift w 128 (omega known.requires.wide))
+        ∙ loaded raw 16 at w bytes known.requires.slack (omega known.requires.wide)
+    ]
+  where
+    one_shift : (w b : ℕ) → w < b → 1 * 2 ^ w % 2 ^ b ≡ 2 ^ w
+    one_shift w b low = ap (λ v. v % 2 ^ b) omega ∙ mod-eq_of_lt (two-pow-lt-two-pow w b low)
+
+-- ---- pack
+
+abbrev all_of : (lowers ebits ids values : List ℕ) → Four
+all_of lowers ebits ids values = pack lowers ebits start.a start.b start.c start.d ids values
+
+values_too : (lowers ebits ids values : List ℕ) (i : ℕ) {id : ℕ}
+    → Fits lowers ebits ids values
+    → get_elem? ids i ≡ Some id
+    → i < length values
+values_too lowers ebits ids values i fits found =
+    omega (fits_length lowers ebits ids values fits, at_bound ids i found)
+
+pub pack-in_bounds-values : needs.pack-in_bounds-values-goal
+pack-in_bounds-values known = values_too _ _ _ _ known.quads.i known.requires.fits known.element-ids.is
+
+pub pack-put-requires-clause-above : needs.pack-put-requires-clause-above-goal
+pack-put-requires-clause-above known =
+    (fits_found _ known.args.ebits.now _ _ known.quads.i known.requires.fits known.element-ids.is
+      known.element-values.is).0
+
+pub pack-put-requires-clause-below : needs.pack-put-requires-clause-below-goal
+pack-put-requires-clause-below known =
+    (fits_found _ _ _ _ known.quads.i known.requires.fits known.element-ids.is known.element-values.is).1
+
+pub pack-in_bounds-values-2 : needs.pack-in_bounds-values-2-goal
+pack-in_bounds-values-2 known = values_too _ _ _ _ (known.quads.i + 1) known.requires.fits known.element-ids-2.is
+
+pub pack-put-2-requires-clause-above : needs.pack-put-2-requires-clause-above-goal
+pack-put-2-requires-clause-above known =
+    (fits_found _ known.args.ebits.now _ _ (known.quads.i + 1) known.requires.fits known.element-ids-2.is
+      known.element-values-2.is).0
+
+pub pack-put-2-requires-clause-below : needs.pack-put-2-requires-clause-below-goal
+pack-put-2-requires-clause-below known =
+    (fits_found _ _ _ _ (known.quads.i + 1) known.requires.fits known.element-ids-2.is known.element-values-2.is).1
+
+pub pack-in_bounds-values-3 : needs.pack-in_bounds-values-3-goal
+pack-in_bounds-values-3 known = values_too _ _ _ _ (known.quads.i + 2) known.requires.fits known.element-ids-3.is
+
+pub pack-put-3-requires-clause-above : needs.pack-put-3-requires-clause-above-goal
+pack-put-3-requires-clause-above known =
+    (fits_found _ known.args.ebits.now _ _ (known.quads.i + 2) known.requires.fits known.element-ids-3.is
+      known.element-values-3.is).0
+
+pub pack-put-3-requires-clause-below : needs.pack-put-3-requires-clause-below-goal
+pack-put-3-requires-clause-below known =
+    (fits_found _ _ _ _ (known.quads.i + 2) known.requires.fits known.element-ids-3.is known.element-values-3.is).1
+
+pub pack-in_bounds-values-4 : needs.pack-in_bounds-values-4-goal
+pack-in_bounds-values-4 known = values_too _ _ _ _ (known.quads.i + 3) known.requires.fits known.element-ids-4.is
+
+pub pack-put-4-requires-clause-above : needs.pack-put-4-requires-clause-above-goal
+pack-put-4-requires-clause-above known =
+    (fits_found _ known.args.ebits.now _ _ (known.quads.i + 3) known.requires.fits known.element-ids-4.is
+      known.element-values-4.is).0
+
+pub pack-put-4-requires-clause-below : needs.pack-put-4-requires-clause-below-goal
+pack-put-4-requires-clause-below known =
+    (fits_found _ _ _ _ (known.quads.i + 3) known.requires.fits known.element-ids-4.is known.element-values-4.is).1
+
+pub pack-in_bounds-values-5 : needs.pack-in_bounds-values-5-goal
+pack-in_bounds-values-5 known = values_too _ _ _ _ known.tail.i known.requires.fits known.element-ids.is
+
+pub pack-put-5-requires-clause-above : needs.pack-put-5-requires-clause-above-goal
+pack-put-5-requires-clause-above known =
+    (fits_found _ known.args.ebits.now _ _ known.tail.i known.requires.fits known.element-ids.is
+      known.element-values.is).0
+
+pub pack-put-5-requires-clause-below : needs.pack-put-5-requires-clause-below-goal
+pack-put-5-requires-clause-below known =
+    (fits_found _ _ _ _ known.tail.i known.requires.fits known.element-ids.is known.element-values.is).1
+
+pub pack-quads-preserved : needs.pack-quads-preserved-goal
+pack-quads-preserved known =
+    let old = known.quads.invariant in
+    ( known.put.ensures.ready
+    , known.put-2.ensures.ready
+    , known.put-3.ensures.ready
+    , known.put-4.ensures.ready
+    , omega (known.i.is, at_bound known.args.ids.now (known.quads.i + 3) known.element-ids-4.is)
+    , pack_quad _ _ _ _ _ _ _ _ _ _ _ _ known.quads.i _ _
+        (fits_length _ _ _ _ known.requires.fits) known.element-ids.is known.element-ids-2.is
+        known.element-ids-3.is known.element-ids-4.is known.element-values.is known.element-values-2.is
+        known.element-values-3.is known.element-values-4.is known.put.ensures.put known.put-2.ensures.put
+        known.put-3.ensures.put known.put-4.ensures.put known.i.is old.5 )
+
+pub pack-tail-preserved : needs.pack-tail-preserved-goal
+pack-tail-preserved known =
+    let old = known.tail.invariant in
+    ( known.put-5.ensures.ready
+    , old.1
+    , old.2
+    , old.3
+    , omega (known.i.is, at_bound known.args.ids.now known.tail.i known.element-ids.is)
+    , omega (known.i.is, old.5)
+    , pack_single _ _ _ _ _ _ _ _ _ known.tail.i _ _ (fits_length _ _ _ _ known.requires.fits)
+        known.element-ids.is known.element-values.is old.5 known.put-5.ensures.put known.i.is old.6 )
+
+finished : (known : needs.pack-at-returns-clause-size)
+    → Packed known.args.lowers.now known.args.ebits.now known.finish.result known.finish-2.result
+        known.finish-3.result known.finish-4.result known.args.ids.now known.args.values.now
+finished known =
+    let old = known.tail.invariant in
+    let lowers = known.args.lowers.now in
+    let ebits = known.args.ebits.now in
+    let ids = known.args.ids.now in
+    let values = known.args.values.now in
+    let lanes : Four = record {
+      a = lane_of known.tail.a;
+      b = lane_of known.quads.b;
+      c = lane_of known.quads.c;
+      d = lane_of known.quads.d;
+    } in
+    let done : lanes ≡ all_of lowers ebits ids values =
+      sym (pack_done lowers ebits ids values lanes.a lanes.b lanes.c lanes.d known.tail.i
+        (omega (known.tail-test.is, known.len-2.ensures.value)))
+      ∙ old.6 in
+    all_packed lowers ebits _ _ _ _ ids values known.requires.wide known.requires.fits
+      (ending _ _ _ (ap (λ (t : Four). t.a) done) known.finish.ensures.value known.finish.ensures.room
+        known.finish.ensures.bytes)
+      (ending _ _ _ (ap (λ (t : Four). t.b) done) known.finish-2.ensures.value known.finish-2.ensures.room
+        known.finish-2.ensures.bytes)
+      (ending _ _ _ (ap (λ (t : Four). t.c) done) known.finish-3.ensures.value known.finish-3.ensures.room
+        known.finish-3.ensures.bytes)
+      (ending _ _ _ (ap (λ (t : Four). t.d) done) known.finish-4.ensures.value known.finish-4.ensures.room
+        known.finish-4.ensures.bytes)
+  where
+    ending : (xs : List ℕ) (s t : Lane)
+        → s ≡ t
+        → of_little_endian xs ≡ s.value
+        → length xs ≡ (s.bits + 7) / 8
+        → Bytes xs
+        → Finished xs t
+    ending xs s t same value room bytes =
+        subst (Finished xs) same (record { value = value; room = room; bytes = bytes })
+
+pub pack-returns-clause-size : needs.pack-returns-clause-size-goal
+pack-returns-clause-size known = rw known.join.ensures.raw (finished known).size
+
+pub pack-returns-clause-inside : needs.pack-returns-clause-inside-goal
+pack-returns-clause-inside known =
+    rw (known.join.ensures.raw, known.join.ensures.b, known.join.ensures.c, known.join.ensures.d)
+      (finished known).inside
+
+pub pack-returns-clause-back : needs.pack-returns-clause-back-goal
+pack-returns-clause-back known =
+    rw (known.join.ensures.raw, known.join.ensures.b, known.join.ensures.c, known.join.ensures.d)
+      (finished known).back
+
+-- ---- join
+
+appended : {old more new : List ℕ} → Appends Equal old more new → new ≡ old ++ more
+appended {old} {more} (copy, same, is) = is ∙ ap (λ r. old ++ r) (equal_clones more copy same)
+
+pub join-returns-clause-raw : needs.join-returns-clause-raw-goal
+unfolding replicate
+join-returns-clause-raw known =
+    let one = appended known.extend_from_slice.ensures.value in
+    let two = appended known.extend_from_slice-2.ensures.value in
+    let three = appended known.extend_from_slice-3.ensures.value in
+    let four = appended {more = slack} known.extend_from_slice-4.ensures.value in
+    grind only (one, two, three, four, known.deref.ensures.value, known.deref-2.ensures.value,
+      known.deref-3.ensures.value, append_assoc)
+
+-- ---- unpack
+
+room : (at end : ℕ) (n : ℕ) → 16 ≤ n → end ≡ 8 * (n - 16) → at ≤ end → at / 8 + 16 ≤ n
+room at end n slack is low = omega
+
+pub unpack-get-2-requires-clause-slack : needs.unpack-get-2-requires-clause-slack-goal
+unpack-get-2-requires-clause-slack known =
+    let inside =
+      four_inside known.args.ebits.now known.args.ids.now _ _ _ _ _ known.quads.i
+        (omega (known.quads-test.is, known.len.ensures.value)) known.quads.invariant.1 in
+    room _ _ _ known.requires.slack refl inside.1
+
+pub unpack-get-3-requires-clause-slack : needs.unpack-get-3-requires-clause-slack-goal
+unpack-get-3-requires-clause-slack known =
+    let inside =
+      four_inside known.args.ebits.now known.args.ids.now _ _ _ _ _ known.quads.i
+        (omega (known.quads-test.is, known.len.ensures.value)) known.quads.invariant.1 in
+    room _ _ _ known.requires.slack refl inside.2
+
+pub unpack-get-4-requires-clause-slack : needs.unpack-get-4-requires-clause-slack-goal
+unpack-get-4-requires-clause-slack known =
+    let inside =
+      four_inside known.args.ebits.now known.args.ids.now _ _ _ _ _ known.quads.i
+        (omega (known.quads-test.is, known.len.ensures.value)) known.quads.invariant.1 in
+    room _ _ _ known.requires.slack refl inside.3
+
+pub unpack-quads-preserved : needs.unpack-quads-preserved-goal
+unpack-quads-preserved known =
+    let old = known.quads.invariant in
+    rw (known.i.is, known.a.is, known.b.is, known.c.is, known.d.is)
+      ( omega (at_bound known.args.ids.now (known.quads.i + 3) known.element-ids-4.is)
+      , four_reads _ _ _ _ _ _ _ known.quads.i known.element-ids.is known.element-ids-2.is
+          known.element-ids-3.is known.element-ids-4.is known.element-ebits.is known.element-ebits-2.is
+          known.element-ebits-3.is known.element-ebits-4.is old.1
+      , four_rows _ _ _ _ _ _ _ _ _ _ _ _ _ _ known.quads.i known.element-ids.is known.element-ids-2.is
+          known.element-ids-3.is known.element-ids-4.is known.element-ebits.is known.element-ebits-2.is
+          known.element-ebits-3.is known.element-ebits-4.is known.get.ensures.value
+          known.get-2.ensures.value known.get-3.ensures.value known.get-4.ensures.value
+          known.push.ensures.value known.push-2.ensures.value known.push-3.ensures.value
+          known.push-4.ensures.value old.2 )
+
+pub unpack-tail-preserved : needs.unpack-tail-preserved-goal
+unpack-tail-preserved known =
+    let old = known.tail.invariant in
+    let next =
+      single_row _ _ _ _ _ _ _ _ _ _ _ _ known.tail.i known.element-ids.is known.element-ebits.is old.1
+        known.get-5.ensures.value known.push-5.ensures.value old.2 old.3 in
+    rw (known.i.is, known.a.is) (omega (at_bound known.args.ids.now known.tail.i known.element-ids.is), omega old.1, next.0, next.1)
+
+pub unpack-returns : needs.unpack-returns-goal
+unpack-returns known =
+    no_rows known.args.lowers.now known.args.ebits.now known.args.raw.now known.args.ids.now _ _ _ _ _ _
+      known.tail.i (omega (known.tail-test.is, known.len-2.ensures.value)) known.tail.invariant.3

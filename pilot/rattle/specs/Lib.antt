@@ -5,6 +5,7 @@
 
 pub mod Lanes
 pub mod Writing
+pub from Lanes use empty, push, put
 pub from Writing use Bytes, Ready, lane_at, lane_of
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.core.specs.Numbers.Bits use of_little_endian

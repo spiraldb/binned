@@ -1,0 +1,184 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- SPDX-FileCopyrightText: Copyright 2026 SpiralDB, Inc. and the Vortex contributors
+
+-- The lemmas of Code.antt and Whole.antt, as the loops meet them: with elements that an index found.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.binned.crate.proofs.Code use
+    added, block_done, block_four, block_one, fewer, fits_at, fits_length, moved, pack_done, pack_four,
+    pack_one, reads_four, reads_one
+from Rattle.binned.crate.proofs.Round use push_small
+from Rattle.binned.specs use Bytes, Fits, Reads, block, lane_at, row
+from Rattle.binned.specs.Lanes use Four, Lane, pack, push, put
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from native.List use drop, get_elem?, get_elem?-eq-get_or, get_or, get_or-eq_default, length
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub got : (xs : List ℕ) (i : ℕ) {v : ℕ} → get_elem? xs i ≡ some v → get_or xs i 0 ≡ v
+got xs i found = grind only (get_elem?-eq-get_or xs 0 (at_bound xs i found), found)
+
+pub Bytes_of : (xs : List ℕ)
+    → ((i v : ℕ) → get_elem? xs i ≡ some v → v < 2 ^ 8)
+    → Bytes xs
+Bytes_of xs each i =
+    let cases : (i < length xs) ⊎ (length xs ≤ i) = omega in
+    elim cases [
+      | inl low ↦ omega (each i (get_or xs i 0) (get_elem?-eq-get_or xs 0 low))
+      | inr past ↦ omega (get_or-eq_default xs 0 past)
+    ]
+
+-- What a row's value needs, for `put`.
+pub fits_found : (lowers ebits ids values : List ℕ) (i : ℕ) {id v : ℕ}
+    → Fits lowers ebits ids values
+    → get_elem? ids i ≡ some id
+    → get_elem? values i ≡ some v
+    → (get_or lowers id 0 ≤ v) × (v < get_or lowers id 0 + 2 ^ get_or ebits id 0)
+fits_found lowers ebits ids values i {id} {v} fits one two =
+    let all = fits_at lowers ebits ids values i fits (at_bound ids i one) in
+    subst (λ x. (get_or lowers x 0 ≤ v) × (v < get_or lowers x 0 + 2 ^ get_or ebits x 0)) (got ids i one)
+      (subst (λ y. (get_or lowers (get_or ids i 0) 0 ≤ y)
+          × (y < get_or lowers (get_or ids i 0) 0 + 2 ^ get_or ebits (get_or ids i 0) 0))
+        (got values i two) (all.0, all.1))
+
+pub pack_quad : (lowers ebits ids values : List ℕ) (a b c d a' b' c' d' : Lane) (i i' : ℕ) (all : Four)
+    {j k l m u v w x : ℕ}
+    → length ids ≡ length values
+    → get_elem? ids i ≡ some j
+    → get_elem? ids (i + 1) ≡ some k
+    → get_elem? ids (i + 2) ≡ some l
+    → get_elem? ids (i + 3) ≡ some m
+    → get_elem? values i ≡ some u
+    → get_elem? values (i + 1) ≡ some v
+    → get_elem? values (i + 2) ≡ some w
+    → get_elem? values (i + 3) ≡ some x
+    → a' ≡ put lowers ebits a j u
+    → b' ≡ put lowers ebits b k v
+    → c' ≡ put lowers ebits c l w
+    → d' ≡ put lowers ebits d m x
+    → i' ≡ i + 4
+    → pack lowers ebits a b c d (drop i ids) (drop i values) ≡ all
+    → pack lowers ebits a' b' c' d' (drop i' ids) (drop i' values) ≡ all
+pack_quad lowers ebits ids values a b c d a' b' c' d' i i' all same j k l m u v w x pa pb pc pd step held =
+    let last = at_bound ids (i + 3) m in
+    rw (pa, pb, pc, pd, step, sym (got ids i j), sym (got ids (i + 1) k), sym (got ids (i + 2) l),
+      sym (got ids (i + 3) m), sym (got values i u), sym (got values (i + 1) v),
+      sym (got values (i + 2) w), sym (got values (i + 3) x))
+      (sym (pack_four lowers ebits ids values a b c d i same omega) ∙ held)
+
+pub pack_single : (lowers ebits ids values : List ℕ) (a b c d a' : Lane) (i i' : ℕ) (all : Four) {j u : ℕ}
+    → length ids ≡ length values
+    → get_elem? ids i ≡ some j
+    → get_elem? values i ≡ some u
+    → length ids < i + 4
+    → a' ≡ put lowers ebits a j u
+    → i' ≡ i + 1
+    → pack lowers ebits a b c d (drop i ids) (drop i values) ≡ all
+    → pack lowers ebits a' b c d (drop i' ids) (drop i' values) ≡ all
+pack_single lowers ebits ids values a b c d a' i i' all same j u few pa step held =
+    rw (pa, step, sym (got ids i j), sym (got values i u))
+      (sym (pack_one lowers ebits ids values a b c d i same (at_bound ids i j) few) ∙ held)
+
+-- ---- unpack
+
+pub four_reads : (ebits ids : List ℕ) (end a b c d i : ℕ) {j k l m p q r t : ℕ}
+    → get_elem? ids i ≡ some j
+    → get_elem? ids (i + 1) ≡ some k
+    → get_elem? ids (i + 2) ≡ some l
+    → get_elem? ids (i + 3) ≡ some m
+    → get_elem? ebits j ≡ some p
+    → get_elem? ebits k ≡ some q
+    → get_elem? ebits l ≡ some r
+    → get_elem? ebits m ≡ some t
+    → Reads ebits end a b c d (drop i ids)
+    → Reads ebits end (a + p) (b + q) (c + r) (d + t) (drop (i + 4) ids)
+four_reads ebits ids end a b c d i {j} {k} {l} {m} ij ik il im ep eq er et reads =
+    rw (sym (got ebits j ep), sym (got ebits k eq), sym (got ebits l er), sym (got ebits m et),
+      sym (got ids i ij), sym (got ids (i + 1) ik), sym (got ids (i + 2) il), sym (got ids (i + 3) im))
+      (reads_four ebits ids end a b c d i (last_in ids i im) reads).4
+  where
+    last_in : (ids : List ℕ) (i : ℕ) {m : ℕ} → get_elem? ids (i + 3) ≡ some m → i + 4 ≤ length ids
+    last_in ids i im = omega (at_bound ids (i + 3) im)
+
+-- All four lanes of a whole quad are inside.
+pub four_inside : (ebits ids : List ℕ) (end a b c d i : ℕ)
+    → i + 4 ≤ length ids
+    → Reads ebits end a b c d (drop i ids)
+    → (a ≤ end) × (b ≤ end) × (c ≤ end) × (d ≤ end)
+four_inside ebits ids end a b c d i within reads =
+    let all = reads_four ebits ids end a b c d i within reads in
+    (omega all.0, omega all.1, omega all.2, omega all.3)
+
+pub four_rows : (lowers ebits raw ids out out1 out2 out3 out4 all : List ℕ) (a b c d i : ℕ)
+    {j k l m p q r t u v w x : ℕ}
+    → get_elem? ids i ≡ some j
+    → get_elem? ids (i + 1) ≡ some k
+    → get_elem? ids (i + 2) ≡ some l
+    → get_elem? ids (i + 3) ≡ some m
+    → get_elem? ebits j ≡ some p
+    → get_elem? ebits k ≡ some q
+    → get_elem? ebits l ≡ some r
+    → get_elem? ebits m ≡ some t
+    → u ≡ row lowers ebits raw j a
+    → v ≡ row lowers ebits raw k b
+    → w ≡ row lowers ebits raw l c
+    → x ≡ row lowers ebits raw m d
+    → out1 ≡ out ++ (u ∷ [])
+    → out2 ≡ out1 ++ (v ∷ [])
+    → out3 ≡ out2 ++ (w ∷ [])
+    → out4 ≡ out3 ++ (x ∷ [])
+    → out ++ block lowers ebits raw a b c d (drop i ids) ≡ all
+    → out4 ++ block lowers ebits raw (a + p) (b + q) (c + r) (d + t) (drop (i + 4) ids) ≡ all
+four_rows lowers ebits raw ids out out1 out2 out3 out4 all a b c d i {j} {k} {l} {m} {u} {v} {w} {x}
+    ij ik il im ep eq er et ru rv rw' rx o1 o2 o3 o4 held =
+    let rest =
+      block lowers ebits raw (a + get_or ebits (get_or ids i 0) 0)
+        (b + get_or ebits (get_or ids (i + 1) 0) 0) (c + get_or ebits (get_or ids (i + 2) 0) 0)
+        (d + get_or ebits (get_or ids (i + 3) 0) 0) (drop (i + 4) ids) in
+    let grown : out4 ++ rest ≡ out ++ (u ∷ v ∷ w ∷ x ∷ rest) =
+      rw (o4, o3, o2, o1) (flat out u v w x rest) in
+    let same : u ∷ v ∷ w ∷ x ∷ rest ≡ block lowers ebits raw a b c d (drop i ids) =
+      rw (ru, rv, rw', rx, sym (got ids i ij), sym (got ids (i + 1) ik), sym (got ids (i + 2) il),
+        sym (got ids (i + 3) im))
+        (sym (block_four lowers ebits raw ids a b c d i (omega (at_bound ids (i + 3) im)))) in
+    rw (sym (got ebits j ep), sym (got ebits k eq), sym (got ebits l er), sym (got ebits m et),
+      sym (got ids i ij), sym (got ids (i + 1) ik), sym (got ids (i + 2) il), sym (got ids (i + 3) im))
+      (grown ∙ ap (λ r. out ++ r) same ∙ held)
+  where
+    flat : (o : List ℕ) (u v w x : ℕ) (rest : List ℕ)
+        → (((o ++ (u ∷ [])) ++ (v ∷ [])) ++ (w ∷ [])) ++ (x ∷ []) ++ rest ≡ o ++ (u ∷ v ∷ w ∷ x ∷ rest)
+    flat [] u v w x rest = refl
+    flat (y ∷ o) u v w x rest = ap (λ r. y ∷ r) (flat o u v w x rest)
+
+pub single_row : (lowers ebits raw ids out out1 all : List ℕ) (end a b c d i : ℕ) {j p u : ℕ}
+    → get_elem? ids i ≡ some j
+    → get_elem? ebits j ≡ some p
+    → length ids < i + 4
+    → u ≡ row lowers ebits raw j a
+    → out1 ≡ out ++ (u ∷ [])
+    → Reads ebits end a b c d (drop i ids)
+    → out ++ block lowers ebits raw a b c d (drop i ids) ≡ all
+    → Reads ebits end (a + p) b c d (drop (i + 1) ids)
+      × (out1 ++ block lowers ebits raw (a + p) b c d (drop (i + 1) ids) ≡ all)
+single_row lowers ebits raw ids out out1 all end a b c d i {j} {u} ij ep few ru o1 reads held =
+    let low = at_bound ids i ij in
+    let width : get_or ebits (get_or ids i 0) 0 ≡ _ = ap (λ k. get_or ebits k 0) (got ids i ij) ∙ got ebits j ep in
+    let rest = block lowers ebits raw (a + get_or ebits (get_or ids i 0) 0) b c d (drop (i + 1) ids) in
+    let same : u ∷ rest ≡ block lowers ebits raw a b c d (drop i ids) =
+      ap (λ v. v ∷ rest) (ru ∙ ap (λ k. row lowers ebits raw k a) (sym (got ids i ij)))
+      ∙ sym (block_one lowers ebits raw ids a b c d i low few) in
+    ( subst (λ w. Reads ebits end (a + w) b c d (drop (i + 1) ids)) width
+        (reads_one ebits ids end a b c d i low few reads).1
+    , subst (λ w. out1 ++ block lowers ebits raw (a + w) b c d (drop (i + 1) ids) ≡ all) width
+        (ap (λ o. o ++ rest) o1 ∙ append_assoc out (u ∷ []) rest ∙ ap (λ r. out ++ r) same ∙ held) )
+
+pub no_rows : (lowers ebits raw ids out all : List ℕ) (a b c d i : ℕ)
+    → length ids ≤ i
+    → out ++ block lowers ebits raw a b c d (drop i ids) ≡ all
+    → out ≡ all
+no_rows lowers ebits raw ids out all a b c d i past held =
+    sym (append-nil out)
+    ∙ ap (λ r. out ++ r) (sym (block_done lowers ebits raw ids a b c d i past))
+    ∙ held

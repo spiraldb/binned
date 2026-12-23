@@ -7,6 +7,8 @@
 #![total]
 #![targets("x86_64-linux")]
 
+ghost { from native.List use get_or };
+
 /// A lane being written: whole bytes, and up to 7 bits that wait for more.
 #[derive(Drop)]
 pub struct Writer {
@@ -18,7 +20,7 @@ pub struct Writer {
 impl Writer {
     pub fn new() -> Writer
         ensures ready { specs.Ready result }
-        ensures empty { specs.lane_of result ≡ specs.Lanes.empty }
+        ensures empty { specs.lane_of result ≡ specs.empty }
     {
         Writer { bytes: Vec::new(), pending: 0, count: 0 }
     }
@@ -29,7 +31,7 @@ impl Writer {
         requires wide { width ≤ 64 }
         requires fits { extra < 2 ^ width }
         ensures ready { specs.Ready self.new }
-        ensures pushed { specs.lane_of self.new ≡ specs.Lanes.push (specs.lane_of self.old) extra width }
+        ensures pushed { specs.lane_of self.new ≡ specs.push (specs.lane_of self.old) extra width }
     {
         let mut pending = self.pending as u128 + ((extra as u128) << self.count);
         let mut count = self.count + width;
@@ -89,7 +91,7 @@ fn put(lane: &mut Writer, lowers: &[u64; 256], ebits: &[u8; 256], id: u8, v: u64
     requires above { get_or lowers.now id 0 ≤ v }
     requires below { v < get_or lowers.now id 0 + 2 ^ get_or ebits.now id 0 }
     ensures ready { specs.Ready lane.new }
-    ensures put { specs.lane_of lane.new ≡ specs.Lanes.put lowers.now ebits.now (specs.lane_of lane.old) id v }
+    ensures put { specs.lane_of lane.new ≡ specs.put lowers.now ebits.now (specs.lane_of lane.old) id v }
 {
     lane.push(v - lowers[id as usize], ebits[id as usize] as u32);
 }
@@ -100,6 +102,9 @@ pub fn pack(lowers: &[u64; 256], ebits: &[u8; 256], ids: &[u8], values: &[u64]) 
     requires fits { specs.Fits lowers.now ebits.now ids.now values.now }
     ensures slack { 16 ≤ length result.raw }
     ensures size { length result.raw ≤ 8 * length ids.now + 20 }
+    ensures starts {
+        (result.b ≤ length result.raw) × (result.c ≤ length result.raw) × (result.d ≤ length result.raw)
+    }
     ensures inside { specs.ReadsOf ebits.now result.raw 0 result.b result.c result.d ids.now }
     ensures back { specs.unpacked lowers.now ebits.now result.raw 0 result.b result.c result.d ids.now ≡ values.now }
 {
