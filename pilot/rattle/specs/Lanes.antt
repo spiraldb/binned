@@ -35,7 +35,7 @@ puts lowers ebits lane (i ∷ ids) (v ∷ values) =
 puts _ _ lane [] _ = lane
 puts _ _ lane (_ ∷ _) [] = lane
 
-abbrev pub pack : (lowers ebits : List ℕ) → (a b c d : Lane) → (ids values : List ℕ) → Four
+abbrev pub pack : (lowers ebits : List ℕ) (a b c d : Lane) (ids values : List ℕ) → Four
 pack lowers ebits a b c d (i ∷ j ∷ k ∷ l ∷ ids) (u ∷ v ∷ w ∷ x ∷ values) =
     pack lowers ebits (put lowers ebits a i u) (put lowers ebits b j v) (put lowers ebits c k w)
       (put lowers ebits d l x) ids values

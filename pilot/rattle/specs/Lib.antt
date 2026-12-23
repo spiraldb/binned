@@ -6,9 +6,9 @@
 pub mod Lanes
 pub mod Writing
 pub from Lanes use empty, push, put
-pub from Writing use Bytes, Ready, lane_at, lane_of
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.core.specs.Numbers.Bits use of_little_endian
+pub from Writing use Bytes, Ready, lane_at, lane_of
 from native.List use get_or, length, replicate
 from std.List use List, [], ◌∷◌
 
@@ -36,9 +36,9 @@ block lowers ebits raw a b c d (i ∷ j ∷ k ∷ l ∷ ids) =
     ∷ block lowers ebits raw (a + get_or ebits i 0) (b + get_or ebits j 0) (c + get_or ebits k 0)
         (d + get_or ebits l 0) ids
 block lowers ebits raw a _ _ _ [] = []
-block lowers ebits raw a _ _ _ (i ∷ []) = in_lane lowers ebits raw a (i ∷ [])
-block lowers ebits raw a _ _ _ (i ∷ j ∷ []) = in_lane lowers ebits raw a (i ∷ j ∷ [])
-block lowers ebits raw a _ _ _ (i ∷ j ∷ k ∷ []) = in_lane lowers ebits raw a (i ∷ j ∷ k ∷ [])
+block lowers ebits raw a _ _ _ [ i ] = in_lane lowers ebits raw a [ i ]
+block lowers ebits raw a _ _ _ [ i, j ] = in_lane lowers ebits raw a [ i, j ]
+block lowers ebits raw a _ _ _ [ i, j, k ] = in_lane lowers ebits raw a [ i, j, k ]
 
 -- Each value lies in its row's bin.
 abbrev pub Fits : (lowers ebits ids values : List ℕ) → Type 0
@@ -70,9 +70,10 @@ Reads ebits end a _ _ _ ids = ReadsLane ebits end a ids
 abbrev pub Widths : (ebits : List ℕ) → Type 0
 Widths ebits = (i : ℕ) → get_or ebits i 0 ≤ 64
 
--- The same, from the byte where each lane starts.
+-- `Reads`, from the byte where each lane starts.
 abbrev pub ReadsOf : (ebits raw : List ℕ) (a b c d : ℕ) (ids : List ℕ) → Type 0
-ReadsOf ebits raw a b c d ids = Reads ebits (8 * (length raw - 16)) (8 * a) (8 * b) (8 * c) (8 * d) ids
+ReadsOf ebits raw a b c d ids =
+    Reads ebits (8 * (length raw - 16)) (8 * a) (8 * b) (8 * c) (8 * d) ids
 
 abbrev pub unpacked : (lowers ebits raw : List ℕ) (a b c d : ℕ) (ids : List ℕ) → List ℕ
 unpacked lowers ebits raw a b c d ids = block lowers ebits raw (8 * a) (8 * b) (8 * c) (8 * d) ids
