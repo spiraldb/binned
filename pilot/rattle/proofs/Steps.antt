@@ -85,6 +85,19 @@ pack_single lowers ebits ids values a b c d a' i i' all same j u few pa step hel
 
 -- ---- unpack
 
+-- A row's end is inside the lanes, so the position after it fits a word of the target.
+pub end_fits : (ebits ids : List ℕ) (n at len top : ℕ) {id width : ℕ}
+    → get_elem? ids n ≡ some id
+    → get_elem? ebits id ≡ some width
+    → at + get_or ebits (get_or ids n 0) 0 ≤ 8 * (len - 16)
+    → 8 * len < 2 ^ 64
+    → top ≡ 2 ^ 64
+    → at + width < top
+end_fits ebits ids n at len top found wide inside small is =
+    let same : get_or ebits (get_or ids n 0) 0 ≡ _ =
+      ap (λ k. get_or ebits k 0) (got ids n found) ∙ got ebits _ wide in
+    omega (same, inside, small, is)
+
 pub four_reads : (ebits ids : List ℕ) (end a b c d i : ℕ) {j k l m p q r t : ℕ}
     → get_elem? ids i ≡ some j
     → get_elem? ids (i + 1) ≡ some k

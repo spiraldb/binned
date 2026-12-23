@@ -12,11 +12,11 @@ pub mod Steps
 from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 use Rattle.binned.crate.needs {𝓁} as needs
 from Rattle.binned.crate.proofs.Code use
-    added, bytes_more, closed, fewer, fits_length, loaded, moved, pack_done
+    added, bytes_more, closed, fewer, fits_length, loaded, moved, pack_done, reads_four, reads_one
 from Rattle.binned.crate.proofs.Round use packed, push_small
 from Rattle.binned.crate.proofs.Steps use
-    Bytes_of, fits_found, four_inside, four_reads, four_rows, no_rows, pack_quad, pack_single,
-    single_row
+    Bytes_of, end_fits, fits_found, four_inside, four_reads, four_rows, no_rows, pack_quad,
+    pack_single, single_row
 from Rattle.binned.crate.proofs.Whole use Finished, Packed, all_packed, start
 from Rattle.binned.specs use Bytes, lane_of, slack
 from Rattle.binned.specs.Lanes use Four, Lane
@@ -263,6 +263,62 @@ join-returns-clause-raw known =
       known.deref-3.ensures.value, append_assoc)
 
 -- ---- unpack
+
+-- These name the facts that they need, so that a new rule for the tactic can't break them.
+pub unpack-get-requires-clause-slack : needs.unpack-get-requires-clause-slack-goal
+unpack-get-requires-clause-slack known =
+    (four_inside known.args.ebits.now known.args.ids.now _ _ _ _ _ known.quads.i
+      known.requires.slack (omega (known.quads-test.is, known.len.ensures.value))
+      known.quads.invariant.1).0
+
+pub unpack-overflow_add-a : needs.unpack-overflow_add-a-goal
+unpack-overflow_add-a known =
+    end_fits known.args.ebits.now known.args.ids.now known.quads.i _ _ _ known.element-ids.is
+      known.element-ebits.is
+      (reads_four known.args.ebits.now known.args.ids.now _ _ _ _ _ known.quads.i
+        (omega (known.quads-test.is, known.len.ensures.value)) known.quads.invariant.1).0
+      known.requires.positions known.wide_words.address_space
+
+pub unpack-overflow_add-b : needs.unpack-overflow_add-b-goal
+unpack-overflow_add-b known =
+    end_fits known.args.ebits.now known.args.ids.now (known.quads.i + 1) _ _ _
+      known.element-ids-2.is known.element-ebits-2.is
+      (reads_four known.args.ebits.now known.args.ids.now _ _ _ _ _ known.quads.i
+        (omega (known.quads-test.is, known.len.ensures.value)) known.quads.invariant.1).1
+      known.requires.positions known.wide_words.address_space
+
+pub unpack-overflow_add-c : needs.unpack-overflow_add-c-goal
+unpack-overflow_add-c known =
+    end_fits known.args.ebits.now known.args.ids.now (known.quads.i + 2) _ _ _
+      known.element-ids-3.is known.element-ebits-3.is
+      (reads_four known.args.ebits.now known.args.ids.now _ _ _ _ _ known.quads.i
+        (omega (known.quads-test.is, known.len.ensures.value)) known.quads.invariant.1).2
+      known.requires.positions known.wide_words.address_space
+
+pub unpack-overflow_add-d : needs.unpack-overflow_add-d-goal
+unpack-overflow_add-d known =
+    end_fits known.args.ebits.now known.args.ids.now (known.quads.i + 3) _ _ _
+      known.element-ids-4.is known.element-ebits-4.is
+      (reads_four known.args.ebits.now known.args.ids.now _ _ _ _ _ known.quads.i
+        (omega (known.quads-test.is, known.len.ensures.value)) known.quads.invariant.1).3
+      known.requires.positions known.wide_words.address_space
+
+pub unpack-get-5-requires-clause-slack : needs.unpack-get-5-requires-clause-slack-goal
+unpack-get-5-requires-clause-slack known =
+    let inside =
+      (reads_one known.args.ebits.now known.args.ids.now _ _ _ _ _ known.tail.i
+        (at_bound known.args.ids.now known.tail.i known.element-ids.is) known.tail.invariant.1
+        known.tail.invariant.2).0 in
+    omega (inside, known.requires.slack)
+
+pub unpack-overflow_add-a-2 : needs.unpack-overflow_add-a-2-goal
+unpack-overflow_add-a-2 known =
+    end_fits known.args.ebits.now known.args.ids.now known.tail.i _ _ _ known.element-ids.is
+      known.element-ebits.is
+      (reads_one known.args.ebits.now known.args.ids.now _ _ _ _ _ known.tail.i
+        (at_bound known.args.ids.now known.tail.i known.element-ids.is) known.tail.invariant.1
+        known.tail.invariant.2).0
+      known.requires.positions known.wide_words.address_space
 
 pub unpack-get-2-requires-clause-slack : needs.unpack-get-2-requires-clause-slack-goal
 unpack-get-2-requires-clause-slack known =
