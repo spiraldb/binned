@@ -43,22 +43,70 @@ fn direct_table(n: usize, lowers: &[u64]) -> Option<Vec<u8>> {
 
 /// Interleave 16 independent searches. Byte indices fit a batch in 128 bits and
 /// keep every probe in bounds, including for a full table.
-///
-/// Out of line, so that the caller's single-bin test does not stop LLVM from
-/// vectorizing the search.
-#[inline(never)]
+#[expect(
+    clippy::inline_always,
+    reason = "a call per batch costs several percent"
+)]
+#[inline(always)]
 fn search_batch(batch: &[u64; 16], lowers: &[u64; 256], levels: u32, last_bin: usize) -> [u8; 16] {
     let mut idx = [0u8; 16];
     for level in (0..levels).rev() {
+        let step = 1u8 << level;
         for k in 0..16 {
-            // Without AVX2, LLVM can compile an `if` here to a branch per value,
-            // and most of those mispredict.
-            let next = usize::from(idx[k] | 1 << level);
-            idx[k] |= u8::from(lowers[next] <= batch[k]) << level;
+            let next = idx[k] | step;
+            let hit = lowers[usize::from(next)] <= batch[k];
+            if cfg!(any(target_feature = "avx2", target_arch = "aarch64")) {
+                if hit {
+                    idx[k] = next;
+                }
+            } else {
+                // Without AVX2, LLVM can compile the `if` to a branch per value,
+                // and most of those mispredict.
+                idx[k] |= u8::from(hit) << level;
+            }
         }
     }
     // u64::MAX can match the padding too.
     idx.map(|i| i.min(last_bin as u8))
+}
+
+/// Fill batches whose values all share one bin without searching, as sorted and
+/// clustered columns allow. Stops once searches outnumber such batches,
+/// and returns how many batches it classified.
+#[inline(never)]
+fn classify_runs(
+    batches: &[[u64; 16]],
+    ids: &mut [[u8; 16]],
+    lowers: &[u64; 256],
+    levels: u32,
+    last_bin: usize,
+) -> usize {
+    const MAX_SEARCHES: u32 = 8;
+    let mut searches = MAX_SEARCHES;
+    let mut bin = 0;
+    let (mut lower, mut width) = (0, 0);
+    for (i, (batch, dst)) in batches.iter().zip(ids).enumerate() {
+        let inside = |value: u64| value.wrapping_sub(lower) < width;
+        // `width` is zero unless the last searched batch landed in one bin.
+        if inside(batch[0]) && inside(batch[15]) && batch.iter().all(|&value| inside(value)) {
+            dst.fill(bin);
+            searches = MAX_SEARCHES.min(searches + 1);
+            continue;
+        }
+        if searches == 0 {
+            return i;
+        }
+        searches -= 1;
+        *dst = search_batch(batch, lowers, levels, last_bin);
+        bin = dst[15];
+        width = 0;
+        if *dst == [bin; 16] {
+            lower = lowers[usize::from(bin)];
+            let end = lowers.get(usize::from(bin) + 1).copied();
+            width = end.unwrap_or(u64::MAX).wrapping_sub(lower);
+        }
+    }
+    batches.len()
 }
 
 /// Classify a block before packing so the four bit streams do not depend on
@@ -85,28 +133,9 @@ fn classify(
     let levels = usize::BITS - last_bin.leading_zeros();
     let (batches, tail) = values.as_chunks::<16>();
     let (out, rest) = ids.as_chunks_mut::<16>();
-    // Sorted and clustered columns stay in one bin for many batches, so once a
-    // whole batch lands in a bin, test the next one against its bounds first.
-    let mut bin = 0;
-    let (mut lower, mut width) = (0, 0);
-    for (batch, dst) in batches.iter().zip(out) {
-        let inside = |value: u64| value.wrapping_sub(lower) < width;
-        if width > 0
-            && inside(batch[0])
-            && inside(batch[15])
-            && batch.iter().all(|&value| inside(value))
-        {
-            dst.fill(bin);
-            continue;
-        }
+    let done = classify_runs(batches, out, lowers, levels, last_bin);
+    for (batch, dst) in batches[done..].iter().zip(&mut out[done..]) {
         *dst = search_batch(batch, lowers, levels, last_bin);
-        bin = dst[15];
-        width = 0;
-        if *dst == [bin; 16] {
-            lower = lowers[usize::from(bin)];
-            let end = lowers.get(usize::from(bin) + 1).copied();
-            width = end.unwrap_or(u64::MAX).wrapping_sub(lower);
-        }
     }
     for (&value, id) in tail.iter().zip(rest) {
         *id = find_bin_256(lowers, last_bin, value) as u8;
