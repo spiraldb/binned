@@ -43,25 +43,32 @@ fn direct_table(n: usize, lowers: &[u64]) -> Option<Vec<u8>> {
 
 /// Interleave 16 independent searches. Byte indices fit a batch in 128 bits and
 /// keep every probe in bounds, including for a full table.
+///
+/// `SELECT` picks how a hit updates its index. LLVM vectorizes an `if` better
+/// where it can, but otherwise compiles it to a branch per value, and most of
+/// those mispredict. The result is the same either way.
 #[expect(
     clippy::inline_always,
     reason = "a call per batch costs several percent"
 )]
 #[inline(always)]
-fn search_batch(batch: &[u64; 16], lowers: &[u64; 256], levels: u32, last_bin: usize) -> [u8; 16] {
+fn search_batch<const SELECT: bool>(
+    batch: &[u64; 16],
+    lowers: &[u64; 256],
+    levels: u32,
+    last_bin: usize,
+) -> [u8; 16] {
     let mut idx = [0u8; 16];
     for level in (0..levels).rev() {
         let step = 1u8 << level;
         for k in 0..16 {
             let next = idx[k] | step;
             let hit = lowers[usize::from(next)] <= batch[k];
-            if cfg!(any(target_feature = "avx2", target_arch = "aarch64")) {
+            if SELECT {
                 if hit {
                     idx[k] = next;
                 }
             } else {
-                // Without AVX2, LLVM can compile the `if` to a branch per value,
-                // and most of those mispredict.
                 idx[k] |= u8::from(hit) << level;
             }
         }
@@ -97,7 +104,8 @@ fn classify_runs(
             return i;
         }
         searches -= 1;
-        *dst = search_batch(batch, lowers, levels, last_bin);
+        // LLVM does not vectorize the `if` in this loop on Arm.
+        *dst = search_batch::<{ cfg!(target_feature = "avx2") }>(batch, lowers, levels, last_bin);
         bin = dst[15];
         width = 0;
         if *dst == [bin; 16] {
@@ -135,7 +143,9 @@ fn classify(
     let (out, rest) = ids.as_chunks_mut::<16>();
     let done = classify_runs(batches, out, lowers, levels, last_bin);
     for (batch, dst) in batches[done..].iter().zip(&mut out[done..]) {
-        *dst = search_batch(batch, lowers, levels, last_bin);
+        *dst = search_batch::<{ cfg!(any(target_feature = "avx2", target_arch = "aarch64")) }>(
+            batch, lowers, levels, last_bin,
+        );
     }
     for (&value, id) in tail.iter().zip(rest) {
         *id = find_bin_256(lowers, last_bin, value) as u8;
