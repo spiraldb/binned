@@ -71,6 +71,10 @@ fn encode_streamed<T: Copy>(
 }
 
 /// Encodes `f64` values with `FloatQuant` trailing-zero shift + DP-learned bins + 4-way packing.
+///
+/// # Panics
+///
+/// Panics if the remainder bits need more than `u32::MAX` bytes, the format's limit per column.
 #[must_use]
 pub fn encode_f64_learned(vals: &[f64], block_size: usize) -> EncodedBinned {
     let tz = detect_f64_tz(vals);
@@ -85,6 +89,10 @@ pub fn encode_f64_learned(vals: &[f64], block_size: usize) -> EncodedBinned {
 }
 
 /// Encodes `f32` values with `FloatQuant` trailing-zero shift + DP-learned bins + 4-way packing.
+///
+/// # Panics
+///
+/// Panics if the remainder bits need more than `u32::MAX` bytes, the format's limit per column.
 #[must_use]
 pub fn encode_f32_learned(vals: &[f32], block_size: usize) -> EncodedBinned {
     let tz = detect_f32_tz(vals);
@@ -96,6 +104,10 @@ pub fn encode_f32_learned(vals: &[f32], block_size: usize) -> EncodedBinned {
 }
 
 /// Encodes `u64` values via DP-learned explicit bins + 4-way packing.
+///
+/// # Panics
+///
+/// Panics if the remainder bits need more than `u32::MAX` bytes, the format's limit per column.
 #[must_use]
 pub fn encode_u64_learned(vals: &[u64], block_size: usize) -> EncodedBinned {
     encode_learned(vals, 0, core::convert::identity, |lowers, ebits| {
@@ -104,12 +116,20 @@ pub fn encode_u64_learned(vals: &[u64], block_size: usize) -> EncodedBinned {
 }
 
 /// Encodes `i64` values via order-preserving `x ^ (1 << 63)` + DP-learned bins + 4-way packing.
+///
+/// # Panics
+///
+/// Panics if the remainder bits need more than `u32::MAX` bytes, the format's limit per column.
 #[must_use]
 pub fn encode_i64_learned(vals: &[i64], block_size: usize) -> EncodedBinned {
     encode_streamed(vals, block_size, 0, |x| (x as u64) ^ (1u64 << 63))
 }
 
 /// Encodes non-negative `u64` values via the implicit `Pow2` bin table (`0, 1, 2..3, 4..7, ...`).
+///
+/// # Panics
+///
+/// Panics if the remainder bits need more than `u32::MAX` bytes, the format's limit per column.
 #[must_use]
 pub fn encode_u64_pow2(vals: &[u64], block_size: usize) -> EncodedBinned {
     let (bin_ids, raw_lane_offsets, raw_bits, max_ebits) = encode_pow2_u64(vals, block_size);

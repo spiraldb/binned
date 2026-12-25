@@ -41,6 +41,87 @@ fn direct_table(n: usize, lowers: &[u64]) -> Option<Vec<u8>> {
     Some(ids)
 }
 
+/// Interleave 16 independent searches. Byte indices fit a batch in 128 bits and
+/// keep every probe in bounds, including for a full table.
+///
+/// `SELECT` picks how a hit updates its index. LLVM vectorizes an `if` better
+/// where it can, but otherwise compiles it to a branch per value, and most of
+/// those mispredict. The result is the same either way.
+#[expect(
+    clippy::inline_always,
+    reason = "a call per batch costs several percent"
+)]
+#[inline(always)]
+fn search_batch<const SELECT: bool>(
+    batch: &[u64; 16],
+    lowers: &[u64; 256],
+    levels: u32,
+    last_bin: usize,
+) -> [u8; 16] {
+    let mut idx = [0u8; 16];
+    for level in (0..levels).rev() {
+        let step = 1u8 << level;
+        for k in 0..16 {
+            let next = idx[k] | step;
+            let hit = lowers[usize::from(next)] <= batch[k];
+            if SELECT {
+                if hit {
+                    idx[k] = next;
+                }
+            } else {
+                idx[k] |= u8::from(hit) << level;
+            }
+        }
+    }
+    // u64::MAX can match the padding too.
+    idx.map(|i| i.min(last_bin as u8))
+}
+
+/// Fill batches whose values all share one bin without searching, as sorted and
+/// clustered columns allow. Stops once searches outnumber such batches,
+/// and returns how many batches it classified.
+#[inline(never)]
+fn classify_runs(
+    batches: &[[u64; 16]],
+    ids: &mut [[u8; 16]],
+    lowers: &[u64; 256],
+    levels: u32,
+    last_bin: usize,
+) -> usize {
+    const MAX_SEARCHES: u32 = 8;
+    // On Arm, blocks without runs are searched faster elsewhere, so give up sooner.
+    let mut searches = if cfg!(target_arch = "aarch64") {
+        2
+    } else {
+        MAX_SEARCHES
+    };
+    let mut bin = 0;
+    let (mut lower, mut width) = (0, 0);
+    for (i, (batch, dst)) in batches.iter().zip(ids).enumerate() {
+        let inside = |value: u64| value.wrapping_sub(lower) < width;
+        // `width` is zero unless the last searched batch landed in one bin.
+        if inside(batch[0]) && inside(batch[15]) && batch.iter().all(|&value| inside(value)) {
+            dst.fill(bin);
+            searches = MAX_SEARCHES.min(searches + 1);
+            continue;
+        }
+        if searches == 0 {
+            return i;
+        }
+        searches -= 1;
+        // LLVM does not vectorize the `if` in this loop on Arm.
+        *dst = search_batch::<{ cfg!(target_feature = "avx2") }>(batch, lowers, levels, last_bin);
+        bin = dst[15];
+        width = 0;
+        if *dst == [bin; 16] {
+            lower = lowers[usize::from(bin)];
+            let end = lowers.get(usize::from(bin) + 1).copied();
+            width = end.unwrap_or(u64::MAX).wrapping_sub(lower);
+        }
+    }
+    batches.len()
+}
+
 /// Classify a block before packing so the four bit streams do not depend on
 /// chains of binary searches. The caller pads unused lowers with `u64::MAX`.
 fn classify(
@@ -62,26 +143,14 @@ fn classify(
         }
         return;
     }
-    // Interleave independent searches. Byte indices fit a batch in 128
-    // bits and keep every probe in bounds, including for a full table.
     let levels = usize::BITS - last_bin.leading_zeros();
     let (batches, tail) = values.as_chunks::<16>();
     let (out, rest) = ids.as_chunks_mut::<16>();
-    for (batch, dst) in batches.iter().zip(out) {
-        let mut idx = [0u8; 16];
-        for level in (0..levels).rev() {
-            let step = 1u8 << level;
-            for k in 0..16 {
-                let next = idx[k] | step;
-                if lowers[usize::from(next)] <= batch[k] {
-                    idx[k] = next;
-                }
-            }
-        }
-        for k in 0..16 {
-            // u64::MAX can match the padding too.
-            dst[k] = idx[k].min(last_bin as u8);
-        }
+    let done = classify_runs(batches, out, lowers, levels, last_bin);
+    for (batch, dst) in batches[done..].iter().zip(&mut out[done..]) {
+        *dst = search_batch::<{ cfg!(any(target_feature = "avx2", target_arch = "aarch64")) }>(
+            batch, lowers, levels, last_bin,
+        );
     }
     for (&value, id) in tail.iter().zip(rest) {
         *id = find_bin_256(lowers, last_bin, value) as u8;
@@ -134,6 +203,28 @@ fn pack_remainders<const WIDE: bool>(
     bits
 }
 
+/// Find the last of `lowers` that is at most `value`, or 0 if none is.
+#[inline]
+fn search<const N: usize>(lowers: &[u64; N], value: u64) -> usize {
+    const { assert!(N.is_power_of_two()) };
+    let mut bin = 0;
+    let mut step = N / 2;
+    while step > 0 {
+        let hit = lowers[(bin + step) & (N - 1)] <= value;
+        // An `if` takes less time in large tables. In small ones, LLVM compiles it
+        // to a branch, and most of those mispredict.
+        if N > 32 {
+            if hit {
+                bin += step;
+            }
+        } else {
+            bin += usize::from(hit) * step;
+        }
+        step /= 2;
+    }
+    bin
+}
+
 struct PackTable {
     lowers: [u64; 256],
     ebits: [u8; 256],
@@ -184,6 +275,65 @@ impl PackTable {
         (self.ebits[bin] == 0).then_some(bin as u8)
     }
 
+    /// Fill the bin IDs of a block made mostly of runs that share a bin.
+    fn symbols_of_runs(&self, vals: &[u64], syms: &mut [u8]) -> bool {
+        let (batches, []) = vals.as_chunks::<16>() else {
+            return false;
+        };
+        let last_bin = self.len - 1;
+        let levels = usize::BITS - last_bin.leading_zeros();
+        let ids = syms.as_chunks_mut::<16>().0;
+        classify_runs(batches, ids, &self.lowers, levels, last_bin) == batches.len()
+    }
+
+    /// Search for four values, then append each to its lane. `N` is at least
+    /// the number of bins, and remainders are at most 56 bits.
+    #[inline(never)]
+    fn search_and_pack<const N: usize>(
+        &self,
+        vals: &[u64],
+        syms: &mut [u8],
+        lanes: &mut [&mut [u8]; 4],
+    ) -> [usize; 4] {
+        let mut lowers = [0; N];
+        lowers.copy_from_slice(&self.lowers[..N]);
+        // u64::MAX can match the padding too.
+        let last_bin = self.len - 1;
+        let find = |value| search(&lowers, value).min(last_bin);
+        let mut bits = [0; 4];
+        let mut buf = [0; 4];
+        let mut write = |value: u64, bin: usize, lane: usize| {
+            let width = usize::from(self.ebits[bin & 255]);
+            let delta = value.wrapping_sub(lowers[bin & (N - 1)]);
+            let bit: usize = bits[lane];
+            bits[lane] += width;
+            let shift = bit & 7;
+            // At most 56 bits plus the previous seven fit in a u64.
+            let word = buf[lane] | (delta << shift);
+            lanes[lane][bit >> 3..][..8].copy_from_slice(&word.to_le_bytes());
+            buf[lane] = word >> ((shift + width) & !7);
+        };
+        let (quads, tail) = vals.as_chunks::<4>();
+        let (out, rest) = syms.as_chunks_mut::<4>();
+        for (quad, ids) in quads.iter().zip(out) {
+            // Loops over the four values take up to 20% longer.
+            let [v0, v1, v2, v3] = *quad;
+            let (b0, b1, b2, b3) = (find(v0), find(v1), find(v2), find(v3));
+            *ids = [b0 as u8, b1 as u8, b2 as u8, b3 as u8];
+            write(v0, b0, 0);
+            write(v1, b1, 1);
+            write(v2, b2, 2);
+            write(v3, b3, 3);
+        }
+        // The final incomplete quad belongs entirely to lane zero.
+        for (&value, id) in tail.iter().zip(rest) {
+            let bin = find(value);
+            *id = bin as u8;
+            write(value, bin, 0);
+        }
+        bits
+    }
+
     fn pack(&self, vals: &[u64], syms: &mut [u8], writer: &mut LaneWriter) {
         // On ARM, interleave the wide stores with four independent searches.
         // This avoids a second pass over the block for wide float residuals.
@@ -221,7 +371,29 @@ impl PackTable {
             writer.append([0; 4]);
             return;
         }
-        self.symbols(vals, syms);
+        // On Arm, a search takes less time than moving a vector of bin IDs
+        // back to index the tables, unless a run can skip the search.
+        if cfg!(target_arch = "aarch64")
+            && self.direct.is_none()
+            && self.len > 1
+            && self.max_ebits <= 56
+        {
+            if !self.symbols_of_runs(vals, syms) {
+                let lanes = &mut writer.overwrite_lanes();
+                let bits = match self.len {
+                    0..=8 => self.search_and_pack::<8>(vals, syms, lanes),
+                    9..=16 => self.search_and_pack::<16>(vals, syms, lanes),
+                    17..=32 => self.search_and_pack::<32>(vals, syms, lanes),
+                    33..=64 => self.search_and_pack::<64>(vals, syms, lanes),
+                    65..=128 => self.search_and_pack::<128>(vals, syms, lanes),
+                    _ => self.search_and_pack::<256>(vals, syms, lanes),
+                };
+                writer.append(bits);
+                return;
+            }
+        } else {
+            self.symbols(vals, syms);
+        }
         let bits = if self.max_ebits <= 56 {
             pack_remainders::<false>(
                 vals,
@@ -244,6 +416,10 @@ impl PackTable {
 }
 
 /// Packs `ordered` values into `(bin_ids, raw_lane_offsets, raw_bits)` with `block_size`-row blocks.
+///
+/// # Panics
+///
+/// Panics if the remainder bits need more than `u32::MAX` bytes, the format's limit per column.
 #[must_use]
 pub fn pack_4way_from_ordered(
     ordered: &[u64],
@@ -272,6 +448,10 @@ pub fn pack_4way_from_ordered(
 
 /// Streams blocks of ordered `u64` values via `fill_block(start, dst)` and packs them into
 /// `(bin_ids, raw_lane_offsets, raw_bits)` with 16 bytes of trailing slack on `raw_bits`.
+///
+/// # Panics
+///
+/// Panics if the remainder bits need more than `u32::MAX` bytes, the format's limit per column.
 #[must_use]
 pub fn pack_4way_streaming(
     n: usize,
@@ -325,6 +505,91 @@ mod tests {
                 for (&value, id) in values.iter().zip(ids) {
                     let end = lowers[..bins].partition_point(|&lo| lo <= value);
                     assert_eq!(usize::from(id), end.saturating_sub(1));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn search_and_pack_matches_separate_passes() {
+        fn check<const N: usize>(bins: usize) {
+            let mut lowers: Vec<_> = (0..bins as u64).map(|i| 7 + i * 10_007).collect();
+            if bins == N {
+                // The last bin can start at the padding value.
+                lowers[bins - 1] = u64::MAX;
+            }
+            let ebits: Vec<_> = (0..bins).map(|i| (i % 57) as u8).collect();
+            let edges = lowers.iter().flat_map(|&lo| [lo - 1, lo, lo + 1.min(!lo)]);
+            let mut values: Vec<_> = edges.chain([0, u64::MAX]).collect();
+            values.extend_from_within(..values.len() / 2);
+            let table = PackTable::new(values.len(), &lowers, &ebits);
+
+            let size = values.len() * 8 + 16;
+            let (mut ids, mut expected_ids) = (vec![0; values.len()], vec![0; values.len()]);
+            let mut lanes = [(); 4].map(|()| vec![0; size]);
+            let mut expected = lanes.clone();
+            let written = table.search_and_pack::<N>(
+                &values,
+                &mut ids,
+                &mut lanes.each_mut().map(|lane| &mut lane[..]),
+            );
+            classify(&values, &mut expected_ids, &table.lowers, bins - 1, None);
+            let expected_written = pack_remainders::<false>(
+                &values,
+                &expected_ids,
+                &table.lowers,
+                &table.ebits,
+                &mut expected.each_mut().map(|lane| &mut lane[..]),
+            );
+            assert_eq!(ids, expected_ids, "{bins} bins");
+            assert_eq!(written, expected_written, "{bins} bins");
+            assert_eq!(lanes, expected, "{bins} bins");
+        }
+        for bins in 2..=8 {
+            check::<8>(bins);
+        }
+        for bins in [9, 15, 16] {
+            check::<16>(bins);
+        }
+        for bins in [17, 31, 32] {
+            check::<32>(bins);
+        }
+        for bins in [33, 63, 64] {
+            check::<64>(bins);
+        }
+        for bins in [65, 127, 128] {
+            check::<128>(bins);
+        }
+        for bins in [129, 255, 256] {
+            check::<256>(bins);
+        }
+    }
+
+    #[test]
+    fn runs_within_one_bin_match_sorted_boundaries() {
+        // Runs of each length step through the bins, so they leave a bin at every
+        // position of a batch. They also start below the first bin and end at
+        // u64::MAX, which equals the padding after the last one.
+        for bins in [2, 3, 200, 256] {
+            let mut lowers = [u64::MAX; 256];
+            for (i, lower) in lowers[..bins].iter_mut().enumerate() {
+                *lower = 10 + 1000 * i as u64;
+            }
+            let edges: Vec<_> = lowers[..bins]
+                .iter()
+                .flat_map(|&lo| [lo - 1, lo, lo + 1])
+                .chain([u64::MAX - 1, u64::MAX, 0])
+                .collect();
+            for run in [1, 15, 16, 17, 33, 50] {
+                let values: Vec<_> = edges
+                    .iter()
+                    .flat_map(|&edge| core::iter::repeat_n(edge, run))
+                    .collect();
+                let mut ids = vec![0; values.len()];
+                classify(&values, &mut ids, &lowers, bins - 1, None);
+                for (&value, id) in values.iter().zip(ids) {
+                    let end = lowers[..bins].partition_point(|&lo| lo <= value);
+                    assert_eq!(usize::from(id), end.saturating_sub(1), "{value} in {bins}");
                 }
             }
         }
