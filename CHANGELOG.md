@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-unstable.5](https://github.com/spiraldb/binned/compare/v0.1.0-unstable.4...v0.1.0-unstable.5) - 2026-12-25
+
+### Other
+
+- Deny allow attributes and document the lint rules ([#74](https://github.com/spiraldb/binned/pull/74))
+- Cut the slowest tests down under Miri ([#75](https://github.com/spiraldb/binned/pull/75))
+- Benchmark BinnedParts::validate ([#73](https://github.com/spiraldb/binned/pull/73))
+
 ## [0.1.0-unstable.4](https://github.com/spiraldb/binned/compare/v0.1.0-unstable.3...v0.1.0-unstable.4) - 2026-12-25
 
 ### Other
