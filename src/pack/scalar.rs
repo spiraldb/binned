@@ -570,7 +570,13 @@ mod tests {
         // Runs of each length step through the bins, so they leave a bin at every
         // position of a batch. They also start below the first bin and end at
         // u64::MAX, which equals the padding after the last one.
-        for bins in [2, 3, 200, 256] {
+        // Miri is slow, and this search has no unsafe code.
+        let (bin_counts, runs): (&[usize], &[usize]) = if cfg!(miri) {
+            (&[3, 256], &[1, 17])
+        } else {
+            (&[2, 3, 200, 256], &[1, 15, 16, 17, 33, 50])
+        };
+        for &bins in bin_counts {
             let mut lowers = [u64::MAX; 256];
             for (i, lower) in lowers[..bins].iter_mut().enumerate() {
                 *lower = 10 + 1000 * i as u64;
@@ -580,7 +586,7 @@ mod tests {
                 .flat_map(|&lo| [lo - 1, lo, lo + 1])
                 .chain([u64::MAX - 1, u64::MAX, 0])
                 .collect();
-            for run in [1, 15, 16, 17, 33, 50] {
+            for &run in runs {
                 let values: Vec<_> = edges
                     .iter()
                     .flat_map(|&edge| core::iter::repeat_n(edge, run))
