@@ -290,6 +290,12 @@ pub enum FormatError {
         /// Stored length in bytes.
         actual: usize,
     },
+    /// The lanes end at a bit position that does not fit in this target's `usize`, which only
+    /// happens on 32-bit targets, from 512 MiB. The column may be valid elsewhere.
+    RawBitsTooLong {
+        /// End of the last lane in bytes.
+        end: u32,
+    },
     /// A decoded row lies outside its bin or outside the value type.
     ValueOutOfRange {
         /// The first such row.
@@ -353,6 +359,9 @@ impl fmt::Display for FormatError {
             }
             Self::RawBitsTooShort { required, actual } => {
                 write!(f, "raw_bits has {actual} bytes, needs {required}")
+            }
+            Self::RawBitsTooLong { end } => {
+                write!(f, "raw_bits has {end} lane bytes, too many for this target")
             }
             Self::ValueOutOfRange { row } => write!(f, "row {row} decodes outside its bin"),
             Self::WrongValueType(value_type) => {
@@ -453,7 +462,8 @@ impl<'a> BinnedParts<'a> {
         if has_buffers {
             let block = self.block_size as usize;
             let num_blocks = n.div_ceil(block);
-            let expected = (4 * num_blocks + 1) * 4;
+            // Saturate, as no slice is `usize::MAX` bytes long.
+            let expected = num_blocks.saturating_mul(16).saturating_add(4);
             if self.raw_lane_offsets.len() != expected {
                 return Err(FormatError::LaneOffsetsLength {
                     expected,
@@ -461,33 +471,39 @@ impl<'a> BinnedParts<'a> {
                 });
             }
             let (offsets, _) = self.raw_lane_offsets.as_chunks::<4>();
-            let lane_offset = |index: usize| u32::from_le_bytes(offsets[index]) as usize;
-            let mut end = 0;
+            let lane_offset = |index: usize| u32::from_le_bytes(offsets[index]);
+            let mut end = 0u32;
             for (b, syms) in self.bin_ids.chunks(block).enumerate() {
                 let quads = syms.len() / 4 * 4;
-                let mut bits = [0usize; 4];
+                // A lane can hold more than `u32::MAX` bits, which would wrap a 32-bit `usize`.
+                let mut bits = [0u64; 4];
                 for (i, &symbol) in syms.iter().enumerate() {
                     let width = check_symbol(b * block + i, symbol)?;
                     max_ebits = max_ebits.max(width);
                     // Rows after the last full quad go to lane zero.
                     let lane = if i < quads { i % 4 } else { 0 };
-                    bits[lane] += usize::from(width);
+                    bits[lane] += u64::from(width);
                 }
                 for (lane, lane_bits) in bits.into_iter().enumerate() {
                     let start = lane_offset(4 * b + lane);
                     let next = lane_offset(4 * b + lane + 1);
-                    if start != end || next.checked_sub(start) != Some(lane_bits.div_ceil(8)) {
+                    let lane_end = u64::from(start) + lane_bits.div_ceil(8);
+                    if start != end || u64::from(next) != lane_end {
                         return Err(FormatError::LaneOffset { block: b, lane });
                     }
                     end = next;
                 }
             }
-            let required = end + RAW_BITS_SLACK;
+            let required = (end as usize).saturating_add(RAW_BITS_SLACK);
             if self.raw_bits.len() < required {
                 return Err(FormatError::RawBitsTooShort {
                     required,
                     actual: self.raw_bits.len(),
                 });
+            }
+            // The decoders address `raw_bits` with `usize` bit positions.
+            if (end as usize).checked_mul(8).is_none() {
+                return Err(FormatError::RawBitsTooLong { end });
             }
         } else {
             for (row, &symbol) in self.bin_ids.iter().enumerate() {
