@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 SpiralDB, Inc. and the Vortex contributors
 
-# Run both instruction sets on one CPU. Finish every build before timing.
+# Run every instruction set on one CPU. Finish every build before timing.
 set -euo pipefail
 
 case "$(uname -m)" in
-    x86_64) targets=(x86_v4 x86_v3) ;;
+    x86_64) targets=(x86_v4 x86_v3 x86_64) ;;
     aarch64) targets=(NEON SVE) ;;
     *) echo "Unsupported benchmark host" >&2; exit 1 ;;
 esac
@@ -25,17 +25,21 @@ build() {
     local side=$1
     if [[ "$side" == base ]]; then cd "$RUNNER_TEMP/base"; fi
     for target in "${targets[@]}"; do
+        local features=()
         case "$target" in
             # The AVX-512 unpackers also need VBMI and VBMI2 (Ice Lake and Zen 4 onward).
             x86_v4) export RUSTFLAGS="-C target-cpu=x86-64-v4 -C target-feature=+avx512vbmi,+avx512vbmi2" ;;
             x86_v3) export RUSTFLAGS="-C target-cpu=x86-64-v3" ;;
+            # What a crate gets with no compiler flags: baseline x86-64, with `std` detecting
+            # the decode kernels at run time.
+            x86_64) export RUSTFLAGS=""; features=(--features std) ;;
             NEON) export RUSTFLAGS="-C target-feature=+neon,-sve" ;;
             SVE) export RUSTFLAGS="-C target-feature=+sve" ;;
         esac
         if [[ "$side" == head ]]; then
-            cargo test --locked --release --no-default-features --lib pack::decode::tests
+            cargo test --locked --release --no-default-features "${features[@]}" --lib pack::decode::tests
         fi
-        cargo build --locked --release --no-default-features --example compare
+        cargo build --locked --release --no-default-features "${features[@]}" --example compare
         cp target/release/examples/compare "$RUNNER_TEMP/$side-$target"
     done
 }
@@ -58,8 +62,8 @@ for i in {1..6}; do
                 > "results/$target-$side-$i.tsv"
         done
     done
-    # Each build and each target goes first three times.
-    targets=("${targets[1]}" "${targets[0]}")
+    # Each build goes first three times, and each target equally often.
+    targets=("${targets[@]:1}" "${targets[0]}")
     if [[ "${#sides[@]}" == 2 ]]; then sides=("${sides[1]}" "${sides[0]}"); fi
 done
 
