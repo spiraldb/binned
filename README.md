@@ -84,7 +84,8 @@ each with 262,144 rows. Set `BINNED_BENCH_DATA` for both commands to use a direc
 ### Compare a pull request
 
 Apply `bench/all` to a same-repository PR to compare Binned against the first parent of its
-merge build. One Intel host runs x86_v3 (AVX2) and x86_v4 (AVX-512). One Graviton host runs NEON
+merge build. One Intel host runs x86_v3 (AVX2), x86_v4 (AVX-512) and x86_64, a
+build with no target flags and the `std` feature. One Graviton host runs NEON
 and SVE. Both revisions use the same driver and inputs. Builds finish before timing starts on a
 single pinned CPU per host.
 
