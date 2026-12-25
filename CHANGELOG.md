@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-unstable.4](https://github.com/spiraldb/binned/compare/v0.1.0-unstable.3...v0.1.0-unstable.4) - 2026-12-25
+
+### Other
+
+- Panic instead of wrapping lane offsets past u32::MAX ([#71](https://github.com/spiraldb/binned/pull/71))
+- Reject columns whose lane sizes overflow on 32-bit targets ([#70](https://github.com/spiraldb/binned/pull/70))
+- Fix slower bin lookups on Arm in small blocks ([#77](https://github.com/spiraldb/binned/pull/77))
+- Benchmark builds without x86 target flags ([#79](https://github.com/spiraldb/binned/pull/79))
+- Benchmark encoding with 2,048-value blocks ([#78](https://github.com/spiraldb/binned/pull/78))
+- Fix slower bin lookups on x86-64 without AVX2 ([#76](https://github.com/spiraldb/binned/pull/76))
+- Share helpers in the integration tests ([#68](https://github.com/spiraldb/binned/pull/68))
+- Share helpers between the x86 decode kernels ([#65](https://github.com/spiraldb/binned/pull/65))
+- Tidy the bin learner and packing code ([#64](https://github.com/spiraldb/binned/pull/64))
+- Share measurement code in the compare example ([#69](https://github.com/spiraldb/binned/pull/69))
+- Remove dead code from the ARM kernels ([#67](https://github.com/spiraldb/binned/pull/67))
+- Simplify SIMD dispatch ([#66](https://github.com/spiraldb/binned/pull/66))
+- Simplify format validation and document its errors ([#63](https://github.com/spiraldb/binned/pull/63))
+- Clean up the scripts and correct the docs ([#62](https://github.com/spiraldb/binned/pull/62))
+- Use register lookups for small x86 dictionaries and AVX-512 float decoding ([#43](https://github.com/spiraldb/binned/pull/43))
+- Unpack u16 and i16 blocks with AVX2 ([#54](https://github.com/spiraldb/binned/pull/54))
+- *(pack)* look up the bin once for constant blocks with no remainder bits ([#36](https://github.com/spiraldb/binned/pull/36))
+- Decode 32- and 16-bit blocks, with AVX-512 VBMI2 kernels ([#53](https://github.com/spiraldb/binned/pull/53))
+- Share bit cursors for repeated bins and specialize NEON decoding ([#42](https://github.com/spiraldb/binned/pull/42))
+- Restore the bin learner changes from #35 and #31 ([#60](https://github.com/spiraldb/binned/pull/60))
+- Unpack Pow2 u64 and i64 blocks with AVX2 ([#58](https://github.com/spiraldb/binned/pull/58))
+- Flip i64 bounds once per block on BMI2 ([#59](https://github.com/spiraldb/binned/pull/59))
+- Benchmark decode of dictionaries and single-ID blocks ([#61](https://github.com/spiraldb/binned/pull/61))
+- Benchmark decode over a grid of table shapes ([#57](https://github.com/spiraldb/binned/pull/57))
+- Benchmark PRs that add API against the base's own cases ([#55](https://github.com/spiraldb/binned/pull/55))
+- Unpack u64 and i64 blocks with AVX-512 VBMI2 ([#50](https://github.com/spiraldb/binned/pull/50))
+- Add a playground and a why-binning intro to the format guide ([#47](https://github.com/spiraldb/binned/pull/47))
+- Describe raw_bits as a host child array ([#48](https://github.com/spiraldb/binned/pull/48))
+- Rewrite the README around usage and the format guide ([#46](https://github.com/spiraldb/binned/pull/46))
+- Define format v1 ([#41](https://github.com/spiraldb/binned/pull/41))
+- highlight repeatable gains and regressions in Actions comments ([#40](https://github.com/spiraldb/binned/pull/40))
+- isolate Binned and pair SIMD runs on Intel and Graviton ([#38](https://github.com/spiraldb/binned/pull/38))
+- *(pack)* batch bin lookups before packing remainders ([#34](https://github.com/spiraldb/binned/pull/34))
+
 ## [0.1.0-unstable.3](https://github.com/spiraldb/binned/compare/v0.1.0-unstable.2...v0.1.0-unstable.3) - 2026-12-16
 
 ### Other

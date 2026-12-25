@@ -26,19 +26,28 @@ mod render;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
+use binned::DEFAULT_BLOCK_SIZE;
+
 use crate::floats::FLOAT_CODECS;
 use crate::floats::bench_f64_column;
 use crate::input::gen_f64_continuous;
 use crate::input::gen_f64_decimal;
 use crate::input::gen_f64_multimodal;
+use crate::input::gen_f64_price;
 use crate::input::gen_i64_clustered;
+use crate::input::gen_i64_sorted;
+use crate::input::gen_u64_runs;
 use crate::input::gen_u64_skewed;
+use crate::input::gen_u64_wide;
 use crate::input::gen_u64_zipf;
 use crate::input::load_columns;
 use crate::integers::INT_CODECS;
 use crate::integers::bench_i64_column;
 use crate::integers::bench_u64_column;
 use crate::render::print_suite;
+
+/// Vortex's block size. Work done once per block costs more here than at the default size.
+const SMALL_BLOCK_SIZE: usize = 2048;
 
 #[derive(Clone, Copy)]
 struct Metrics {
@@ -68,9 +77,52 @@ fn main() {
 
     // ---- Integers ----
     let mut int_results = vec![
-        bench_u64_column("synth/u64_skewed(pow2)", false, &gen_u64_skewed(), true),
-        bench_u64_column("synth/u64_zipf(pow2)", false, &gen_u64_zipf(), true),
-        bench_i64_column("synth/i64_clustered", false, &gen_i64_clustered()),
+        bench_u64_column(
+            "synth/u64_skewed(pow2)",
+            false,
+            &gen_u64_skewed(),
+            DEFAULT_BLOCK_SIZE,
+            true,
+        ),
+        bench_u64_column(
+            "synth/u64_zipf(pow2)",
+            false,
+            &gen_u64_zipf(),
+            DEFAULT_BLOCK_SIZE,
+            true,
+        ),
+        bench_i64_column(
+            "synth/i64_clustered",
+            false,
+            &gen_i64_clustered(),
+            DEFAULT_BLOCK_SIZE,
+        ),
+        bench_i64_column(
+            "2k blocks/i64_clustered_2k",
+            false,
+            &gen_i64_clustered(),
+            SMALL_BLOCK_SIZE,
+        ),
+        bench_i64_column(
+            "2k blocks/i64_sorted",
+            false,
+            &gen_i64_sorted(),
+            SMALL_BLOCK_SIZE,
+        ),
+        bench_u64_column(
+            "2k blocks/u64_wide",
+            false,
+            &gen_u64_wide(),
+            SMALL_BLOCK_SIZE,
+            false,
+        ),
+        bench_u64_column(
+            "2k blocks/u64_runs",
+            false,
+            &gen_u64_runs(),
+            SMALL_BLOCK_SIZE,
+            false,
+        ),
     ];
 
     for (stem, vals) in load_columns(&data_root.join("ints"), "u64", u64::from_le_bytes) {
@@ -79,6 +131,7 @@ fn main() {
             &format!("real/{stem}"),
             true,
             &vals,
+            DEFAULT_BLOCK_SIZE,
             false,
         ));
     }
@@ -91,13 +144,45 @@ fn main() {
 
     // ---- Floats ----
     let mut float_results = vec![
-        bench_f64_column("synth/f64_decimal", false, &gen_f64_decimal()),
-        bench_f64_column("synth/f64_multimodal", false, &gen_f64_multimodal()),
-        bench_f64_column("synth/f64_continuous", false, &gen_f64_continuous()),
+        bench_f64_column(
+            "synth/f64_decimal",
+            false,
+            &gen_f64_decimal(),
+            DEFAULT_BLOCK_SIZE,
+        ),
+        bench_f64_column(
+            "synth/f64_multimodal",
+            false,
+            &gen_f64_multimodal(),
+            DEFAULT_BLOCK_SIZE,
+        ),
+        bench_f64_column(
+            "synth/f64_continuous",
+            false,
+            &gen_f64_continuous(),
+            DEFAULT_BLOCK_SIZE,
+        ),
+        bench_f64_column(
+            "2k blocks/f64_continuous_2k",
+            false,
+            &gen_f64_continuous(),
+            SMALL_BLOCK_SIZE,
+        ),
+        bench_f64_column(
+            "2k blocks/f64_price",
+            false,
+            &gen_f64_price(),
+            SMALL_BLOCK_SIZE,
+        ),
     ];
 
     for (stem, vals) in load_columns(&data_root.join("floats"), "f64", f64::from_le_bytes) {
-        float_results.push(bench_f64_column(&format!("real/{stem}"), true, &vals));
+        float_results.push(bench_f64_column(
+            &format!("real/{stem}"),
+            true,
+            &vals,
+            DEFAULT_BLOCK_SIZE,
+        ));
     }
 
     if !tsv {
