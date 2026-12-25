@@ -89,8 +89,12 @@ fn classify_runs(
     last_bin: usize,
 ) -> usize {
     const MAX_SEARCHES: u32 = 8;
-    // Start low, so that small blocks without runs waste little on this.
-    let mut searches = 2;
+    // On Arm, blocks without runs are searched faster elsewhere, so give up sooner.
+    let mut searches = if cfg!(target_arch = "aarch64") {
+        2
+    } else {
+        MAX_SEARCHES
+    };
     let mut bin = 0;
     let (mut lower, mut width) = (0, 0);
     for (i, (batch, dst)) in batches.iter().zip(ids).enumerate() {
