@@ -789,6 +789,10 @@ mod tests {
     #[test]
     fn repeated_bin_all_widths_and_tails() {
         for width in 0..=64u8 {
+            // Miri is slow, so it checks only the widths where the reader changes.
+            if cfg!(miri) && ![0, 1, 7, 8, 56, 57, 58, 64].contains(&width) {
+                continue;
+            }
             let tz = (64 - width).min(52);
             let lo = if width == 64 { 0 } else { 73 };
             let mask = 1u64
@@ -880,7 +884,9 @@ mod tests {
         let luts = DecodeLuts::from_slices(&lo, &[0; 256]);
         for count in [2, 4, 8, 9, 16, 17, 256] {
             let mut ids: [u8; 1040] = core::array::from_fn(|i| ((13 * i + i / 5) % count) as u8);
-            for n in (255..272).chain(1023..1040) {
+            // Miri is slow, so it checks every fifth length.
+            let step = if cfg!(miri) { 5 } else { 1 };
+            for n in (255..272).chain(1023..1040).step_by(step) {
                 let values = ids.map(|id| lo[usize::from(id)]);
                 for tz in [0, 7, 52] {
                     check_block(&values[..n], &ids[..n], [0; 4], &[], &luts, 0, tz);

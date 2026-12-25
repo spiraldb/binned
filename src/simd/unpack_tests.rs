@@ -217,9 +217,14 @@ fn check_kernels(luts: &DecodeLuts, b: &Block, want: &[u64]) {
     check_kernel::<Avx2Bmi2, i16>(luts, b, want, avx2_u16, STEP);
 }
 
-const LENGTHS: [usize; 14] = [
-    0, 1, 3, 63, 64, 65, 127, 128, 129, 191, 256, 1000, 4099, 8192,
-];
+// Miri runs only the scalar reader, thousands of times slower, so long blocks add nothing there.
+const LENGTHS: &[usize] = if cfg!(miri) {
+    &[0, 1, 3, 64, 65, 130]
+} else {
+    &[
+        0, 1, 3, 63, 64, 65, 127, 128, 129, 191, 256, 1000, 4099, 8192,
+    ]
+};
 
 /// IDs below `bins`, mostly from a few of them, as in real columns.
 fn ids(rng: &mut StdRng, n: usize, bins: usize) -> Vec<u8> {
@@ -237,7 +242,7 @@ fn ids(rng: &mut StdRng, n: usize, bins: usize) -> Vec<u8> {
 
 /// Checks blocks of every length in [`LENGTHS`], with IDs below `bins` and lanes in `order`.
 fn check_lengths(rng: &mut StdRng, luts: &DecodeLuts, bins: usize, order: [usize; 4]) {
-    for n in LENGTHS {
+    for &n in LENGTHS {
         let ids = ids(rng, n, bins);
         check(luts, &laid_out(rng, luts, ids, order));
     }
@@ -246,8 +251,18 @@ fn check_lengths(rng: &mut StdRng, luts: &DecodeLuts, bins: usize, order: [usize
 #[test]
 fn explicit_tables_match_scalar() {
     let mut rng = StdRng::seed_from_u64(1);
-    for bins in [1, 2, 5, 16, 17, 31, 32, 33, 64, 65, 100, 128, 129, 200, 256] {
-        for max_width in [0, 1, 7, 8, 15, 16, 17, 31, 32, 33, 56, 57, 58, 64] {
+    let bin_counts: &[usize] = if cfg!(miri) {
+        &[1, 2, 17, 256]
+    } else {
+        &[1, 2, 5, 16, 17, 31, 32, 33, 64, 65, 100, 128, 129, 200, 256]
+    };
+    let max_widths: &[u8] = if cfg!(miri) {
+        &[0, 8, 33, 57, 64]
+    } else {
+        &[0, 1, 7, 8, 15, 16, 17, 31, 32, 33, 56, 57, 58, 64]
+    };
+    for &bins in bin_counts {
+        for &max_width in max_widths {
             let lowers: Vec<u64> = (0..bins).map(|_| rng.random()).collect();
             let widths: Vec<u8> = (0..bins).map(|_| rng.random_range(0..=max_width)).collect();
             check_lengths(
