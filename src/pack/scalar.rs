@@ -416,6 +416,10 @@ impl PackTable {
 }
 
 /// Packs `ordered` values into `(bin_ids, raw_lane_offsets, raw_bits)` with `block_size`-row blocks.
+///
+/// # Panics
+///
+/// Panics if the remainder bits need more than `u32::MAX` bytes, the format's limit per column.
 #[must_use]
 pub fn pack_4way_from_ordered(
     ordered: &[u64],
@@ -444,6 +448,10 @@ pub fn pack_4way_from_ordered(
 
 /// Streams blocks of ordered `u64` values via `fill_block(start, dst)` and packs them into
 /// `(bin_ids, raw_lane_offsets, raw_bits)` with 16 bytes of trailing slack on `raw_bits`.
+///
+/// # Panics
+///
+/// Panics if the remainder bits need more than `u32::MAX` bytes, the format's limit per column.
 #[must_use]
 pub fn pack_4way_streaming(
     n: usize,
