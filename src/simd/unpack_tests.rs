@@ -219,7 +219,7 @@ fn check_kernels(luts: &DecodeLuts, b: &Block, want: &[u64]) {
 
 // Miri runs only the scalar reader, thousands of times slower, so long blocks add nothing there.
 const LENGTHS: &[usize] = if cfg!(miri) {
-    &[0, 1, 3, 64, 65, 129]
+    &[0, 1, 3, 64, 65, 130]
 } else {
     &[
         0, 1, 3, 63, 64, 65, 127, 128, 129, 191, 256, 1000, 4099, 8192,
