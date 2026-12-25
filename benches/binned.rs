@@ -130,7 +130,7 @@ fn validate_block8192(bencher: Bencher) {
     bench_validate(bencher, DEFAULT_BLOCK_SIZE);
 }
 
-/// Small blocks spend a larger share of the time on lane offsets.
+/// Small blocks also exercise the lane offset checks, which run once per block.
 #[divan::bench(name = concat!("validate_block64", env!("BINNED_BENCH_SUFFIX")))]
 fn validate_block64(bencher: Bencher) {
     bench_validate(bencher, 64);
