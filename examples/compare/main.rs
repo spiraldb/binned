@@ -23,6 +23,7 @@ mod integers;
 mod measure;
 mod render;
 
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
@@ -75,8 +76,23 @@ fn main() {
         (INT_CODECS, FLOAT_CODECS)
     };
 
-    // ---- Integers ----
-    let mut int_results = vec![
+    let int_results = bench_int_columns(&data_root);
+    let tsv = std::env::args().any(|arg| arg == "--tsv");
+    if tsv {
+        println!("suite\tinput\tcodec\tbits\tencode\tdecode");
+    }
+    print_suite("Integer", int_codecs, &int_results, tsv);
+
+    let float_results = bench_float_columns(&data_root);
+    if !tsv {
+        println!();
+    }
+    print_suite("Float", float_codecs, &float_results, tsv);
+}
+
+/// Measures the synthetic integer columns, then every file in `data_root/ints`.
+fn bench_int_columns(data_root: &Path) -> Vec<ColumnResult> {
+    let mut results = vec![
         bench_u64_column(
             "synth/u64_skewed(pow2)",
             false,
@@ -127,7 +143,7 @@ fn main() {
 
     for (stem, vals) in load_columns(&data_root.join("ints"), "u64", u64::from_le_bytes) {
         // Use learned bins for arbitrary real columns (handles shifted offsets like EventTime).
-        int_results.push(bench_u64_column(
+        results.push(bench_u64_column(
             &format!("real/{stem}"),
             true,
             &vals,
@@ -135,15 +151,12 @@ fn main() {
             false,
         ));
     }
+    results
+}
 
-    let tsv = std::env::args().any(|arg| arg == "--tsv");
-    if tsv {
-        println!("suite\tinput\tcodec\tbits\tencode\tdecode");
-    }
-    print_suite("Integer", int_codecs, &int_results, tsv);
-
-    // ---- Floats ----
-    let mut float_results = vec![
+/// Measures the synthetic float columns, then every file in `data_root/floats`.
+fn bench_float_columns(data_root: &Path) -> Vec<ColumnResult> {
+    let mut results = vec![
         bench_f64_column(
             "synth/f64_decimal",
             false,
@@ -177,16 +190,12 @@ fn main() {
     ];
 
     for (stem, vals) in load_columns(&data_root.join("floats"), "f64", f64::from_le_bytes) {
-        float_results.push(bench_f64_column(
+        results.push(bench_f64_column(
             &format!("real/{stem}"),
             true,
             &vals,
             DEFAULT_BLOCK_SIZE,
         ));
     }
-
-    if !tsv {
-        println!();
-    }
-    print_suite("Float", float_codecs, &float_results, tsv);
+    results
 }
