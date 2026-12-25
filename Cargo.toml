@@ -10,7 +10,7 @@ keywords = ["binned", "compression", "codec", "numeric", "bitpacking"]
 categories = ["compression"]
 edition = "2024"
 rust-version = "1.91"
-exclude = [".github/*", "release-plz.toml", "renovate.json", ".git/*"]
+exclude = [".github/*", "AGENTS.md", "CLAUDE.md", "release-plz.toml", "renovate.json", ".git/*"]
 
 [features]
 default = []
@@ -53,10 +53,10 @@ cast_possible_truncation = "allow"
 cast_possible_wrap = "allow"
 cast_precision_loss = "allow"
 cast_sign_loss = "allow"
-missing_errors_doc = "allow"
-needless_range_loop = "allow"
-too_many_lines = "allow"
 # opt-in to members of the "restrictions" lint group
+# suppress a lint with `#[expect(..., reason = "...")]` on the item; see AGENTS.md
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
 if_then_some_else_none = "deny"
 mem_forget = "deny"
 or_fun_call = "deny"
