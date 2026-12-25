@@ -3,7 +3,6 @@
 
 use std::hint::black_box;
 
-use binned::DEFAULT_BLOCK_SIZE;
 use binned::encode_i64_learned;
 use binned::encode_u64_learned;
 use binned::encode_u64_pow2;
@@ -33,16 +32,22 @@ pub(super) fn bench_u64_column(
     name: &str,
     is_real: bool,
     input: &[u64],
+    block_size: usize,
     use_pow2: bool,
 ) -> ColumnResult {
-    let encode = |vals: &[u64]| {
-        if use_pow2 {
-            encode_u64_pow2(vals, DEFAULT_BLOCK_SIZE)
-        } else {
-            encode_u64_learned(vals, DEFAULT_BLOCK_SIZE)
-        }
+    let encode = if use_pow2 {
+        encode_u64_pow2
+    } else {
+        encode_u64_learned
     };
-    let mut metrics = bench_binned(name, input, u64::to_le_bytes, encode, decode_binned_u64);
+    let mut metrics = bench_binned(
+        name,
+        input,
+        u64::to_le_bytes,
+        block_size,
+        encode,
+        decode_binned_u64,
+    );
     if !*crate::BINNED_ONLY {
         metrics.push(bench_fl_u64(name, input));
         metrics.extend(bench_baselines(input, u64::to_le_bytes));
@@ -54,12 +59,18 @@ pub(super) fn bench_u64_column(
     }
 }
 
-pub(super) fn bench_i64_column(name: &str, is_real: bool, input: &[i64]) -> ColumnResult {
+pub(super) fn bench_i64_column(
+    name: &str,
+    is_real: bool,
+    input: &[i64],
+    block_size: usize,
+) -> ColumnResult {
     let mut metrics = bench_binned(
         name,
         input,
         i64::to_le_bytes,
-        |vals| encode_i64_learned(vals, DEFAULT_BLOCK_SIZE),
+        block_size,
+        encode_i64_learned,
         decode_binned_i64,
     );
     if !*crate::BINNED_ONLY {

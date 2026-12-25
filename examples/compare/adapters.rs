@@ -3,7 +3,6 @@
 
 use std::hint::black_box;
 
-use binned::DEFAULT_BLOCK_SIZE;
 use binned::DecodeLuts;
 use binned::EncodedBinned;
 use binned::POW2_EBITS;
@@ -185,12 +184,13 @@ fn binned_meta_and_raw_bytes(enc: &EncodedBinned) -> usize {
 fn decode_blocks<T>(
     enc: &EncodedBinned,
     syms_all: &[u8],
+    block_size: usize,
     out: &mut [T],
     decode: impl Fn(&[u8], [usize; 4], &mut [T]),
 ) {
     for (b, (syms, dst)) in syms_all
-        .chunks(DEFAULT_BLOCK_SIZE)
-        .zip(out.chunks_mut(DEFAULT_BLOCK_SIZE))
+        .chunks(block_size)
+        .zip(out.chunks_mut(block_size))
         .enumerate()
     {
         let offs = if enc.max_ebits == 0 {
@@ -206,9 +206,10 @@ pub(super) fn decode_binned_u64(
     enc: &EncodedBinned,
     syms_all: &[u8],
     luts: &DecodeLuts,
+    block_size: usize,
     out: &mut [u64],
 ) {
-    decode_blocks(enc, syms_all, out, |syms, offs, dst| {
+    decode_blocks(enc, syms_all, block_size, out, |syms, offs, dst| {
         // SAFETY: `encode_*` appends 16B trailing slack to `raw_bits`.
         unsafe { unpack_block_4way_u64(syms, offs, &enc.raw_bits, luts, enc.max_ebits, dst) }
     });
@@ -218,9 +219,10 @@ pub(super) fn decode_binned_i64(
     enc: &EncodedBinned,
     syms_all: &[u8],
     luts: &DecodeLuts,
+    block_size: usize,
     out: &mut [i64],
 ) {
-    decode_blocks(enc, syms_all, out, |syms, offs, dst| {
+    decode_blocks(enc, syms_all, block_size, out, |syms, offs, dst| {
         // SAFETY: `encode_*` appends 16B trailing slack to `raw_bits`.
         unsafe { unpack_block_4way_i64(syms, offs, &enc.raw_bits, luts, enc.max_ebits, dst) }
     });
@@ -230,9 +232,10 @@ pub(super) fn decode_binned_f64(
     enc: &EncodedBinned,
     syms_all: &[u8],
     luts: &DecodeLuts,
+    block_size: usize,
     out: &mut [f64],
 ) {
-    decode_blocks(enc, syms_all, out, |syms, offs, dst| {
+    decode_blocks(enc, syms_all, block_size, out, |syms, offs, dst| {
         // SAFETY: `encode_*` appends 16B trailing slack to `raw_bits`.
         unsafe {
             unpack_block_4way_f64(syms, offs, &enc.raw_bits, luts, enc.max_ebits, enc.tz, dst);
@@ -246,8 +249,9 @@ pub(super) fn bench_binned<T: Copy + Default>(
     name: &str,
     input: &[T],
     to_bytes: fn(T) -> [u8; 8],
-    encode: impl Fn(&[T]) -> EncodedBinned,
-    decode: impl Fn(&EncodedBinned, &[u8], &DecodeLuts, &mut [T]),
+    block_size: usize,
+    encode: impl Fn(&[T], usize) -> EncodedBinned,
+    decode: impl Fn(&EncodedBinned, &[u8], &DecodeLuts, usize, &mut [T]),
 ) -> Vec<Metrics> {
     let n = input.len();
     // Compare bytes, so that NaNs and signed zeros have to match exactly.
@@ -259,21 +263,21 @@ pub(super) fn bench_binned<T: Copy + Default>(
     };
 
     // binned-raw
-    let enc = encode(input);
+    let enc = encode(input, block_size);
     let luts = if enc.table == TableKind::Pow2 {
         DecodeLuts::from_slices(&POW2_LOWERS, &POW2_EBITS)
     } else {
         DecodeLuts::from_slices(&enc.lowers, &enc.ebits)
     };
     let mut out = vec![T::default(); n];
-    decode(&enc, &enc.bin_ids, &luts, &mut out);
+    decode(&enc, &enc.bin_ids, &luts, block_size, &mut out);
     assert!(matches_input(&out), "binned-raw roundtrip failed on {name}");
     let mut metrics = vec![Metrics::measure(
         n,
         binned_meta_and_raw_bytes(&enc) + enc.bin_ids.len(),
-        || encode(black_box(input)),
+        || encode(black_box(input), block_size),
         || {
-            decode(&enc, black_box(&enc.bin_ids), &luts, &mut out);
+            decode(&enc, black_box(&enc.bin_ids), &luts, block_size, &mut out);
             out[0]
         },
     )];
@@ -285,19 +289,19 @@ pub(super) fn bench_binned<T: Copy + Default>(
     let syms_fl = fl_pack_u8(&enc.bin_ids);
     let mut syms_buf = vec![0u8; n];
     fl_unpack_u8(&syms_fl, &mut syms_buf);
-    decode(&enc, &syms_buf, &luts, &mut out);
+    decode(&enc, &syms_buf, &luts, block_size, &mut out);
     assert!(matches_input(&out), "binned+fl roundtrip failed on {name}");
     metrics.push(Metrics::measure(
         n,
         binned_meta_and_raw_bytes(&enc) + syms_fl.total_bytes(),
         || {
-            let enc = encode(black_box(input));
+            let enc = encode(black_box(input), block_size);
             let s = fl_pack_u8(&enc.bin_ids);
             (enc, s)
         },
         || {
             fl_unpack_u8(black_box(&syms_fl), &mut syms_buf);
-            decode(&enc, &syms_buf, &luts, &mut out);
+            decode(&enc, &syms_buf, &luts, block_size, &mut out);
             out[0]
         },
     ));
