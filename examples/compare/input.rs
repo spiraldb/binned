@@ -97,6 +97,51 @@ pub(super) fn gen_f64_continuous() -> Vec<f64> {
         .collect()
 }
 
+/// Values that rise slowly enough for most batches to stay in one bin.
+pub(super) fn gen_i64_sorted() -> Vec<i64> {
+    let mut rng = StdRng::seed_from_u64(48);
+    (0..SYNTH_ROWS as i64)
+        .map(|i| i * i / 7 + rng.random_range(0..64i64))
+        .collect()
+}
+
+/// Values of every width up to 40 bits, which need more than 64 bins.
+pub(super) fn gen_u64_wide() -> Vec<u64> {
+    let mut rng = StdRng::seed_from_u64(49);
+    (0..SYNTH_ROWS)
+        .map(|_| {
+            let width = rng.random_range(1..=40u32);
+            rng.random::<u64>() >> (64 - width)
+        })
+        .collect()
+}
+
+/// Runs of about 50 similar values, which change bin within most batches.
+pub(super) fn gen_u64_runs() -> Vec<u64> {
+    let mut rng = StdRng::seed_from_u64(50);
+    let mut start = 0;
+    (0..SYNTH_ROWS)
+        .map(|_| {
+            if rng.random_range(0..50u32) == 0 {
+                let width = rng.random_range(1..=30u32);
+                start = rng.random::<u64>() >> (64 - width);
+            }
+            start + rng.random_range(0..8)
+        })
+        .collect()
+}
+
+/// Two-decimal prices spread around a few common values.
+pub(super) fn gen_f64_price() -> Vec<f64> {
+    let mut rng = StdRng::seed_from_u64(51);
+    (0..SYNTH_ROWS)
+        .map(|_| {
+            let base = [5.0, 9.99, 20.0, 150.0][rng.random_range(0..4usize)];
+            (base * rng.random_range(1.0..2.0f64) * 100.0).round() / 100.0
+        })
+        .collect()
+}
+
 /// Loads each column of at least 1024 values from the `ext` files in `dir`, with its file stem.
 pub(super) fn load_columns<T>(
     dir: &Path,
