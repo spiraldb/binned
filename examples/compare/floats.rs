@@ -4,7 +4,6 @@
 use std::hint::black_box;
 
 use alp::ALPFloat;
-use binned::DEFAULT_BLOCK_SIZE;
 use binned::encode_f64_learned;
 
 use crate::ColumnResult;
@@ -67,12 +66,18 @@ impl AlpEncoded {
     }
 }
 
-pub(super) fn bench_f64_column(name: &str, is_real: bool, input: &[f64]) -> ColumnResult {
+pub(super) fn bench_f64_column(
+    name: &str,
+    is_real: bool,
+    input: &[f64],
+    block_size: usize,
+) -> ColumnResult {
     let mut metrics = bench_binned(
         name,
         input,
         f64::to_le_bytes,
-        |vals| encode_f64_learned(vals, DEFAULT_BLOCK_SIZE),
+        block_size,
+        encode_f64_learned,
         decode_binned_f64,
     );
     if !*crate::BINNED_ONLY {
