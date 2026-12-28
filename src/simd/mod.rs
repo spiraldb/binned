@@ -36,8 +36,19 @@ mod bmi2;
 mod dictionary;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
 mod neon;
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little",
+    not(miri)
+))]
+mod neon_narrow;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 mod pow2;
+mod validate;
+
+pub(crate) use validate::scan_block_pow2;
+pub(crate) use validate::scan_block_table;
 
 /// Whether the CPU has every listed feature: detected at run time with `std`, and otherwise
 /// known only from the compile-time target features.
@@ -119,7 +130,17 @@ pub(crate) fn vector_takes_repeated() -> bool {
 }
 
 /// The part of a block's bin table that its IDs can reach.
-#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[cfg(all(
+    not(miri),
+    any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    )
+))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TableShape {
     /// One more than the block's largest ID.
@@ -128,7 +149,17 @@ pub(crate) struct TableShape {
     pub(crate) pow2: bool,
 }
 
-#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[cfg(all(
+    not(miri),
+    any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    )
+))]
 impl TableShape {
     /// Vector kernels look entries up by the low bits of an ID, so they size their tables by
     /// the IDs present, not by the table.
@@ -576,6 +607,16 @@ pub(crate) unsafe fn try_unpack_4way_f64(
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
         if (1..=MAX_SINGLE_WORD_BITS).contains(&max_ebits) {
+            let block = PackedBlock {
+                syms,
+                lane_byte_offs,
+                raw_bits,
+                max_ebits,
+            };
+            // SAFETY: The caller upholds the block bounds and `tz <= 52`.
+            if unsafe { avx512_vbmi::Avx512Vbmi2::try_unpack_f64(block, luts, tz, dst) }.is_some() {
+                return true;
+            }
             if has_avx512f() {
                 // SAFETY: Runtime/compile-time AVX-512F check passed; caller upholds unpack preconditions.
                 unsafe {
@@ -600,6 +641,79 @@ pub(crate) unsafe fn try_unpack_4way_f64(
         }
     }
     #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
+    {
+        let _ = (syms, lane_byte_offs, raw_bits, luts, max_ebits, tz, dst);
+        false
+    }
+}
+
+/// Dispatches to an ISA-specific SIMD 4-way `f32` unpacker if available. Returns `true` if handled.
+///
+/// # Safety
+///
+/// Same preconditions as [`crate::pack::unpack_block_4way_f32`].
+#[inline]
+pub(crate) unsafe fn try_unpack_4way_f32(
+    syms: &[u8],
+    lane_byte_offs: [usize; 4],
+    raw_bits: &[u8],
+    luts: &DecodeLuts,
+    max_ebits: u8,
+    tz: u8,
+    dst: &mut [f32],
+) -> bool {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little",
+        not(miri)
+    ))]
+    {
+        // SAFETY: Target has NEON and caller upholds unpack preconditions.
+        unsafe {
+            neon_narrow::try_unpack_f32_neon(
+                syms,
+                lane_byte_offs,
+                raw_bits,
+                luts,
+                max_ebits,
+                tz,
+                dst,
+            )
+        }
+    }
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        if (1..=32).contains(&max_ebits) {
+            let block = PackedBlock {
+                syms,
+                lane_byte_offs,
+                raw_bits,
+                max_ebits,
+            };
+            // SAFETY: The caller upholds the block bounds and `tz <= 23`.
+            if unsafe { avx512_vbmi::Avx512Vbmi2::try_unpack_f32(block, luts, tz, dst) }.is_some() {
+                return true;
+            }
+            if has_avx2() {
+                // SAFETY: Runtime/compile-time AVX2 check passed; caller upholds unpack preconditions.
+                unsafe {
+                    avx2::unpack_block_4way_f32_avx2(syms, lane_byte_offs, raw_bits, luts, tz, dst);
+                }
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(any(
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little",
+            not(miri)
+        ),
+        all(target_arch = "x86_64", not(miri))
+    )))]
     {
         let _ = (syms, lane_byte_offs, raw_bits, luts, max_ebits, tz, dst);
         false

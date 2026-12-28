@@ -17,9 +17,13 @@ use super::PackedBlock;
 use crate::DecodeLuts;
 use crate::POW2_EBITS;
 use crate::POW2_LOWERS;
+use crate::float::ordered_quant_to_f32;
+use crate::float::ordered_quant_to_f64;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 use crate::pack::decode::MAX_SINGLE_WORD_BITS;
 use crate::pack::decode::unpack_scalar;
+use crate::unpack_block_4way_f32;
+use crate::unpack_block_4way_f64;
 use crate::unpack_block_4way_i16;
 use crate::unpack_block_4way_i32;
 use crate::unpack_block_4way_i64;
@@ -85,8 +89,41 @@ fn check(luts: &DecodeLuts, b: &Block) {
     check_output::<i32>("i32", unpack_block_4way_i32, luts, b, &want);
     check_output::<u16>("u16", unpack_block_4way_u16, luts, b, &want);
     check_output::<i16>("i16", unpack_block_4way_i16, luts, b, &want);
+    check_floats(luts, b, &want);
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     check_kernels(luts, b, &want);
+}
+
+fn check_floats(luts: &DecodeLuts, b: &Block, want: &[u64]) {
+    let mut got64 = vec![0.0f64; want.len()];
+    let mut got32 = vec![0.0f32; want.len()];
+    for tz in [0u8, 7, 23] {
+        // SAFETY: As in `check`, and `tz <= 23 <= 52`.
+        unsafe {
+            unpack_block_4way_f64(&b.ids, b.starts, &b.raw, luts, b.max_ebits, tz, &mut got64);
+            unpack_block_4way_f32(&b.ids, b.starts, &b.raw, luts, b.max_ebits, tz, &mut got32);
+        }
+        let wm64 = u64::MAX >> tz;
+        let tb64 = 1u64 << (63 - tz);
+        let wm32 = u32::MAX >> tz;
+        let tb32 = 1u32 << (31 - tz);
+        for (i, &w) in want.iter().enumerate() {
+            assert_eq!(
+                got64[i].to_bits(),
+                ordered_quant_to_f64(w, tz, wm64, tb64).to_bits(),
+                "f64 tz={tz} row {i} of {}, max width {}",
+                want.len(),
+                b.max_ebits
+            );
+            assert_eq!(
+                got32[i].to_bits(),
+                ordered_quant_to_f32(w, tz, wm32, tb32).to_bits(),
+                "f32 tz={tz} row {i} of {}, max width {}",
+                want.len(),
+                b.max_ebits
+            );
+        }
+    }
 }
 
 /// One of the public `unpack_block_4way_*` functions.
@@ -215,6 +252,61 @@ fn check_kernels(luts: &DecodeLuts, b: &Block, want: &[u64]) {
         && super::has_bmi2();
     check_kernel::<Avx2Bmi2, u16>(luts, b, want, avx2_u16, STEP);
     check_kernel::<Avx2Bmi2, i16>(luts, b, want, avx2_u16, STEP);
+
+    if avx512 {
+        let mut padded = b.raw.clone();
+        padded.resize(padded.len() + 64, 0);
+        for tz in [0u8, 7, 23] {
+            for (raw_bits, roomy) in [(&b.raw, false), (&padded, true)] {
+                let block = PackedBlock {
+                    syms: &b.ids,
+                    lane_byte_offs: b.starts,
+                    raw_bits,
+                    max_ebits: b.max_ebits,
+                };
+                let mut got64 = vec![0.0f64; b.ids.len()];
+                // SAFETY: As in `check`, with at least as much padding.
+                if let Some(rows) =
+                    unsafe { Avx512Vbmi2::try_unpack_f64(block, luts, tz, &mut got64) }
+                {
+                    let wm = u64::MAX >> tz;
+                    let tb = 1u64 << (63 - tz);
+                    for (i, &w) in want.iter().enumerate() {
+                        assert_eq!(
+                            got64[i].to_bits(),
+                            ordered_quant_to_f64(w, tz, wm, tb).to_bits()
+                        );
+                    }
+                    if roomy {
+                        assert_eq!(rows, b.ids.len() / CHUNK * CHUNK);
+                    }
+                } else {
+                    assert!(!roomy, "Avx512Vbmi2 f64 declined {} rows", b.ids.len());
+                }
+                if b.max_ebits <= 32 {
+                    let mut got32 = vec![0.0f32; b.ids.len()];
+                    // SAFETY: As above.
+                    if let Some(rows) =
+                        unsafe { Avx512Vbmi2::try_unpack_f32(block, luts, tz, &mut got32) }
+                    {
+                        let wm = u32::MAX >> tz;
+                        let tb = 1u32 << (31 - tz);
+                        for (i, &w) in want.iter().enumerate() {
+                            assert_eq!(
+                                got32[i].to_bits(),
+                                ordered_quant_to_f32(w, tz, wm, tb).to_bits()
+                            );
+                        }
+                        if roomy {
+                            assert_eq!(rows, b.ids.len() / CHUNK * CHUNK);
+                        }
+                    } else {
+                        assert!(!roomy, "Avx512Vbmi2 f32 declined {} rows", b.ids.len());
+                    }
+                }
+            }
+        }
+    }
 }
 
 // Miri runs only the scalar reader, thousands of times slower, so long blocks add nothing there.

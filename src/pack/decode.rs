@@ -3,6 +3,7 @@
 
 //! Lookup tables, lane offsets and typed block decoders.
 
+use crate::float::ordered_quant_to_f32;
 use crate::float::ordered_quant_to_f64;
 use crate::float::ordered_to_f64_tz0;
 use crate::simd::Narrow;
@@ -425,7 +426,9 @@ pub unsafe fn unpack_block_4way_f64(
     dst: &mut [f64],
 ) {
     debug_assert_eq!(dst.len(), syms.len());
-    if let Some(id) = repeated_id(syms) {
+    if (max_ebits == 0 || !crate::simd::vector_takes_repeated())
+        && let Some(id) = repeated_id(syms)
+    {
         // SAFETY: All IDs match and the caller supplies valid padded lanes and tz.
         unsafe {
             if tz == 0 {
@@ -486,6 +489,74 @@ pub unsafe fn unpack_block_4way_f64(
             unpack_scalar(syms, lane_byte_offs, raw_bits, luts, max_ebits, dst, |q| {
                 ordered_quant_to_f64(q, tz, width_mask, top_bit)
             });
+        }
+    }
+}
+
+/// Decode a four-lane block directly into `f32` values.
+///
+/// # Safety
+///
+/// Same preconditions as [`unpack_block_4way_u64`], plus `tz <= 23`.
+pub unsafe fn unpack_block_4way_f32(
+    syms: &[u8],
+    lane_byte_offs: [usize; 4],
+    raw_bits: &[u8],
+    luts: &DecodeLuts,
+    max_ebits: u8,
+    tz: u8,
+    dst: &mut [f32],
+) {
+    debug_assert_eq!(dst.len(), syms.len());
+    let width_mask = u32::MAX >> tz;
+    let top_bit = 1u32 << (31 - tz);
+    if (max_ebits == 0 || !crate::simd::vector_takes_repeated())
+        && let Some(id) = repeated_id(syms)
+    {
+        // SAFETY: All IDs match and the caller supplies valid padded lanes and tz.
+        unsafe {
+            unpack_repeated(
+                luts.lo[id],
+                luts.eb[id],
+                luts.mask[id],
+                lane_byte_offs,
+                raw_bits,
+                dst,
+                |u| ordered_quant_to_f32(u, tz, width_mask, top_bit),
+            );
+        }
+        return;
+    }
+    // SAFETY: Caller upholds `unpack_block_4way_f32` preconditions.
+    if unsafe {
+        crate::simd::try_unpack_4way_f32(syms, lane_byte_offs, raw_bits, luts, max_ebits, tz, dst)
+    } {
+        return;
+    }
+    // Fallback: unpack ordered `u32` (using SIMD narrow kernels where available), then invert
+    // the order-preserving bijection in-place over the L1-hot block.
+    // SAFETY: `f32` and `u32` have identical layout and every bit pattern is valid.
+    let words =
+        unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u32>(), dst.len()) };
+    // SAFETY: Same lane and output bounds apply to `unpack_block_4way_u32`.
+    unsafe {
+        unpack_block_4way_u32(syms, lane_byte_offs, raw_bits, luts, max_ebits, words);
+    }
+    if tz == 0 {
+        for q in words {
+            let u = *q;
+            let mask = (((u ^ (1u32 << 31)) as i32) >> 31) as u32 | (1u32 << 31);
+            *q = u ^ mask;
+        }
+    } else {
+        for q in words {
+            let u = *q;
+            let mask = if (u & top_bit) == 0 {
+                width_mask
+            } else {
+                top_bit
+            };
+            *q = (u ^ mask) << tz;
         }
     }
 }
@@ -754,8 +825,10 @@ mod tests {
         let mut u = vec![0; values.len()];
         let mut s = vec![0; values.len()];
         let mut f = vec![0.0; values.len()];
+        let mut f32_out = vec![0.0f32; values.len()];
         let mut narrow = vec![0u32; values.len()];
         let mut short = vec![0u16; values.len()];
+        let tz32 = tz.min(crate::MAX_TZ_F32);
         // SAFETY: The packer supplied valid lanes and 16 bytes of padding
         // when max is nonzero. Every output has one slot per ID.
         unsafe {
@@ -764,6 +837,7 @@ mod tests {
             unpack_block_4way_u64(ids, starts, raw, luts, max, &mut u);
             unpack_block_4way_i64(ids, starts, raw, luts, max, &mut s);
             unpack_block_4way_f64(ids, starts, raw, luts, max, tz, &mut f);
+            unpack_block_4way_f32(ids, starts, raw, luts, max, tz32, &mut f32_out);
         }
         assert_eq!(u, values);
         for (i, &v) in values.iter().enumerate() {
@@ -772,6 +846,8 @@ mod tests {
             assert_eq!(s[i], (v ^ (1 << 63)) as i64);
             let expected = ordered_quant_to_f64(v, tz, u64::MAX >> tz, 1 << (63 - tz));
             assert_eq!(f[i].to_bits(), expected.to_bits());
+            let expected32 = ordered_quant_to_f32(v, tz32, u32::MAX >> tz32, 1 << (31 - tz32));
+            assert_eq!(f32_out[i].to_bits(), expected32.to_bits());
         }
     }
 

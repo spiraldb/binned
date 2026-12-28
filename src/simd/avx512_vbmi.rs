@@ -63,6 +63,8 @@ use core::arch::x86_64::_mm512_slli_epi64;
 use core::arch::x86_64::_mm512_sllv_epi16;
 use core::arch::x86_64::_mm512_sllv_epi32;
 use core::arch::x86_64::_mm512_sllv_epi64;
+use core::arch::x86_64::_mm512_srai_epi32;
+use core::arch::x86_64::_mm512_srai_epi64;
 use core::arch::x86_64::_mm512_srli_epi16;
 use core::arch::x86_64::_mm512_srli_epi32;
 use core::arch::x86_64::_mm512_srli_epi64;
@@ -89,8 +91,20 @@ use super::PackedBlock;
 use super::TableShape;
 use super::Unpack;
 use super::bmi2;
+use crate::float::ordered_quant_to_f32;
+use crate::float::ordered_quant_to_f64;
+use crate::float::ordered_to_f64_tz0;
 use crate::pack::DecodeLuts;
 use crate::pack::decode::MAX_SINGLE_WORD_BITS;
+
+/// Output conversion applied to decoded ordered values.
+const OUT_UNSIGNED: u8 = 0;
+const OUT_SIGNED: u8 = 1;
+const OUT_FLOAT_TZ0: u8 = 2;
+const OUT_FLOAT_TZ: u8 = 3;
+
+/// One specialisation of a vector unpacker that also carries a float `tz` shift.
+type UnpackTz<T> = unsafe fn(&[u8], [usize; 4], &[u8], &DecodeLuts, u8, &mut [T]) -> usize;
 
 /// Rows per chunk.
 pub(super) const CHUNK: usize = 64;
@@ -336,6 +350,64 @@ fn cursor_bits(v: __m512i) -> [usize; 4] {
 /// The unpackers for AVX-512 F, BW, VBMI and VBMI2 with BMI2.
 pub(super) struct Avx512Vbmi2;
 
+impl Avx512Vbmi2 {
+    /// Unpacks a block directly into `f64` values when AVX-512 VBMI2 is available and widths fit
+    /// in a single unaligned word (`<= 57`).
+    ///
+    /// # Safety
+    ///
+    /// Same preconditions as [`crate::pack::unpack_block_4way_f64`].
+    #[inline]
+    pub(super) unsafe fn try_unpack_f64(
+        b: PackedBlock<'_>,
+        luts: &DecodeLuts,
+        tz: u8,
+        dst: &mut [f64],
+    ) -> Option<usize> {
+        if !(b.suits_vector(MAX_SINGLE_WORD_BITS) && super::has_avx512_vbmi2()) {
+            return None;
+        }
+        // SAFETY: `f64` and `u64` have identical layout and every bit pattern is valid.
+        let bits = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), dst.len()) };
+        // SAFETY: The CPU features and widths were checked, and the caller upholds the bounds.
+        Some(unsafe {
+            if tz == 0 {
+                unpack_u64::<OUT_FLOAT_TZ0>(b.syms, b.lane_byte_offs, b.raw_bits, luts, 0, bits)
+            } else {
+                unpack_u64::<OUT_FLOAT_TZ>(b.syms, b.lane_byte_offs, b.raw_bits, luts, tz, bits)
+            }
+        })
+    }
+
+    /// Unpacks a block directly into `f32` values when AVX-512 VBMI2 is available and widths fit
+    /// in 32 bits.
+    ///
+    /// # Safety
+    ///
+    /// Same preconditions as [`crate::pack::unpack_block_4way_f32`].
+    #[inline]
+    pub(super) unsafe fn try_unpack_f32(
+        b: PackedBlock<'_>,
+        luts: &DecodeLuts,
+        tz: u8,
+        dst: &mut [f32],
+    ) -> Option<usize> {
+        if !(b.suits_vector(32) && super::has_avx512_vbmi2()) {
+            return None;
+        }
+        // SAFETY: `f32` and `u32` have identical layout and every bit pattern is valid.
+        let bits = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), dst.len()) };
+        // SAFETY: The CPU features and widths were checked, and the caller upholds the bounds.
+        Some(unsafe {
+            if tz == 0 {
+                unpack_u32::<OUT_FLOAT_TZ0>(b.syms, b.lane_byte_offs, b.raw_bits, luts, 0, bits)
+            } else {
+                unpack_u32::<OUT_FLOAT_TZ>(b.syms, b.lane_byte_offs, b.raw_bits, luts, tz, bits)
+            }
+        })
+    }
+}
+
 impl Kernel<u64> for Avx512Vbmi2 {
     #[inline]
     unsafe fn try_unpack(b: PackedBlock<'_>, luts: &DecodeLuts, dst: &mut [u64]) -> Option<usize> {
@@ -343,7 +415,9 @@ impl Kernel<u64> for Avx512Vbmi2 {
             return None;
         }
         // SAFETY: The CPU features and widths were checked, and the caller upholds the bounds.
-        Some(unsafe { unpack_u64::<false>(b.syms, b.lane_byte_offs, b.raw_bits, luts, dst) })
+        Some(unsafe {
+            unpack_u64::<OUT_UNSIGNED>(b.syms, b.lane_byte_offs, b.raw_bits, luts, 0, dst)
+        })
     }
 }
 
@@ -356,7 +430,9 @@ impl Kernel<i64> for Avx512Vbmi2 {
         // SAFETY: `i64` and `u64` have the same layout.
         let bits = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), dst.len()) };
         // SAFETY: As for `u64`.
-        Some(unsafe { unpack_u64::<true>(b.syms, b.lane_byte_offs, b.raw_bits, luts, bits) })
+        Some(unsafe {
+            unpack_u64::<OUT_SIGNED>(b.syms, b.lane_byte_offs, b.raw_bits, luts, 0, bits)
+        })
     }
 }
 
@@ -373,11 +449,16 @@ impl<T: Narrow> Kernel<T> for Avx512Vbmi2 {
         Some(unsafe {
             use core::slice::from_raw_parts_mut as rows;
             match (bits, T::SIGN != 0) {
-                (32, false) => {
-                    unpack_u32::<false>(syms, offs, raw, luts, rows(out.cast(), dst.len()))
-                }
+                (32, false) => unpack_u32::<OUT_UNSIGNED>(
+                    syms,
+                    offs,
+                    raw,
+                    luts,
+                    0,
+                    rows(out.cast(), dst.len()),
+                ),
                 (32, true) => {
-                    unpack_u32::<true>(syms, offs, raw, luts, rows(out.cast(), dst.len()))
+                    unpack_u32::<OUT_SIGNED>(syms, offs, raw, luts, 0, rows(out.cast(), dst.len()))
                 }
                 (16, false) => {
                     unpack_u16::<false>(syms, offs, raw, luts, rows(out.cast(), dst.len()))
@@ -391,7 +472,7 @@ impl<T: Narrow> Kernel<T> for Avx512Vbmi2 {
     }
 }
 
-/// Unpacks a block into `u64` values, or into `i64` bit patterns when `SIGNED`. Returns the
+/// Unpacks a block into `u64`, `i64`, or `f64` bit patterns according to `OUT`. Returns the
 /// rows the vector loop decoded; the BMI2 reader decoded the rest.
 ///
 /// # Safety
@@ -400,26 +481,27 @@ impl<T: Narrow> Kernel<T> for Avx512Vbmi2 {
 /// ID's width is at most 57 bits, and the lanes start at `lane_byte_offs` in `raw_bits` and are
 /// followed by 16 bytes of padding.
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2")]
-unsafe fn unpack_u64<const SIGNED: bool>(
+unsafe fn unpack_u64<const OUT: u8>(
     syms: &[u8],
     lane_byte_offs: [usize; 4],
     raw_bits: &[u8],
     luts: &DecodeLuts,
+    tz: u8,
     dst: &mut [u64],
 ) -> usize {
     // Scanned here, so the scan runs at AVX-512 width.
     let shape = TableShape::of(syms, luts);
-    let unpack: Unpack<u64> = match (shape.pow2, shape.bins) {
-        (true, _) => unpack_u64_with::<SIGNED, TPOW2, LPOW2>,
-        (_, ..=16) => unpack_u64_with::<SIGNED, T64, L16>,
-        (_, ..=32) => unpack_u64_with::<SIGNED, T64, L32>,
-        (_, ..=64) => unpack_u64_with::<SIGNED, T64, LGATHER>,
-        (_, ..=128) => unpack_u64_with::<SIGNED, T128, LGATHER>,
-        _ => unpack_u64_with::<SIGNED, T256, LGATHER>,
+    let unpack: UnpackTz<u64> = match (shape.pow2, shape.bins) {
+        (true, _) => unpack_u64_with::<OUT, TPOW2, LPOW2>,
+        (_, ..=16) => unpack_u64_with::<OUT, T64, L16>,
+        (_, ..=32) => unpack_u64_with::<OUT, T64, L32>,
+        (_, ..=64) => unpack_u64_with::<OUT, T64, LGATHER>,
+        (_, ..=128) => unpack_u64_with::<OUT, T128, LGATHER>,
+        _ => unpack_u64_with::<OUT, T256, LGATHER>,
     };
     // SAFETY: The caller upholds the block requirements, and each arm only reads the table
     // entries that the shape covers.
-    unsafe { unpack(syms, lane_byte_offs, raw_bits, luts, dst) }
+    unsafe { unpack(syms, lane_byte_offs, raw_bits, luts, tz, dst) }
 }
 
 /// # Safety
@@ -430,11 +512,16 @@ unsafe fn unpack_u64<const SIGNED: bool>(
     clippy::many_single_char_names,
     reason = "the names follow the layout notes at the top of the module"
 )]
-unsafe fn unpack_u64_with<const SIGNED: bool, const T: u8, const L: u8>(
+#[expect(
+    clippy::too_many_lines,
+    reason = "one kernel, whose state stays in registers"
+)]
+unsafe fn unpack_u64_with<const OUT: u8, const T: u8, const L: u8>(
     syms: &[u8],
     lane_byte_offs: [usize; 4],
     raw_bits: &[u8],
     luts: &DecodeLuts,
+    tz: u8,
     dst: &mut [u64],
 ) -> usize {
     let n = syms.len();
@@ -456,7 +543,9 @@ unsafe fn unpack_u64_with<const SIGNED: bool, const T: u8, const L: u8>(
     let ones = _mm512_set1_epi64(-1);
     let one = _mm512_set1_epi64(1);
     let sixteen = _mm512_set1_epi64(16);
-    let sign = _mm512_set1_epi64(if SIGNED { i64::MIN } else { 0 });
+    let sign = _mm512_set1_epi64(i64::MIN);
+    let shift_v = _mm512_set1_epi64(i64::from(tz));
+    let shifted_mask = _mm512_set1_epi64((u64::MAX << tz) as i64);
 
     let mut v = cursor_vector(lane_byte_offs.map(|o| o * 8));
     let mut done = v;
@@ -528,22 +617,75 @@ unsafe fn unpack_u64_with<const SIGNED: bool, const T: u8, const L: u8>(
                             _ => _mm512_i64gather_epi64::<8>(id, lo.cast()),
                         };
                         let value = _mm512_add_epi64(_mm512_andnot_si512(keep, field), base);
-                        _mm512_storeu_si512(out.add(row).cast(), _mm512_xor_si512(value, sign));
+                        // For floats, `0x4B` on `(x, x >> 63, sign)` computes `x ^ sign` when
+                        // bit 63 is 1 and `!x` when bit 63 is 0.
+                        let out_v = match OUT {
+                            OUT_UNSIGNED => value,
+                            OUT_SIGNED => _mm512_xor_si512(value, sign),
+                            OUT_FLOAT_TZ0 => _mm512_ternarylogic_epi64::<0x4B>(
+                                value,
+                                _mm512_srai_epi64::<63>(value),
+                                sign,
+                            ),
+                            _ => {
+                                let shifted = _mm512_sllv_epi64(value, shift_v);
+                                _mm512_and_si512(
+                                    _mm512_ternarylogic_epi64::<0x4B>(
+                                        shifted,
+                                        _mm512_srai_epi64::<63>(shifted),
+                                        sign,
+                                    ),
+                                    shifted_mask,
+                                )
+                            }
+                        };
+                        _mm512_storeu_si512(out.add(row).cast(), out_v);
                     }
                 }
             }
             done = next;
             i += CHUNK;
         }
-        let sign = if SIGNED { 1 << 63 } else { 0 };
-        bmi2::unpack_rest(
-            &syms[i..],
-            cursor_bits(done),
-            raw_bits,
-            luts,
-            &mut dst[i..],
-            |b, e| (b ^ sign).wrapping_add(e),
-        );
+        match OUT {
+            OUT_UNSIGNED => bmi2::unpack_rest(
+                &syms[i..],
+                cursor_bits(done),
+                raw_bits,
+                luts,
+                &mut dst[i..],
+                u64::wrapping_add,
+            ),
+            OUT_SIGNED => bmi2::unpack_rest(
+                &syms[i..],
+                cursor_bits(done),
+                raw_bits,
+                luts,
+                &mut dst[i..],
+                |b, e| (b ^ (1 << 63)).wrapping_add(e),
+            ),
+            OUT_FLOAT_TZ0 => bmi2::unpack_rest(
+                &syms[i..],
+                cursor_bits(done),
+                raw_bits,
+                luts,
+                &mut dst[i..],
+                |b, e| ordered_to_f64_tz0(b.wrapping_add(e)).to_bits(),
+            ),
+            _ => {
+                let width_mask = u64::MAX >> tz;
+                let top_bit = 1u64 << (63 - tz);
+                bmi2::unpack_rest(
+                    &syms[i..],
+                    cursor_bits(done),
+                    raw_bits,
+                    luts,
+                    &mut dst[i..],
+                    |b, e| {
+                        ordered_quant_to_f64(b.wrapping_add(e), tz, width_mask, top_bit).to_bits()
+                    },
+                );
+            }
+        }
     }
     i
 }
@@ -565,30 +707,31 @@ static ROW_DWORDS: [Vector; 2] = [row_dwords!(0), row_dwords!(1)];
 /// The lane in byte 1 of each dword, which selects its window.
 static DWORD_LANE: Vector = vector!(4, |k| (k % 4) << 8);
 
-/// Unpacks a block into the low 32 bits of each value, with bit 31 flipped when `SIGNED`.
-/// Returns the rows the vector loop decoded.
+/// Unpacks a block into `u32`, `i32`, or `f32` bit patterns according to `OUT`. Returns the
+/// rows the vector loop decoded.
 ///
 /// # Safety
 ///
 /// As for [`unpack_u64`], with widths of at most 32 bits.
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2")]
-unsafe fn unpack_u32<const SIGNED: bool>(
+unsafe fn unpack_u32<const OUT: u8>(
     syms: &[u8],
     lane_byte_offs: [usize; 4],
     raw_bits: &[u8],
     luts: &DecodeLuts,
+    tz: u8,
     dst: &mut [u32],
 ) -> usize {
     let shape = TableShape::of(syms, luts);
-    let unpack: Unpack<u32> = match (shape.pow2, shape.bins) {
-        (true, _) => unpack_u32_with::<SIGNED, TPOW2, LPOW2>,
-        (_, ..=32) => unpack_u32_with::<SIGNED, T64, L32>,
-        (_, ..=64) => unpack_u32_with::<SIGNED, T64, L128>,
-        (_, ..=128) => unpack_u32_with::<SIGNED, T128, L128>,
-        _ => unpack_u32_with::<SIGNED, T256, LGATHER>,
+    let unpack: UnpackTz<u32> = match (shape.pow2, shape.bins) {
+        (true, _) => unpack_u32_with::<OUT, TPOW2, LPOW2>,
+        (_, ..=32) => unpack_u32_with::<OUT, T64, L32>,
+        (_, ..=64) => unpack_u32_with::<OUT, T64, L128>,
+        (_, ..=128) => unpack_u32_with::<OUT, T128, L128>,
+        _ => unpack_u32_with::<OUT, T256, LGATHER>,
     };
     // SAFETY: As in `unpack_u64`.
-    unsafe { unpack(syms, lane_byte_offs, raw_bits, luts, dst) }
+    unsafe { unpack(syms, lane_byte_offs, raw_bits, luts, tz, dst) }
 }
 
 /// # Safety
@@ -603,11 +746,12 @@ unsafe fn unpack_u32<const SIGNED: bool>(
     clippy::too_many_lines,
     reason = "one kernel, whose state stays in registers"
 )]
-unsafe fn unpack_u32_with<const SIGNED: bool, const T: u8, const L: u8>(
+unsafe fn unpack_u32_with<const OUT: u8, const T: u8, const L: u8>(
     syms: &[u8],
     lane_byte_offs: [usize; 4],
     raw_bits: &[u8],
     luts: &DecodeLuts,
+    tz: u8,
     dst: &mut [u32],
 ) -> usize {
     let n = syms.len();
@@ -634,7 +778,9 @@ unsafe fn unpack_u32_with<const SIGNED: bool, const T: u8, const L: u8>(
     let ones = _mm512_set1_epi32(-1);
     let one = _mm512_set1_epi32(1);
     let (id32, id64) = (_mm512_set1_epi32(32), _mm512_set1_epi32(64));
-    let sign = _mm512_set1_epi32(if SIGNED { i32::MIN } else { 0 });
+    let sign = _mm512_set1_epi32(i32::MIN);
+    let shift_v = _mm512_set1_epi32(i32::from(tz));
+    let shifted_mask = _mm512_set1_epi32((u32::MAX << tz) as i32);
 
     let mut v = cursor_vector(lane_byte_offs.map(|o| o * 8));
     let mut done = v;
@@ -707,20 +853,72 @@ unsafe fn unpack_u32_with<const SIGNED: bool, const T: u8, const L: u8>(
                         _ => _mm512_i32gather_epi32::<8>(id, lo.cast()),
                     };
                     let value = _mm512_add_epi32(_mm512_andnot_si512(keep, field), base);
-                    _mm512_storeu_si512(out.add(row).cast(), _mm512_xor_si512(value, sign));
+                    let out_v = match OUT {
+                        OUT_UNSIGNED => value,
+                        OUT_SIGNED => _mm512_xor_si512(value, sign),
+                        OUT_FLOAT_TZ0 => _mm512_ternarylogic_epi32::<0x4B>(
+                            value,
+                            _mm512_srai_epi32::<31>(value),
+                            sign,
+                        ),
+                        _ => {
+                            let shifted = _mm512_sllv_epi32(value, shift_v);
+                            _mm512_and_si512(
+                                _mm512_ternarylogic_epi32::<0x4B>(
+                                    shifted,
+                                    _mm512_srai_epi32::<31>(shifted),
+                                    sign,
+                                ),
+                                shifted_mask,
+                            )
+                        }
+                    };
+                    _mm512_storeu_si512(out.add(row).cast(), out_v);
                 }
             }
             done = next;
             i += CHUNK;
         }
-        bmi2::unpack_rest(
-            &syms[i..],
-            cursor_bits(done),
-            raw_bits,
-            luts,
-            &mut dst[i..],
-            |b, e| b.wrapping_add(e) as u32 ^ if SIGNED { 1 << 31 } else { 0 },
-        );
+        match OUT {
+            OUT_UNSIGNED => bmi2::unpack_rest(
+                &syms[i..],
+                cursor_bits(done),
+                raw_bits,
+                luts,
+                &mut dst[i..],
+                |b, e| b.wrapping_add(e) as u32,
+            ),
+            OUT_SIGNED => bmi2::unpack_rest(
+                &syms[i..],
+                cursor_bits(done),
+                raw_bits,
+                luts,
+                &mut dst[i..],
+                |b, e| b.wrapping_add(e) as u32 ^ (1 << 31),
+            ),
+            OUT_FLOAT_TZ0 => bmi2::unpack_rest(
+                &syms[i..],
+                cursor_bits(done),
+                raw_bits,
+                luts,
+                &mut dst[i..],
+                |b, e| ordered_quant_to_f32(b.wrapping_add(e), 0, u32::MAX, 1u32 << 31).to_bits(),
+            ),
+            _ => {
+                let width_mask = u32::MAX >> tz;
+                let top_bit = 1u32 << (31 - tz);
+                bmi2::unpack_rest(
+                    &syms[i..],
+                    cursor_bits(done),
+                    raw_bits,
+                    luts,
+                    &mut dst[i..],
+                    |b, e| {
+                        ordered_quant_to_f32(b.wrapping_add(e), tz, width_mask, top_bit).to_bits()
+                    },
+                );
+            }
+        }
     }
     i
 }
