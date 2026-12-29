@@ -24,8 +24,7 @@ use crate::pack::unpack_block_4way_i64;
 use crate::pack::unpack_block_4way_u64;
 use crate::pow2::POW2_EBITS;
 use crate::pow2::POW2_LOWERS;
-use crate::simd::scan_block_pow2;
-use crate::simd::scan_block_table;
+use crate::simd::BlockScanner;
 
 /// The wire format version this crate reads and writes.
 pub const FORMAT_VERSION: u32 = 1;
@@ -481,6 +480,7 @@ impl<'a> BinnedParts<'a> {
             eb_table[..ebits.len()].copy_from_slice(ebits);
         }
         let bin_count = usize::from(max_symbol) + 1;
+        let scanner = BlockScanner::new(self.table, bin_count);
 
         let mut max_ebits = 0;
         if has_buffers {
@@ -498,10 +498,8 @@ impl<'a> BinnedParts<'a> {
             let lane_offset = |index: usize| u32::from_le_bytes(offsets[index]);
             let mut end = 0u32;
             for (b, syms) in self.bin_ids.chunks(block).enumerate() {
-                let (lane_bits, block_max_sym, block_max_ebits) = match self.table {
-                    TableKind::Pow2 => scan_block_pow2(syms),
-                    TableKind::Explicit => scan_block_table(syms, &eb_table, bin_count),
-                };
+                let (lane_bits, block_max_sym, block_max_ebits) =
+                    scanner.scan(syms, &eb_table, bin_count);
                 if block_max_sym > max_symbol {
                     for (i, &symbol) in syms.iter().enumerate() {
                         check_symbol(b * block + i, symbol)?;
@@ -530,10 +528,7 @@ impl<'a> BinnedParts<'a> {
                 return Err(FormatError::RawBitsTooLong { end });
             }
         } else {
-            let (_, max_sym, block_max_ebits) = match self.table {
-                TableKind::Pow2 => scan_block_pow2(self.bin_ids),
-                TableKind::Explicit => scan_block_table(self.bin_ids, &eb_table, bin_count),
-            };
+            let (_, max_sym, block_max_ebits) = scanner.scan(self.bin_ids, &eb_table, bin_count);
             if max_sym > max_symbol || block_max_ebits != 0 {
                 for (row, &symbol) in self.bin_ids.iter().enumerate() {
                     if check_symbol(row, symbol)? != 0 {

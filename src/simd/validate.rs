@@ -4,91 +4,92 @@
 //! SIMD-accelerated single-pass block validation scanners.
 //!
 //! Computes the four interleaved lane bit totals, the maximum bin ID, and the maximum remainder
-//! width in one pass over a block's `bin_ids`.
+//! width in one pass over a block's `bin_ids`. CPU dispatch is resolved once per column in
+//! [`BlockScanner`] so small-block columns pay zero per-block feature detection overhead.
 
-/// Scans a `Pow2` block, returning `(lane_bits, max_symbol, max_ebits)`.
-#[inline]
-pub(crate) fn scan_block_pow2(ids: &[u8]) -> ([u64; 4], u8, u8) {
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
-    {
-        // SAFETY: NEON is baseline on this target.
-        let (bits, max_sym) = unsafe { neon::scan_pow2(ids) };
-        (bits, max_sym, max_sym.saturating_sub(1))
+use crate::format::TableKind;
+
+type ScanFn = fn(&[u8], &[u8; 256], usize) -> ([u64; 4], u8, u8);
+
+/// Resolved SIMD scanner for a column's bin table.
+#[derive(Clone, Copy)]
+pub(crate) struct BlockScanner {
+    scan_fn: ScanFn,
+}
+
+impl BlockScanner {
+    /// Selects the fastest available SIMD scanner for `table` and `bins` (`1..=256`).
+    #[inline]
+    pub(crate) fn new(table: TableKind, bins: usize) -> Self {
+        let scan_fn: ScanFn = match table {
+            TableKind::Pow2 => {
+                #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+                {
+                    neon::scan_pow2_wrap
+                }
+                #[cfg(all(target_arch = "x86_64", not(miri)))]
+                {
+                    if super::has_avx512_bw() {
+                        avx512::scan_pow2_wrap
+                    } else if super::has_avx2() {
+                        avx2::scan_pow2_wrap
+                    } else {
+                        scan_pow2_scalar
+                    }
+                }
+                #[cfg(not(any(
+                    all(target_arch = "aarch64", target_feature = "neon", not(miri)),
+                    all(target_arch = "x86_64", not(miri))
+                )))]
+                {
+                    scan_pow2_scalar
+                }
+            }
+            TableKind::Explicit => {
+                let _ = bins;
+                #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+                {
+                    neon::scan_table_wrap
+                }
+                #[cfg(all(target_arch = "x86_64", not(miri)))]
+                {
+                    if super::has_avx512_vbmi() {
+                        avx512::scan_table_vbmi_wrap
+                    } else if super::has_avx512_bw() && bins <= 64 {
+                        avx512::scan_table_bw_wrap
+                    } else if super::has_avx2() {
+                        avx2::scan_table_wrap
+                    } else {
+                        scan_table_scalar
+                    }
+                }
+                #[cfg(not(any(
+                    all(target_arch = "aarch64", target_feature = "neon", not(miri)),
+                    all(target_arch = "x86_64", not(miri))
+                )))]
+                {
+                    scan_table_scalar
+                }
+            }
+        };
+        Self { scan_fn }
     }
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
-    {
-        if has_avx512_vbmi() {
-            // SAFETY: AVX-512 F, BW, and VBMI were checked.
-            let (bits, max_sym) = unsafe { avx512_vbmi::scan_pow2(ids) };
-            return (bits, max_sym, max_sym.saturating_sub(1));
-        }
-        if super::has_avx2() {
-            // SAFETY: AVX2 was checked.
-            let (bits, max_sym) = unsafe { avx2::scan_pow2(ids) };
-            return (bits, max_sym, max_sym.saturating_sub(1));
-        }
-        let (bits, max_sym, max_w) = scan_scalar(ids, |id| id.saturating_sub(1));
-        (bits, max_sym, max_w)
-    }
-    #[cfg(not(any(
-        all(target_arch = "aarch64", target_feature = "neon", not(miri)),
-        all(target_arch = "x86_64", not(miri))
-    )))]
-    {
-        scan_scalar(ids, |id| id.saturating_sub(1))
+
+    /// Scans one block, returning `(lane_bits, max_symbol, max_ebits)`.
+    #[inline]
+    pub(crate) fn scan(self, ids: &[u8], eb: &[u8; 256], bins: usize) -> ([u64; 4], u8, u8) {
+        (self.scan_fn)(ids, eb, bins)
     }
 }
 
-/// Scans an explicit-table block, returning `(lane_bits, max_symbol, max_ebits)`.
-///
-/// `eb` is a 256-entry zero-padded table of per-bin bit widths and `bins` is `1..=256`.
-/// Callers must verify `max_symbol < bins` before trusting `lane_bits` or `max_ebits`.
-#[inline]
-pub(crate) fn scan_block_table(ids: &[u8], eb: &[u8; 256], bins: usize) -> ([u64; 4], u8, u8) {
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
-    {
-        // SAFETY: NEON is baseline on this target and `eb` has 256 entries.
-        unsafe { neon::scan_table(ids, eb, bins) }
-    }
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
-    {
-        if has_avx512_vbmi() {
-            // SAFETY: AVX-512 F, BW, and VBMI were checked and `eb` has 256 entries.
-            return unsafe { avx512_vbmi::scan_table(ids, eb, bins) };
-        }
-        if bins <= 64 && super::has_avx2() {
-            // SAFETY: AVX2 was checked and `eb` has 256 entries.
-            return unsafe { avx2::scan_table(ids, eb, bins) };
-        }
-        scan_scalar(ids, |id| eb[usize::from(id)])
-    }
-    #[cfg(not(any(
-        all(target_arch = "aarch64", target_feature = "neon", not(miri)),
-        all(target_arch = "x86_64", not(miri))
-    )))]
-    {
-        let _ = bins;
-        scan_scalar(ids, |id| eb[usize::from(id)])
-    }
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
+fn scan_pow2_scalar(ids: &[u8], _eb: &[u8; 256], _bins: usize) -> ([u64; 4], u8, u8) {
+    scan_scalar(ids, |id| id.saturating_sub(1))
 }
 
-#[cfg(all(target_arch = "x86_64", not(miri)))]
-#[inline]
-fn has_avx512_vbmi() -> bool {
-    #[cfg(feature = "std")]
-    {
-        std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-            && std::arch::is_x86_feature_detected!("avx512vbmi")
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        cfg!(all(
-            target_feature = "avx512f",
-            target_feature = "avx512bw",
-            target_feature = "avx512vbmi"
-        ))
-    }
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
+fn scan_table_scalar(ids: &[u8], eb: &[u8; 256], _bins: usize) -> ([u64; 4], u8, u8) {
+    scan_scalar(ids, |id| eb[usize::from(id)])
 }
 
 #[inline]
@@ -140,6 +141,17 @@ mod neon {
     // Each `u16` lane holds up to 65,535; summing 2 arbitrary bytes adds at most 510 per step, so
     // flush into `u64` every 128 chunks (8,192 rows) to guarantee no overflow even on invalid IDs.
     const FLUSH_CHUNKS: usize = 128;
+
+    pub(super) fn scan_pow2_wrap(ids: &[u8], _eb: &[u8; 256], _bins: usize) -> ([u64; 4], u8, u8) {
+        // SAFETY: NEON is baseline on this target.
+        let (bits, max_sym) = unsafe { scan_pow2(ids) };
+        (bits, max_sym, max_sym.saturating_sub(1))
+    }
+
+    pub(super) fn scan_table_wrap(ids: &[u8], eb: &[u8; 256], bins: usize) -> ([u64; 4], u8, u8) {
+        // SAFETY: NEON is baseline on this target and `eb` has 256 bytes.
+        unsafe { scan_table(ids, eb, bins) }
+    }
 
     #[inline]
     #[target_feature(enable = "neon")]
@@ -201,7 +213,7 @@ mod neon {
     }
 
     #[target_feature(enable = "neon")]
-    pub(super) unsafe fn scan_pow2(ids: &[u8]) -> ([u64; 4], u8) {
+    unsafe fn scan_pow2(ids: &[u8]) -> ([u64; 4], u8) {
         let ones = vdupq_n_u8(1);
         // SAFETY: NEON is enabled.
         let (bits, max_sym, _) = unsafe {
@@ -211,7 +223,7 @@ mod neon {
     }
 
     #[target_feature(enable = "neon")]
-    pub(super) unsafe fn scan_table(ids: &[u8], eb: &[u8; 256], bins: usize) -> ([u64; 4], u8, u8) {
+    unsafe fn scan_table(ids: &[u8], eb: &[u8; 256], bins: usize) -> ([u64; 4], u8, u8) {
         let p = eb.as_ptr();
         // SAFETY: `eb` has 256 readable bytes.
         unsafe {
@@ -260,11 +272,15 @@ mod neon {
 }
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
-mod avx512_vbmi {
+mod avx512 {
     use core::arch::x86_64::__m512i;
+    use core::arch::x86_64::_mm_loadu_si128;
     use core::arch::x86_64::_mm_setr_epi8;
+    use core::arch::x86_64::_mm256_max_epu8;
     use core::arch::x86_64::_mm512_add_epi32;
     use core::arch::x86_64::_mm512_broadcast_i32x4;
+    use core::arch::x86_64::_mm512_castsi512_si256;
+    use core::arch::x86_64::_mm512_extracti64x4_epi64;
     use core::arch::x86_64::_mm512_loadu_si512;
     use core::arch::x86_64::_mm512_madd_epi16;
     use core::arch::x86_64::_mm512_maddubs_epi16;
@@ -277,15 +293,50 @@ mod avx512_vbmi {
     use core::arch::x86_64::_mm512_set1_epi16;
     use core::arch::x86_64::_mm512_setzero_si512;
     use core::arch::x86_64::_mm512_shuffle_epi8;
+    use core::arch::x86_64::_mm512_slli_epi16;
     use core::arch::x86_64::_mm512_storeu_si512;
     use core::arch::x86_64::_mm512_subs_epu8;
 
+    use super::avx2::hmax_u8_avx2;
     use super::scan_scalar;
 
     const FLUSH_CHUNKS: usize = 65_536;
 
+    pub(super) fn scan_pow2_wrap(ids: &[u8], _eb: &[u8; 256], _bins: usize) -> ([u64; 4], u8, u8) {
+        // SAFETY: Caller verified AVX-512 F + BW in `BlockScanner::new`.
+        let (bits, max_sym) = unsafe { scan_pow2(ids) };
+        (bits, max_sym, max_sym.saturating_sub(1))
+    }
+
+    pub(super) fn scan_table_vbmi_wrap(
+        ids: &[u8],
+        eb: &[u8; 256],
+        bins: usize,
+    ) -> ([u64; 4], u8, u8) {
+        // SAFETY: Caller verified AVX-512 F + BW + VBMI in `BlockScanner::new`.
+        unsafe { scan_table_vbmi(ids, eb, bins) }
+    }
+
+    pub(super) fn scan_table_bw_wrap(
+        ids: &[u8],
+        eb: &[u8; 256],
+        bins: usize,
+    ) -> ([u64; 4], u8, u8) {
+        // SAFETY: Caller verified AVX-512 F + BW and `bins <= 64` in `BlockScanner::new`.
+        unsafe { scan_table_bw(ids, eb, bins) }
+    }
+
     #[inline]
-    #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+    #[target_feature(enable = "avx512f,avx512bw")]
+    unsafe fn hmax_u8_avx512(v: __m512i) -> u8 {
+        let lo = _mm512_castsi512_si256(v);
+        let hi = _mm512_extracti64x4_epi64::<1>(v);
+        // SAFETY: AVX-512F implies AVX2.
+        unsafe { hmax_u8_avx2(_mm256_max_epu8(lo, hi)) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512bw")]
     unsafe fn sum_lanes_64<const TRACK_WIDTH: bool>(
         ids: &[u8],
         mut map_chunk: impl FnMut(__m512i) -> __m512i,
@@ -293,7 +344,7 @@ mod avx512_vbmi {
     ) -> ([u64; 4], u8, u8) {
         let (chunks, rest) = ids.as_chunks::<64>();
         let mut totals = [0u64; 4];
-        // SAFETY: AVX-512 F, BW, and VBMI are enabled; each chunk has 64 bytes.
+        // SAFETY: AVX-512 F and BW are enabled; each chunk has 64 bytes.
         let (mut max_sym, mut max_w) = unsafe {
             let lane_shuf = _mm512_broadcast_i32x4(_mm_setr_epi8(
                 0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
@@ -325,12 +376,9 @@ mod avx512_vbmi {
                         + u64::from(out[lane + 12]);
                 }
             }
-            let mut max_buf = [0u8; 64];
-            _mm512_storeu_si512(max_buf.as_mut_ptr().cast(), sym_hi_v);
-            let ms = max_buf.into_iter().fold(0u8, u8::max);
+            let ms = hmax_u8_avx512(sym_hi_v);
             let mw = if TRACK_WIDTH {
-                _mm512_storeu_si512(max_buf.as_mut_ptr().cast(), width_hi_v);
-                max_buf.into_iter().fold(0u8, u8::max)
+                hmax_u8_avx512(width_hi_v)
             } else {
                 0
             };
@@ -349,10 +397,10 @@ mod avx512_vbmi {
         (totals, max_sym, max_w)
     }
 
-    #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
-    pub(super) unsafe fn scan_pow2(ids: &[u8]) -> ([u64; 4], u8) {
+    #[target_feature(enable = "avx512f,avx512bw")]
+    unsafe fn scan_pow2(ids: &[u8]) -> ([u64; 4], u8) {
         let ones = _mm512_set1_epi8(1);
-        // SAFETY: AVX-512 F, BW, and VBMI are enabled.
+        // SAFETY: AVX-512 F and BW are enabled.
         let (bits, max_sym, _) = unsafe {
             sum_lanes_64::<false>(
                 ids,
@@ -363,8 +411,62 @@ mod avx512_vbmi {
         (bits, max_sym)
     }
 
+    #[target_feature(enable = "avx512f,avx512bw")]
+    unsafe fn scan_table_bw(ids: &[u8], eb: &[u8; 256], bins: usize) -> ([u64; 4], u8, u8) {
+        let p = eb.as_ptr();
+        // SAFETY: AVX-512 F and BW are enabled and `eb` has 256 bytes.
+        unsafe {
+            let t0 = _mm512_broadcast_i32x4(_mm_loadu_si128(p.cast()));
+            if bins <= 16 {
+                sum_lanes_64::<true>(
+                    ids,
+                    |v| _mm512_shuffle_epi8(t0, v),
+                    |id| eb[usize::from(id)],
+                )
+            } else if bins <= 32 {
+                let t1 = _mm512_broadcast_i32x4(_mm_loadu_si128(p.add(16).cast()));
+                sum_lanes_64::<true>(
+                    ids,
+                    |v| {
+                        let lo = _mm512_shuffle_epi8(t0, v);
+                        let hi = _mm512_shuffle_epi8(t1, v);
+                        _mm512_mask_blend_epi8(
+                            _mm512_movepi8_mask(_mm512_slli_epi16::<3>(v)),
+                            lo,
+                            hi,
+                        )
+                    },
+                    |id| eb[usize::from(id)],
+                )
+            } else {
+                let t1 = _mm512_broadcast_i32x4(_mm_loadu_si128(p.add(16).cast()));
+                let t2 = _mm512_broadcast_i32x4(_mm_loadu_si128(p.add(32).cast()));
+                let t3 = _mm512_broadcast_i32x4(_mm_loadu_si128(p.add(48).cast()));
+                sum_lanes_64::<true>(
+                    ids,
+                    |v| {
+                        let m4 = _mm512_movepi8_mask(_mm512_slli_epi16::<3>(v));
+                        let m5 = _mm512_movepi8_mask(_mm512_slli_epi16::<2>(v));
+                        let v01 = _mm512_mask_blend_epi8(
+                            m4,
+                            _mm512_shuffle_epi8(t0, v),
+                            _mm512_shuffle_epi8(t1, v),
+                        );
+                        let v23 = _mm512_mask_blend_epi8(
+                            m4,
+                            _mm512_shuffle_epi8(t2, v),
+                            _mm512_shuffle_epi8(t3, v),
+                        );
+                        _mm512_mask_blend_epi8(m5, v01, v23)
+                    },
+                    |id| eb[usize::from(id)],
+                )
+            }
+        }
+    }
+
     #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
-    pub(super) unsafe fn scan_table(ids: &[u8], eb: &[u8; 256], bins: usize) -> ([u64; 4], u8, u8) {
+    unsafe fn scan_table_vbmi(ids: &[u8], eb: &[u8; 256], bins: usize) -> ([u64; 4], u8, u8) {
         let p = eb.as_ptr();
         // SAFETY: AVX-512 F, BW, and VBMI are enabled and `eb` has 256 bytes.
         unsafe {
@@ -403,10 +505,16 @@ mod avx512_vbmi {
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 mod avx2 {
     use core::arch::x86_64::__m256i;
+    use core::arch::x86_64::_mm_cvtsi128_si32;
     use core::arch::x86_64::_mm_loadu_si128;
+    use core::arch::x86_64::_mm_max_epu8;
+    use core::arch::x86_64::_mm_srli_si128;
     use core::arch::x86_64::_mm256_add_epi32;
+    use core::arch::x86_64::_mm256_and_si256;
     use core::arch::x86_64::_mm256_blendv_epi8;
     use core::arch::x86_64::_mm256_broadcastsi128_si256;
+    use core::arch::x86_64::_mm256_castsi256_si128;
+    use core::arch::x86_64::_mm256_extracti128_si256;
     use core::arch::x86_64::_mm256_loadu_si256;
     use core::arch::x86_64::_mm256_madd_epi16;
     use core::arch::x86_64::_mm256_maddubs_epi16;
@@ -423,6 +531,46 @@ mod avx2 {
     use super::scan_scalar;
 
     const FLUSH_CHUNKS: usize = 65_536;
+
+    pub(super) fn scan_pow2_wrap(ids: &[u8], _eb: &[u8; 256], _bins: usize) -> ([u64; 4], u8, u8) {
+        // SAFETY: Caller verified AVX2 in `BlockScanner::new`.
+        let (bits, max_sym) = unsafe { scan_pow2(ids) };
+        (bits, max_sym, max_sym.saturating_sub(1))
+    }
+
+    pub(super) fn scan_table_wrap(ids: &[u8], eb: &[u8; 256], bins: usize) -> ([u64; 4], u8, u8) {
+        // SAFETY: Caller verified AVX2 in `BlockScanner::new` and `eb` has 256 bytes.
+        unsafe { scan_table(ids, eb, bins) }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn hmax_u8_avx2(v: __m256i) -> u8 {
+        let lo = _mm256_castsi256_si128(v);
+        let hi = _mm256_extracti128_si256::<1>(v);
+        let m = _mm_max_epu8(lo, hi);
+        let m = _mm_max_epu8(m, _mm_srli_si128::<8>(m));
+        let m = _mm_max_epu8(m, _mm_srli_si128::<4>(m));
+        let m = _mm_max_epu8(m, _mm_srli_si128::<2>(m));
+        let m = _mm_max_epu8(m, _mm_srli_si128::<1>(m));
+        _mm_cvtsi128_si32(m) as u8
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn lookup_64(t: &[__m256i; 4], v: __m256i, bit4: __m256i, bit5: __m256i) -> __m256i {
+        let v01 = _mm256_blendv_epi8(
+            _mm256_shuffle_epi8(t[0], v),
+            _mm256_shuffle_epi8(t[1], v),
+            bit4,
+        );
+        let v23 = _mm256_blendv_epi8(
+            _mm256_shuffle_epi8(t[2], v),
+            _mm256_shuffle_epi8(t[3], v),
+            bit4,
+        );
+        _mm256_blendv_epi8(v01, v23, bit5)
+    }
 
     #[inline]
     #[target_feature(enable = "avx2")]
@@ -463,12 +611,9 @@ mod avx2 {
                     totals[lane] += u64::from(out[lane]) + u64::from(out[lane + 4]);
                 }
             }
-            let mut max_buf = [0u8; 32];
-            _mm256_storeu_si256(max_buf.as_mut_ptr().cast(), sym_hi_v);
-            let ms = max_buf.into_iter().fold(0u8, u8::max);
+            let ms = hmax_u8_avx2(sym_hi_v);
             let mw = if TRACK_WIDTH {
-                _mm256_storeu_si256(max_buf.as_mut_ptr().cast(), width_hi_v);
-                max_buf.into_iter().fold(0u8, u8::max)
+                hmax_u8_avx2(width_hi_v)
             } else {
                 0
             };
@@ -488,7 +633,7 @@ mod avx2 {
     }
 
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn scan_pow2(ids: &[u8]) -> ([u64; 4], u8) {
+    unsafe fn scan_pow2(ids: &[u8]) -> ([u64; 4], u8) {
         let ones = _mm256_set1_epi8(1);
         // SAFETY: AVX2 is enabled.
         let (bits, max_sym, _) = unsafe {
@@ -502,10 +647,15 @@ mod avx2 {
     }
 
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn scan_table(ids: &[u8], eb: &[u8; 256], bins: usize) -> ([u64; 4], u8, u8) {
+    unsafe fn scan_table(ids: &[u8], eb: &[u8; 256], bins: usize) -> ([u64; 4], u8, u8) {
         let p = eb.as_ptr();
         // SAFETY: AVX2 is enabled and `eb` has 256 bytes.
         unsafe {
+            let load4 = |off: usize| -> [__m256i; 4] {
+                core::array::from_fn(|k| {
+                    _mm256_broadcastsi128_si256(_mm_loadu_si128(p.add(off + 16 * k).cast()))
+                })
+            };
             let t0 = _mm256_broadcastsi128_si256(_mm_loadu_si128(p.cast()));
             if bins <= 16 {
                 sum_lanes_32::<true>(
@@ -524,26 +674,52 @@ mod avx2 {
                     },
                     |id| eb[usize::from(id)],
                 )
-            } else {
-                let t1 = _mm256_broadcastsi128_si256(_mm_loadu_si128(p.add(16).cast()));
-                let t2 = _mm256_broadcastsi128_si256(_mm_loadu_si128(p.add(32).cast()));
-                let t3 = _mm256_broadcastsi128_si256(_mm_loadu_si128(p.add(48).cast()));
+            } else if bins <= 64 {
+                let q0 = load4(0);
+                sum_lanes_32::<true>(
+                    ids,
+                    |v| lookup_64(&q0, v, _mm256_slli_epi16::<3>(v), _mm256_slli_epi16::<2>(v)),
+                    |id| eb[usize::from(id)],
+                )
+            } else if bins <= 128 {
+                let q0 = load4(0);
+                let q1 = load4(64);
                 sum_lanes_32::<true>(
                     ids,
                     |v| {
-                        let bit4 = _mm256_slli_epi16::<3>(v);
-                        let bit5 = _mm256_slli_epi16::<2>(v);
-                        let v01 = _mm256_blendv_epi8(
-                            _mm256_shuffle_epi8(t0, v),
-                            _mm256_shuffle_epi8(t1, v),
-                            bit4,
+                        let b4 = _mm256_slli_epi16::<3>(v);
+                        let b5 = _mm256_slli_epi16::<2>(v);
+                        let b6 = _mm256_slli_epi16::<1>(v);
+                        _mm256_blendv_epi8(lookup_64(&q0, v, b4, b5), lookup_64(&q1, v, b4, b5), b6)
+                    },
+                    |id| eb[usize::from(id)],
+                )
+            } else {
+                let q0 = load4(0);
+                let q1 = load4(64);
+                let q2 = load4(128);
+                let q3 = load4(192);
+                let mask7f = _mm256_set1_epi8(0x7f);
+                sum_lanes_32::<true>(
+                    ids,
+                    |v| {
+                        // Clear bit 7 so `vpshufb` does not zero lanes for IDs `>= 128`, then
+                        // use bit 7 of original `v` to pick between low and high 128-entry halves.
+                        let idx = _mm256_and_si256(v, mask7f);
+                        let b4 = _mm256_slli_epi16::<3>(idx);
+                        let b5 = _mm256_slli_epi16::<2>(idx);
+                        let b6 = _mm256_slli_epi16::<1>(idx);
+                        let lo128 = _mm256_blendv_epi8(
+                            lookup_64(&q0, idx, b4, b5),
+                            lookup_64(&q1, idx, b4, b5),
+                            b6,
                         );
-                        let v23 = _mm256_blendv_epi8(
-                            _mm256_shuffle_epi8(t2, v),
-                            _mm256_shuffle_epi8(t3, v),
-                            bit4,
+                        let hi128 = _mm256_blendv_epi8(
+                            lookup_64(&q2, idx, b4, b5),
+                            lookup_64(&q3, idx, b4, b5),
+                            b6,
                         );
-                        _mm256_blendv_epi8(v01, v23, bit5)
+                        _mm256_blendv_epi8(lo128, hi128, v)
                     },
                     |id| eb[usize::from(id)],
                 )

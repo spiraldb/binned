@@ -1012,20 +1012,6 @@ pub(crate) unsafe fn unpack_block_4way_u64_neon(
     max_ebits: u8,
     dst: &mut [u64],
 ) {
-    #[cfg(target_endian = "little")]
-    // SAFETY: The caller supplies one slot per symbol and valid padded lanes.
-    if unsafe {
-        super::neon_narrow::try_unpack_u64_neon::<false>(
-            syms,
-            lane_byte_offs,
-            raw_bits,
-            luts,
-            max_ebits,
-            dst,
-        )
-    } {
-        return;
-    }
     // SAFETY: The caller supplies one slot per symbol and valid padded lanes.
     unsafe {
         unpack_integer(
@@ -1055,25 +1041,6 @@ pub(crate) unsafe fn unpack_block_4way_i64_neon(
     max_ebits: u8,
     dst: &mut [i64],
 ) {
-    #[cfg(target_endian = "little")]
-    {
-        // SAFETY: `i64` and `u64` have identical layouts.
-        let words =
-            unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u64>(), dst.len()) };
-        // SAFETY: The caller supplies one slot per symbol and valid padded lanes.
-        if unsafe {
-            super::neon_narrow::try_unpack_u64_neon::<true>(
-                syms,
-                lane_byte_offs,
-                raw_bits,
-                luts,
-                max_ebits,
-                words,
-            )
-        } {
-            return;
-        }
-    }
     let mut lo_xored = [0u64; 256];
     // SAFETY: `luts.lo` and `lo_xored` both have 256 `u64` elements.
     unsafe {
@@ -1183,21 +1150,6 @@ pub(crate) unsafe fn unpack_block_4way_f64_neon(
     tz: u8,
     dst: &mut [f64],
 ) {
-    #[cfg(target_endian = "little")]
-    // SAFETY: The caller supplies one slot per symbol and valid padded lanes.
-    if unsafe {
-        super::neon_narrow::try_unpack_f64_narrow_neon(
-            syms,
-            lane_byte_offs,
-            raw_bits,
-            luts,
-            max_ebits,
-            tz,
-            dst,
-        )
-    } {
-        return;
-    }
     let dst_ptr = dst.as_mut_ptr().cast::<u64>();
     // SAFETY: Caller upholds `unpack_block_4way_f64` preconditions; `f64` and `u64` have identical layout.
     unsafe {

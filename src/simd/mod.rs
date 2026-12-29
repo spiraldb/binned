@@ -3,13 +3,13 @@
 
 //! ISA-specific SIMD kernels for 4-way interleaved packing and unpacking.
 //!
-//! On x86-64, AVX-512 with VBMI2 unpacks `u64` and `i64` remainders of up to
-//! 57 bits, and 32- and 16-bit outputs whose remainders fit them. AVX2 with
-//! BMI2 does so for `u64` and `i64` with Pow2 tables, and for `u16` and `i16`
-//! with any table. BMI2 extracts the rest and wide unshifted float remainders.
-//! AVX2 and AVX-512 also vectorize the float conversion when each remainder
-//! fits in a single unaligned word. Zero-width dictionaries of at most eight
-//! (AVX2) or sixteen (AVX-512F) entries use permutations.
+//! On x86-64, AVX-512 with VBMI2 unpacks `u64`, `i64`, and `f64` remainders of up to 57 bits,
+//! `u32`, `i32`, and `f32` remainders of up to 32 bits, and 16-bit outputs of up to 16 bits.
+//! AVX2 with BMI2 unpacks `u64`/`i64` Pow2 tables, `u32`/`i32`/`f32` up to 25 bits, and
+//! `u16`/`i16` up to 16 bits for any table. BMI2 extracts the rest and wide unshifted float
+//! remainders. AVX-512F and AVX2 (with or without BMI2) also vectorize float unordering when
+//! each remainder fits in a single unaligned word. Zero-width dictionaries use AVX-512 and AVX2
+//! register permutations for 64-, 32-, and 16-bit outputs.
 
 use crate::pack::DecodeLuts;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -47,8 +47,7 @@ mod neon_narrow;
 mod pow2;
 mod validate;
 
-pub(crate) use validate::scan_block_pow2;
-pub(crate) use validate::scan_block_table;
+pub(crate) use validate::BlockScanner;
 
 /// Whether the CPU has every listed feature: detected at run time with `std`, and otherwise
 /// known only from the compile-time target features.
@@ -74,6 +73,18 @@ fn has_avx512f() -> bool {
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[inline]
+fn has_avx512_bw() -> bool {
+    cpu_has!("avx512f", "avx512bw")
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline]
+fn has_avx512_vbmi() -> bool {
+    cpu_has!("avx512f", "avx512bw", "avx512vbmi")
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline]
 fn has_avx2() -> bool {
     cpu_has!("avx2")
 }
@@ -89,6 +100,55 @@ fn has_bmi2() -> bool {
 #[inline]
 fn has_avx512_vbmi2() -> bool {
     cpu_has!("avx512f", "avx512bw", "avx512vbmi", "avx512vbmi2", "bmi2")
+}
+
+/// Returns `true` if every bin ID actually present in `syms` has remainder width `<= limit`.
+///
+/// Learned float and multimodal tables often contain empty gap bins wider than any row in a
+/// block; scanning for the few wide IDs lets the narrower SIMD kernels still take the block.
+#[cfg(all(
+    not(miri),
+    any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    )
+))]
+#[inline]
+pub(crate) fn block_fits_width(syms: &[u8], eb: &[u8; 256], limit: u8) -> bool {
+    let mut wide = [0u8; 4];
+    let mut count = 0usize;
+    for (id, &w) in eb.iter().enumerate() {
+        if w > limit {
+            if count < wide.len() {
+                wide[count] = id as u8;
+            }
+            count += 1;
+        }
+    }
+    match count {
+        0 => true,
+        1 => {
+            let a = wide[0];
+            !syms.contains(&a)
+        }
+        2 => {
+            let (a, b) = (wide[0], wide[1]);
+            !syms.iter().any(|&s| s == a || s == b)
+        }
+        3 => {
+            let (a, b, c) = (wide[0], wide[1], wide[2]);
+            !syms.iter().any(|&s| s == a || s == b || s == c)
+        }
+        4 => {
+            let (a, b, c, d) = (wide[0], wide[1], wide[2], wide[3]);
+            !syms.iter().any(|&s| s == a || s == b || s == c || s == d)
+        }
+        _ => syms.iter().all(|&s| eb[usize::from(s)] <= limit),
+    }
 }
 
 /// Expand a zero-width dictionary block through a register permutation.
@@ -107,6 +167,54 @@ pub(crate) unsafe fn try_expand_dictionary(
     {
         // SAFETY: The caller supplies one slot per ID.
         unsafe { dictionary::try_expand(syms, luts, dst, convert) }
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+    {
+        let _ = (syms, luts, dst, convert);
+        false
+    }
+}
+
+/// Expand a zero-width dictionary block into 32-bit slots (`u32`, `i32`, or `f32` bits).
+///
+/// # Safety
+///
+/// `dst` must have one writable 32-bit slot per ID.
+#[inline]
+pub(crate) unsafe fn try_expand_dictionary_u32(
+    syms: &[u8],
+    luts: &DecodeLuts,
+    dst: *mut u32,
+    convert: impl Fn(u64) -> u32,
+) -> bool {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        // SAFETY: The caller supplies one slot per ID.
+        unsafe { dictionary::try_expand_u32(syms, luts, dst, convert) }
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+    {
+        let _ = (syms, luts, dst, convert);
+        false
+    }
+}
+
+/// Expand a zero-width dictionary block into 16-bit slots (`u16` or `i16` bits).
+///
+/// # Safety
+///
+/// `dst` must have one writable 16-bit slot per ID.
+#[inline]
+pub(crate) unsafe fn try_expand_dictionary_u16(
+    syms: &[u8],
+    luts: &DecodeLuts,
+    dst: *mut u16,
+    convert: impl Fn(u64) -> u16,
+) -> bool {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    {
+        // SAFETY: The caller supplies one slot per ID.
+        unsafe { dictionary::try_expand_u16(syms, luts, dst, convert) }
     }
     #[cfg(not(all(target_arch = "x86_64", not(miri))))]
     {
@@ -190,17 +298,18 @@ struct PackedBlock<'a> {
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 impl PackedBlock<'_> {
-    /// Whether a vector kernel for widths of at most `max_bits` should take the block: it has a
-    /// chunk to pay off, and every lane's first window fits. Blocks whose lanes are empty or
-    /// nearly so sit at the end of `raw_bits`, and the scalar reader is faster for them.
+    /// Whether a vector kernel for widths of at most `max_bits` should take the block, scanning
+    /// `syms` when the column-level `max_ebits` exceeds `max_bits` (for example, due to unused
+    /// gap bins in a learned table).
     #[inline]
-    fn suits_vector(&self, max_bits: u8) -> bool {
-        (1..=max_bits).contains(&self.max_ebits)
+    fn suits_vector_or_scan(&self, max_bits: u8, luts: &DecodeLuts) -> bool {
+        self.max_ebits >= 1
             && self.syms.len() >= avx512_vbmi::CHUNK
             && self
                 .lane_byte_offs
                 .iter()
                 .all(|&o| o + avx512_vbmi::WINDOW <= self.raw_bits.len())
+            && (self.max_ebits <= max_bits || block_fits_width(self.syms, &luts.eb, max_bits))
     }
 }
 
@@ -576,12 +685,77 @@ pub(crate) unsafe fn try_unpack_4way_f64(
     dst: &mut [f64],
 ) -> bool {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
-    if max_ebits > MAX_SINGLE_WORD_BITS && tz == 0 && has_bmi2() {
-        // SAFETY: BMI2 was checked and the caller upholds the block bounds.
-        unsafe {
-            bmi2::unpack_wide_f64(syms, lane_byte_offs, raw_bits, luts, dst);
+    if max_ebits > 0 {
+        let fits_single = max_ebits <= MAX_SINGLE_WORD_BITS
+            || block_fits_width(syms, &luts.eb, MAX_SINGLE_WORD_BITS);
+        if fits_single {
+            let block = PackedBlock {
+                syms,
+                lane_byte_offs,
+                raw_bits,
+                max_ebits: max_ebits.min(MAX_SINGLE_WORD_BITS),
+            };
+            // SAFETY: Every row in `syms` has width <= 57 and the caller upholds the bounds.
+            if unsafe { avx512_vbmi::Avx512Vbmi2::try_unpack_f64(block, luts, tz, dst) }.is_some() {
+                return true;
+            }
+            if has_avx512f() {
+                // SAFETY: Runtime/compile-time AVX-512F (+ BMI2) check passed; widths fit <= 57.
+                unsafe {
+                    if has_bmi2() {
+                        avx512::unpack_block_4way_f64_avx512_bmi2(
+                            syms,
+                            lane_byte_offs,
+                            raw_bits,
+                            luts,
+                            tz,
+                            dst,
+                        );
+                    } else {
+                        avx512::unpack_block_4way_f64_avx512(
+                            syms,
+                            lane_byte_offs,
+                            raw_bits,
+                            luts,
+                            tz,
+                            dst,
+                        );
+                    }
+                }
+                return true;
+            }
+            if has_avx2() {
+                // SAFETY: Runtime/compile-time AVX2 (+ BMI2) check passed; widths fit <= 57.
+                unsafe {
+                    if has_bmi2() {
+                        avx2::unpack_block_4way_f64_avx2_bmi2(
+                            syms,
+                            lane_byte_offs,
+                            raw_bits,
+                            luts,
+                            tz,
+                            dst,
+                        );
+                    } else {
+                        avx2::unpack_block_4way_f64_avx2(
+                            syms,
+                            lane_byte_offs,
+                            raw_bits,
+                            luts,
+                            tz,
+                            dst,
+                        );
+                    }
+                }
+                return true;
+            }
+        } else if tz == 0 && has_bmi2() {
+            // SAFETY: BMI2 was checked and the caller upholds the block bounds.
+            unsafe {
+                bmi2::unpack_wide_f64(syms, lane_byte_offs, raw_bits, luts, dst);
+            }
+            return true;
         }
-        return true;
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
     {
@@ -603,42 +777,6 @@ pub(crate) unsafe fn try_unpack_4way_f64(
             );
         }
         true
-    }
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
-    {
-        if (1..=MAX_SINGLE_WORD_BITS).contains(&max_ebits) {
-            let block = PackedBlock {
-                syms,
-                lane_byte_offs,
-                raw_bits,
-                max_ebits,
-            };
-            // SAFETY: The caller upholds the block bounds and `tz <= 52`.
-            if unsafe { avx512_vbmi::Avx512Vbmi2::try_unpack_f64(block, luts, tz, dst) }.is_some() {
-                return true;
-            }
-            if has_avx512f() {
-                // SAFETY: Runtime/compile-time AVX-512F check passed; caller upholds unpack preconditions.
-                unsafe {
-                    avx512::unpack_block_4way_f64_avx512(
-                        syms,
-                        lane_byte_offs,
-                        raw_bits,
-                        luts,
-                        tz,
-                        dst,
-                    );
-                }
-                return true;
-            }
-            if has_avx2() {
-                // SAFETY: Runtime/compile-time AVX2 check passed; caller upholds unpack preconditions.
-                unsafe {
-                    avx2::unpack_block_4way_f64_avx2(syms, lane_byte_offs, raw_bits, luts, tz, dst);
-                }
-                return true;
-            }
-        }
     }
     #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
     {
@@ -684,21 +822,66 @@ pub(crate) unsafe fn try_unpack_4way_f32(
     }
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
-        if (1..=32).contains(&max_ebits) {
+        if max_ebits > 0 && (max_ebits <= 32 || block_fits_width(syms, &luts.eb, 32)) {
             let block = PackedBlock {
                 syms,
                 lane_byte_offs,
                 raw_bits,
-                max_ebits,
+                max_ebits: max_ebits.min(32),
             };
-            // SAFETY: The caller upholds the block bounds and `tz <= 23`.
-            if unsafe { avx512_vbmi::Avx512Vbmi2::try_unpack_f32(block, luts, tz, dst) }.is_some() {
+            // SAFETY: Every row in `syms` has width <= 32 and `tz <= 23`.
+            if unsafe { avx512_vbmi::Avx512Vbmi2::try_unpack_f32(block, luts, tz, dst) }.is_some()
+                || unsafe { avx2_unpack::Avx2Bmi2::try_unpack_f32(block, luts, tz, dst) }.is_some()
+            {
+                return true;
+            }
+            if has_avx512f() {
+                // SAFETY: Runtime/compile-time AVX-512F (+ BMI2) check passed; widths fit <= 32.
+                unsafe {
+                    if has_bmi2() {
+                        avx512::unpack_block_4way_f32_avx512_bmi2(
+                            syms,
+                            lane_byte_offs,
+                            raw_bits,
+                            luts,
+                            tz,
+                            dst,
+                        );
+                    } else {
+                        avx512::unpack_block_4way_f32_avx512(
+                            syms,
+                            lane_byte_offs,
+                            raw_bits,
+                            luts,
+                            tz,
+                            dst,
+                        );
+                    }
+                }
                 return true;
             }
             if has_avx2() {
-                // SAFETY: Runtime/compile-time AVX2 check passed; caller upholds unpack preconditions.
+                // SAFETY: Runtime/compile-time AVX2 (+ BMI2) check passed; widths fit <= 32.
                 unsafe {
-                    avx2::unpack_block_4way_f32_avx2(syms, lane_byte_offs, raw_bits, luts, tz, dst);
+                    if has_bmi2() {
+                        avx2::unpack_block_4way_f32_avx2_bmi2(
+                            syms,
+                            lane_byte_offs,
+                            raw_bits,
+                            luts,
+                            tz,
+                            dst,
+                        );
+                    } else {
+                        avx2::unpack_block_4way_f32_avx2(
+                            syms,
+                            lane_byte_offs,
+                            raw_bits,
+                            luts,
+                            tz,
+                            dst,
+                        );
+                    }
                 }
                 return true;
             }

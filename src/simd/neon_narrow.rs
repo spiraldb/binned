@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 SpiralDB, Inc. and the Vortex contributors
 
-//! Pure-NEON 16-row SIMD/LUT unpackers for `u16`/`i16`, `u32`/`i32`, `f32`, `u64`/`i64`, and `f64`.
+//! Pure-NEON 16-row SIMD/LUT unpackers for `u16`/`i16`, `u32`/`i32`, and `f32`.
 //!
 //! Keeps the four lane windows, bit sub-offsets, and lower-bound byte planes in NEON registers so
 //! the inner 16-row loop performs zero scalar `raw_bits` loads, zero scalar `lo[]` loads, and zero
@@ -14,33 +14,24 @@ use core::arch::aarch64::uint8x16x2_t;
 use core::arch::aarch64::uint8x16x4_t;
 use core::arch::aarch64::uint16x8_t;
 use core::arch::aarch64::uint32x4_t;
-use core::arch::aarch64::uint64x2_t;
 use core::arch::aarch64::vaddq_u8;
 use core::arch::aarch64::vaddq_u16;
 use core::arch::aarch64::vaddq_u32;
-use core::arch::aarch64::vaddw_high_u32;
-use core::arch::aarch64::vaddw_u32;
 use core::arch::aarch64::vandq_u8;
 use core::arch::aarch64::vbslq_u32;
-use core::arch::aarch64::vbslq_u64;
 use core::arch::aarch64::vcltzq_s32;
-use core::arch::aarch64::vcltzq_s64;
 use core::arch::aarch64::vcombine_u8;
 use core::arch::aarch64::vdupq_laneq_u32;
 use core::arch::aarch64::vdupq_n_s16;
 use core::arch::aarch64::vdupq_n_s32;
-use core::arch::aarch64::vdupq_n_s64;
 use core::arch::aarch64::vdupq_n_u8;
 use core::arch::aarch64::vdupq_n_u16;
 use core::arch::aarch64::vdupq_n_u32;
-use core::arch::aarch64::vdupq_n_u64;
 use core::arch::aarch64::veorq_u16;
 use core::arch::aarch64::veorq_u32;
-use core::arch::aarch64::veorq_u64;
 use core::arch::aarch64::vextq_u8;
 use core::arch::aarch64::vget_low_u8;
 use core::arch::aarch64::vget_low_u16;
-use core::arch::aarch64::vget_low_u32;
 use core::arch::aarch64::vgetq_lane_u32;
 use core::arch::aarch64::vld1_u8;
 use core::arch::aarch64::vld1q_u8;
@@ -49,10 +40,8 @@ use core::arch::aarch64::vld1q_u8_x4;
 use core::arch::aarch64::vmaxvq_u8;
 use core::arch::aarch64::vmovl_high_u8;
 use core::arch::aarch64::vmovl_high_u16;
-use core::arch::aarch64::vmovl_high_u32;
 use core::arch::aarch64::vmovl_u8;
 use core::arch::aarch64::vmovl_u16;
-use core::arch::aarch64::vmovl_u32;
 use core::arch::aarch64::vqsubq_u8;
 use core::arch::aarch64::vqtbl1q_u8;
 use core::arch::aarch64::vqtbl2q_u8;
@@ -61,37 +50,29 @@ use core::arch::aarch64::vreinterpretq_s16_u8;
 use core::arch::aarch64::vreinterpretq_s16_u16;
 use core::arch::aarch64::vreinterpretq_s32_u8;
 use core::arch::aarch64::vreinterpretq_s32_u32;
-use core::arch::aarch64::vreinterpretq_s64_u64;
 use core::arch::aarch64::vreinterpretq_u8_u16;
 use core::arch::aarch64::vreinterpretq_u8_u32;
 use core::arch::aarch64::vreinterpretq_u16_u8;
 use core::arch::aarch64::vreinterpretq_u32_u8;
-use core::arch::aarch64::vreinterpretq_u64_u32;
 use core::arch::aarch64::vshlq_u16;
 use core::arch::aarch64::vshlq_u32;
-use core::arch::aarch64::vshlq_u64;
 use core::arch::aarch64::vshrq_n_u8;
 use core::arch::aarch64::vst1q_u16;
 use core::arch::aarch64::vst1q_u32;
-use core::arch::aarch64::vst1q_u64;
 use core::arch::aarch64::vsubq_s16;
 use core::arch::aarch64::vsubq_s32;
 use core::arch::aarch64::vsubq_u8;
 use core::arch::aarch64::vtstq_u32;
-use core::arch::aarch64::vtstq_u64;
 use core::arch::aarch64::vuzp1q_u16;
 use core::arch::aarch64::vzip1q_u8;
 use core::arch::aarch64::vzip1q_u16;
-use core::arch::aarch64::vzip1q_u32;
 use core::arch::aarch64::vzip2q_u8;
 use core::arch::aarch64::vzip2q_u16;
-use core::arch::aarch64::vzip2q_u32;
 
 use super::Narrow;
 use super::TableShape;
+use super::block_fits_width;
 use crate::float::ordered_quant_to_f32;
-use crate::float::ordered_quant_to_f64;
-use crate::float::ordered_to_f64_tz0;
 use crate::pack::DecodeLuts;
 use crate::pack::decode::MAX_U32_BITS;
 use crate::pack::decode::prefer_singleton_loop;
@@ -374,40 +355,6 @@ unsafe fn lookup_lo_u32<const MODE: u8>(
     }
 }
 
-/// Computes `16` `u64` lower bounds from `s16` in NEON registers using 8 byte planes (`<= 32` bins).
-#[inline(always)]
-#[expect(clippy::inline_always, reason = "inline into 16-row inner loop")]
-unsafe fn lookup_lo_u64<const MODE: u8>(
-    s16: uint8x16_t,
-    lo_planes: [ByteLut64; 8],
-) -> [uint64x2_t; 8] {
-    // SAFETY: NEON is enabled by caller.
-    unsafe {
-        let low32 = lookup_lo_u32::<MODE>(
-            s16,
-            [lo_planes[0], lo_planes[1], lo_planes[2], lo_planes[3]],
-            vdupq_n_u32(1),
-            vdupq_n_s32(1),
-        );
-        let high32 = lookup_lo_u32::<MODE>(
-            s16,
-            [lo_planes[4], lo_planes[5], lo_planes[6], lo_planes[7]],
-            vdupq_n_u32(1),
-            vdupq_n_s32(1),
-        );
-        [
-            vreinterpretq_u64_u32(vzip1q_u32(low32[0], high32[0])),
-            vreinterpretq_u64_u32(vzip2q_u32(low32[0], high32[0])),
-            vreinterpretq_u64_u32(vzip1q_u32(low32[1], high32[1])),
-            vreinterpretq_u64_u32(vzip2q_u32(low32[1], high32[1])),
-            vreinterpretq_u64_u32(vzip1q_u32(low32[2], high32[2])),
-            vreinterpretq_u64_u32(vzip2q_u32(low32[2], high32[2])),
-            vreinterpretq_u64_u32(vzip1q_u32(low32[3], high32[3])),
-            vreinterpretq_u64_u32(vzip2q_u32(low32[3], high32[3])),
-        ]
-    }
-}
-
 /// Tries to unpack a `u16`/`i16` block in pure NEON (`max_ebits <= 16` and `Pow2` or `<= 64` bins).
 #[target_feature(enable = "neon")]
 pub(super) unsafe fn try_unpack_u16_neon<T: Narrow>(
@@ -621,7 +568,9 @@ pub(super) unsafe fn try_unpack_u32_neon<T: Narrow>(
     max_ebits: u8,
     dst: &mut [T],
 ) -> bool {
-    if syms.len() < 16 || max_ebits > MAX_U32_BITS {
+    if syms.len() < 16
+        || (max_ebits > MAX_U32_BITS && !block_fits_width(syms, &luts.eb, MAX_U32_BITS))
+    {
         return false;
     }
     let shape = TableShape::of(syms, luts);
@@ -784,295 +733,6 @@ unsafe fn unpack_u32_loop<const MODE: u8, const SIGNED: bool>(
     }
 }
 
-/// Tries to unpack a `u64`/`i64` block with `1 <= max_ebits <= 25` in pure NEON (`Pow2` or
-/// explicit `<= 32` bins).
-#[target_feature(enable = "neon")]
-pub(super) unsafe fn try_unpack_u64_neon<const SIGNED: bool>(
-    syms: &[u8],
-    lane_byte_offs: [usize; 4],
-    raw_bits: &[u8],
-    luts: &DecodeLuts,
-    max_ebits: u8,
-    dst: &mut [u64],
-) -> bool {
-    if syms.len() < 16 || !(1..=MAX_U32_BITS).contains(&max_ebits) {
-        return false;
-    }
-    let shape = TableShape::of(syms, luts);
-    if shape.pow2 && shape.bins <= usize::from(MAX_U32_BITS) + 2 {
-        // SAFETY: Every Pow2 ID `<= 26` yields `lo + delta < 2^26`, fitting in `u32`.
-        unsafe {
-            unpack_u64_pow2_loop::<SIGNED>(syms, lane_byte_offs, raw_bits, luts, dst);
-        }
-        return true;
-    }
-    if shape.bins <= 32 {
-        // SAFETY: Every ID in `syms` is `< shape.bins <= 32`.
-        unsafe {
-            if shape.bins <= 16 {
-                unpack_u64_explicit_loop::<W_16, SIGNED>(syms, lane_byte_offs, raw_bits, luts, dst);
-            } else {
-                unpack_u64_explicit_loop::<W_32, SIGNED>(syms, lane_byte_offs, raw_bits, luts, dst);
-            }
-        }
-        return true;
-    }
-    false
-}
-
-#[inline(never)]
-#[target_feature(enable = "neon")]
-unsafe fn unpack_u64_pow2_loop<const SIGNED: bool>(
-    syms: &[u8],
-    lane_byte_offs: [usize; 4],
-    raw_bits: &[u8],
-    luts: &DecodeLuts,
-    dst: &mut [u64],
-) {
-    let unit_u32 = vdupq_n_u32(1);
-    let bias_s32 = vdupq_n_s32(1);
-    let ones_u8 = vdupq_n_u8(1);
-    let sign_v = vdupq_n_u64(if SIGNED { 1u64 << 63 } else { 0 });
-    // SAFETY: Caller guarantees Pow2 IDs `<= 26`, 16 bytes slack, and `dst.len() == syms.len()`.
-    unsafe {
-        let sparse = prefer_singleton_loop(syms, &luts.eb);
-        let mut bits = lane_byte_offs.map(|o| o * 8);
-        let mut sub_bit = vdupq_n_u8(0);
-        let raw = raw_bits.as_ptr();
-        let (chunks, tail) = syms.as_chunks::<16>();
-        let mut out = dst.as_mut_ptr();
-        for chunk in chunks {
-            let s16 = vld1q_u8(chunk.as_ptr());
-            let eb16 = vqsubq_u8(s16, ones_u8);
-            let vals = if sparse && vmaxvq_u8(eb16) == 0 {
-                pow2_lo_u32(s16, unit_u32, bias_s32)
-            } else {
-                let deltas = extract_u32x16(eb16, &mut sub_bit, &mut bits, raw);
-                let lo = pow2_lo_u32(s16, unit_u32, bias_s32);
-                [
-                    vaddq_u32(lo[0], deltas[0]),
-                    vaddq_u32(lo[1], deltas[1]),
-                    vaddq_u32(lo[2], deltas[2]),
-                    vaddq_u32(lo[3], deltas[3]),
-                ]
-            };
-            for (q, v32) in vals.into_iter().enumerate() {
-                let mut lo64 = vmovl_u32(vget_low_u32(v32));
-                let mut hi64 = vmovl_high_u32(v32);
-                if SIGNED {
-                    lo64 = veorq_u64(lo64, sign_v);
-                    hi64 = veorq_u64(hi64, sign_v);
-                }
-                vst1q_u64(out.add(q * 4), lo64);
-                vst1q_u64(out.add(q * 4 + 2), hi64);
-            }
-            out = out.add(16);
-        }
-        let rest = core::slice::from_raw_parts_mut(out, tail.len());
-        let sign = if SIGNED { 1u64 << 63 } else { 0 };
-        unpack_fixed::<false, _>(tail, &mut bits, raw_bits, &luts.eb, rest, |i, word| {
-            luts.lo[i].wrapping_add(word & luts.mask[i]) ^ sign
-        });
-    }
-}
-
-#[inline(never)]
-#[target_feature(enable = "neon")]
-unsafe fn unpack_u64_explicit_loop<const MODE: u8, const SIGNED: bool>(
-    syms: &[u8],
-    lane_byte_offs: [usize; 4],
-    raw_bits: &[u8],
-    luts: &DecodeLuts,
-    dst: &mut [u64],
-) {
-    let sign_u64: u64 = if SIGNED { 1u64 << 63 } else { 0 };
-    let mut eb_arr = [0u8; 64];
-    let mut planes = [[0u8; 64]; 8];
-    let limit = if MODE == W_16 { 16 } else { 32 };
-    eb_arr[..limit].copy_from_slice(&luts.eb[..limit]);
-    for k in 0..limit {
-        let bytes = (luts.lo[k] ^ sign_u64).to_le_bytes();
-        for p in 0..8 {
-            planes[p][k] = bytes[p];
-        }
-    }
-    // SAFETY: Every ID fits `MODE`, `raw_bits` has 16 bytes slack, and `dst.len() == syms.len()`.
-    unsafe {
-        let eb_lut = ByteLut64::load::<MODE>(&eb_arr);
-        let lo_planes = [
-            ByteLut64::load::<MODE>(&planes[0]),
-            ByteLut64::load::<MODE>(&planes[1]),
-            ByteLut64::load::<MODE>(&planes[2]),
-            ByteLut64::load::<MODE>(&planes[3]),
-            ByteLut64::load::<MODE>(&planes[4]),
-            ByteLut64::load::<MODE>(&planes[5]),
-            ByteLut64::load::<MODE>(&planes[6]),
-            ByteLut64::load::<MODE>(&planes[7]),
-        ];
-        let sparse = prefer_singleton_loop(syms, &luts.eb);
-        let mut bits = lane_byte_offs.map(|o| o * 8);
-        let mut sub_bit = vdupq_n_u8(0);
-        let raw = raw_bits.as_ptr();
-        let (chunks, tail) = syms.as_chunks::<16>();
-        let mut out = dst.as_mut_ptr();
-        for chunk in chunks {
-            let s16 = vld1q_u8(chunk.as_ptr());
-            let eb16 = eb_lut.get::<MODE>(s16);
-            if sparse && vmaxvq_u8(eb16) == 0 {
-                let lo = lookup_lo_u64::<MODE>(s16, lo_planes);
-                for (q, v) in lo.into_iter().enumerate() {
-                    vst1q_u64(out.add(q * 2), v);
-                }
-            } else {
-                let deltas = extract_u32x16(eb16, &mut sub_bit, &mut bits, raw);
-                let lo = lookup_lo_u64::<MODE>(s16, lo_planes);
-                for q in 0..4 {
-                    vst1q_u64(
-                        out.add(q * 4),
-                        vaddw_u32(lo[q * 2], vget_low_u32(deltas[q])),
-                    );
-                    vst1q_u64(out.add(q * 4 + 2), vaddw_high_u32(lo[q * 2 + 1], deltas[q]));
-                }
-            }
-            out = out.add(16);
-        }
-        let rest = core::slice::from_raw_parts_mut(out, tail.len());
-        unpack_fixed::<false, _>(tail, &mut bits, raw_bits, &luts.eb, rest, |i, word| {
-            luts.lo[i].wrapping_add(word & luts.mask[i]) ^ sign_u64
-        });
-    }
-}
-
-/// Tries to unpack an `f64` block with `1 <= max_ebits <= 25` and `<= 32` bins in pure NEON.
-#[target_feature(enable = "neon")]
-pub(super) unsafe fn try_unpack_f64_narrow_neon(
-    syms: &[u8],
-    lane_byte_offs: [usize; 4],
-    raw_bits: &[u8],
-    luts: &DecodeLuts,
-    max_ebits: u8,
-    tz: u8,
-    dst: &mut [f64],
-) -> bool {
-    if syms.len() < 16 || !(1..=MAX_U32_BITS).contains(&max_ebits) {
-        return false;
-    }
-    let shape = TableShape::of(syms, luts);
-    if shape.bins > 32 {
-        return false;
-    }
-    // SAFETY: `f64` and `u64` have identical layout.
-    let out = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u64>(), dst.len()) };
-    // SAFETY: Every ID in `syms` is `< shape.bins <= 32`.
-    unsafe {
-        match (shape.bins <= 16, tz == 0) {
-            (true, true) => {
-                unpack_f64_loop::<W_16, true>(syms, lane_byte_offs, raw_bits, luts, tz, out);
-            }
-            (true, false) => {
-                unpack_f64_loop::<W_16, false>(syms, lane_byte_offs, raw_bits, luts, tz, out);
-            }
-            (false, true) => {
-                unpack_f64_loop::<W_32, true>(syms, lane_byte_offs, raw_bits, luts, tz, out);
-            }
-            (false, false) => {
-                unpack_f64_loop::<W_32, false>(syms, lane_byte_offs, raw_bits, luts, tz, out);
-            }
-        }
-    }
-    true
-}
-
-#[inline(never)]
-#[target_feature(enable = "neon")]
-unsafe fn unpack_f64_loop<const MODE: u8, const TZ0: bool>(
-    syms: &[u8],
-    lane_byte_offs: [usize; 4],
-    raw_bits: &[u8],
-    luts: &DecodeLuts,
-    tz: u8,
-    dst: &mut [u64],
-) {
-    let mut eb_arr = [0u8; 64];
-    let mut planes = [[0u8; 64]; 8];
-    let limit = if MODE == W_16 { 16 } else { 32 };
-    eb_arr[..limit].copy_from_slice(&luts.eb[..limit]);
-    for k in 0..limit {
-        let bytes = luts.lo[k].to_le_bytes();
-        for p in 0..8 {
-            planes[p][k] = bytes[p];
-        }
-    }
-    let wm = u64::MAX >> tz;
-    let tb = 1u64 << (63 - tz);
-    let wm_v = vdupq_n_u64(wm);
-    let tb_v = vdupq_n_u64(tb);
-    let shift_v = vdupq_n_s64(i64::from(tz));
-    let sign_v = vdupq_n_u64(1u64 << 63);
-    let all_ones = vdupq_n_u64(u64::MAX);
-    // SAFETY: Every ID fits `MODE`, `raw_bits` has 16 bytes slack, and `dst.len() == syms.len()`.
-    unsafe {
-        let eb_lut = ByteLut64::load::<MODE>(&eb_arr);
-        let lo_planes = [
-            ByteLut64::load::<MODE>(&planes[0]),
-            ByteLut64::load::<MODE>(&planes[1]),
-            ByteLut64::load::<MODE>(&planes[2]),
-            ByteLut64::load::<MODE>(&planes[3]),
-            ByteLut64::load::<MODE>(&planes[4]),
-            ByteLut64::load::<MODE>(&planes[5]),
-            ByteLut64::load::<MODE>(&planes[6]),
-            ByteLut64::load::<MODE>(&planes[7]),
-        ];
-        let sparse = prefer_singleton_loop(syms, &luts.eb);
-        let mut bits = lane_byte_offs.map(|o| o * 8);
-        let mut sub_bit = vdupq_n_u8(0);
-        let raw = raw_bits.as_ptr();
-        let (chunks, tail) = syms.as_chunks::<16>();
-        let mut out = dst.as_mut_ptr();
-        for chunk in chunks {
-            let s16 = vld1q_u8(chunk.as_ptr());
-            let eb16 = eb_lut.get::<MODE>(s16);
-            let ordered = if sparse && vmaxvq_u8(eb16) == 0 {
-                lookup_lo_u64::<MODE>(s16, lo_planes)
-            } else {
-                let deltas = extract_u32x16(eb16, &mut sub_bit, &mut bits, raw);
-                let lo = lookup_lo_u64::<MODE>(s16, lo_planes);
-                [
-                    vaddw_u32(lo[0], vget_low_u32(deltas[0])),
-                    vaddw_high_u32(lo[1], deltas[0]),
-                    vaddw_u32(lo[2], vget_low_u32(deltas[1])),
-                    vaddw_high_u32(lo[3], deltas[1]),
-                    vaddw_u32(lo[4], vget_low_u32(deltas[2])),
-                    vaddw_high_u32(lo[5], deltas[2]),
-                    vaddw_u32(lo[6], vget_low_u32(deltas[3])),
-                    vaddw_high_u32(lo[7], deltas[3]),
-                ]
-            };
-            for (h, v) in ordered.into_iter().enumerate() {
-                let bits_out = if TZ0 {
-                    let positive = vcltzq_s64(vreinterpretq_s64_u64(v));
-                    let mask = vbslq_u64(positive, sign_v, all_ones);
-                    veorq_u64(v, mask)
-                } else {
-                    let mask = vbslq_u64(vtstq_u64(v, tb_v), tb_v, wm_v);
-                    vshlq_u64(veorq_u64(v, mask), shift_v)
-                };
-                vst1q_u64(out.add(h * 2), bits_out);
-            }
-            out = out.add(16);
-        }
-        let rest = core::slice::from_raw_parts_mut(out, tail.len());
-        unpack_fixed::<false, _>(tail, &mut bits, raw_bits, &luts.eb, rest, |i, word| {
-            let u = luts.lo[i].wrapping_add(word & luts.mask[i]);
-            if TZ0 {
-                ordered_to_f64_tz0(u).to_bits()
-            } else {
-                ordered_quant_to_f64(u, tz, wm, tb).to_bits()
-            }
-        });
-    }
-}
-
 /// Tries to unpack an `f32` block in pure NEON (`max_ebits <= 25` and `<= 64` bins).
 #[target_feature(enable = "neon")]
 pub(super) unsafe fn try_unpack_f32_neon(
@@ -1084,7 +744,9 @@ pub(super) unsafe fn try_unpack_f32_neon(
     tz: u8,
     dst: &mut [f32],
 ) -> bool {
-    if syms.len() < 16 || max_ebits > MAX_U32_BITS {
+    if syms.len() < 16
+        || (max_ebits > MAX_U32_BITS && !block_fits_width(syms, &luts.eb, MAX_U32_BITS))
+    {
         return false;
     }
     let shape = TableShape::of(syms, luts);

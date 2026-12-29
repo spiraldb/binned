@@ -21,6 +21,8 @@ use crate::float::ordered_quant_to_f32;
 use crate::float::ordered_quant_to_f64;
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 use crate::pack::decode::MAX_SINGLE_WORD_BITS;
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+use crate::pack::decode::MAX_U32_BITS;
 use crate::pack::decode::unpack_scalar;
 use crate::unpack_block_4way_f32;
 use crate::unpack_block_4way_f64;
@@ -224,6 +226,145 @@ fn check_kernel<K: Kernel<T>, T: Row>(
     }
 }
 
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+fn assert_f64_bits(got: &[f64], want: &[u64], tz: u8) {
+    let wm = u64::MAX >> tz;
+    let tb = 1u64 << (63 - tz);
+    for (i, &w) in want.iter().enumerate() {
+        assert_eq!(
+            got[i].to_bits(),
+            ordered_quant_to_f64(w, tz, wm, tb).to_bits()
+        );
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+fn assert_f32_bits(got: &[f32], want: &[u64], tz: u8) {
+    let wm = u32::MAX >> tz;
+    let tb = 1u32 << (31 - tz);
+    for (i, &w) in want.iter().enumerate() {
+        assert_eq!(
+            got[i].to_bits(),
+            ordered_quant_to_f32(w, tz, wm, tb).to_bits()
+        );
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+type FloatUnpack<T> = unsafe fn(&[u8], [usize; 4], &[u8], &DecodeLuts, u8, &mut [T]);
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+fn check_float_kernels(luts: &DecodeLuts, b: &Block, want: &[u64], avx512: bool, avx2_u32: bool) {
+    use super::avx2_unpack::Avx2Bmi2;
+    use super::avx2_unpack::STEP;
+    use super::avx512_vbmi::Avx512Vbmi2;
+    use super::avx512_vbmi::CHUNK;
+
+    let mut padded = b.raw.clone();
+    padded.resize(padded.len() + 64, 0);
+    let n = b.ids.len();
+
+    if avx2_u32 {
+        for tz in [0u8, 7, 23] {
+            for (raw_bits, roomy) in [(&b.raw, false), (&padded, true)] {
+                let block = PackedBlock {
+                    syms: &b.ids,
+                    lane_byte_offs: b.starts,
+                    raw_bits,
+                    max_ebits: b.max_ebits,
+                };
+                let mut got32 = vec![0.0f32; n];
+                // SAFETY: As in `check`, with at least as much padding.
+                if let Some(rows) = unsafe { Avx2Bmi2::try_unpack_f32(block, luts, tz, &mut got32) }
+                {
+                    assert_f32_bits(&got32, want, tz);
+                    if roomy {
+                        assert_eq!(rows, n / STEP * STEP);
+                    }
+                } else {
+                    assert!(!roomy, "Avx2Bmi2 f32 declined {n} rows");
+                }
+            }
+        }
+    }
+
+    if (1..=MAX_SINGLE_WORD_BITS).contains(&b.max_ebits) {
+        let mut f64_fns: Vec<FloatUnpack<f64>> = Vec::new();
+        let mut f32_fns: Vec<FloatUnpack<f32>> = Vec::new();
+        if super::has_avx2() {
+            f64_fns.push(super::avx2::unpack_block_4way_f64_avx2);
+            f32_fns.push(super::avx2::unpack_block_4way_f32_avx2);
+            if super::has_bmi2() {
+                f64_fns.push(super::avx2::unpack_block_4way_f64_avx2_bmi2);
+                f32_fns.push(super::avx2::unpack_block_4way_f32_avx2_bmi2);
+            }
+        }
+        if super::has_avx512f() {
+            f64_fns.push(super::avx512::unpack_block_4way_f64_avx512);
+            f32_fns.push(super::avx512::unpack_block_4way_f32_avx512);
+            if super::has_bmi2() {
+                f64_fns.push(super::avx512::unpack_block_4way_f64_avx512_bmi2);
+                f32_fns.push(super::avx512::unpack_block_4way_f32_avx512_bmi2);
+            }
+        }
+        for tz in [0u8, 7, 23] {
+            for &f in &f64_fns {
+                let mut got = vec![0.0f64; n];
+                // SAFETY: Required CPU features were checked above; widths <= 57.
+                unsafe { f(&b.ids, b.starts, &b.raw, luts, tz, &mut got) };
+                assert_f64_bits(&got, want, tz);
+            }
+            if b.max_ebits <= 32 {
+                for &f in &f32_fns {
+                    let mut got = vec![0.0f32; n];
+                    // SAFETY: Required CPU features were checked above; widths <= 32.
+                    unsafe { f(&b.ids, b.starts, &b.raw, luts, tz, &mut got) };
+                    assert_f32_bits(&got, want, tz);
+                }
+            }
+        }
+    }
+
+    if !avx512 {
+        return;
+    }
+    for tz in [0u8, 7, 23] {
+        for (raw_bits, roomy) in [(&b.raw, false), (&padded, true)] {
+            let block = PackedBlock {
+                syms: &b.ids,
+                lane_byte_offs: b.starts,
+                raw_bits,
+                max_ebits: b.max_ebits,
+            };
+            let mut got64 = vec![0.0f64; n];
+            // SAFETY: As in `check`, with at least as much padding.
+            if let Some(rows) = unsafe { Avx512Vbmi2::try_unpack_f64(block, luts, tz, &mut got64) }
+            {
+                assert_f64_bits(&got64, want, tz);
+                if roomy {
+                    assert_eq!(rows, n / CHUNK * CHUNK);
+                }
+            } else {
+                assert!(!roomy, "Avx512Vbmi2 f64 declined {n} rows");
+            }
+            if b.max_ebits <= 32 {
+                let mut got32 = vec![0.0f32; n];
+                // SAFETY: As above.
+                if let Some(rows) =
+                    unsafe { Avx512Vbmi2::try_unpack_f32(block, luts, tz, &mut got32) }
+                {
+                    assert_f32_bits(&got32, want, tz);
+                    if roomy {
+                        assert_eq!(rows, n / CHUNK * CHUNK);
+                    }
+                } else {
+                    assert!(!roomy, "Avx512Vbmi2 f32 declined {n} rows");
+                }
+            }
+        }
+    }
+}
+
 /// Checks each kernel this CPU supports, and says which blocks each must take.
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 fn check_kernels(luts: &DecodeLuts, b: &Block, want: &[u64]) {
@@ -252,61 +393,13 @@ fn check_kernels(luts: &DecodeLuts, b: &Block, want: &[u64]) {
         && super::has_bmi2();
     check_kernel::<Avx2Bmi2, u16>(luts, b, want, avx2_u16, STEP);
     check_kernel::<Avx2Bmi2, i16>(luts, b, want, avx2_u16, STEP);
-
-    if avx512 {
-        let mut padded = b.raw.clone();
-        padded.resize(padded.len() + 64, 0);
-        for tz in [0u8, 7, 23] {
-            for (raw_bits, roomy) in [(&b.raw, false), (&padded, true)] {
-                let block = PackedBlock {
-                    syms: &b.ids,
-                    lane_byte_offs: b.starts,
-                    raw_bits,
-                    max_ebits: b.max_ebits,
-                };
-                let mut got64 = vec![0.0f64; b.ids.len()];
-                // SAFETY: As in `check`, with at least as much padding.
-                if let Some(rows) =
-                    unsafe { Avx512Vbmi2::try_unpack_f64(block, luts, tz, &mut got64) }
-                {
-                    let wm = u64::MAX >> tz;
-                    let tb = 1u64 << (63 - tz);
-                    for (i, &w) in want.iter().enumerate() {
-                        assert_eq!(
-                            got64[i].to_bits(),
-                            ordered_quant_to_f64(w, tz, wm, tb).to_bits()
-                        );
-                    }
-                    if roomy {
-                        assert_eq!(rows, b.ids.len() / CHUNK * CHUNK);
-                    }
-                } else {
-                    assert!(!roomy, "Avx512Vbmi2 f64 declined {} rows", b.ids.len());
-                }
-                if b.max_ebits <= 32 {
-                    let mut got32 = vec![0.0f32; b.ids.len()];
-                    // SAFETY: As above.
-                    if let Some(rows) =
-                        unsafe { Avx512Vbmi2::try_unpack_f32(block, luts, tz, &mut got32) }
-                    {
-                        let wm = u32::MAX >> tz;
-                        let tb = 1u32 << (31 - tz);
-                        for (i, &w) in want.iter().enumerate() {
-                            assert_eq!(
-                                got32[i].to_bits(),
-                                ordered_quant_to_f32(w, tz, wm, tb).to_bits()
-                            );
-                        }
-                        if roomy {
-                            assert_eq!(rows, b.ids.len() / CHUNK * CHUNK);
-                        }
-                    } else {
-                        assert!(!roomy, "Avx512Vbmi2 f32 declined {} rows", b.ids.len());
-                    }
-                }
-            }
-        }
-    }
+    let avx2_u32 = b.ids.len() >= 64
+        && (1..=MAX_U32_BITS).contains(&b.max_ebits)
+        && super::has_avx2()
+        && super::has_bmi2();
+    check_kernel::<Avx2Bmi2, u32>(luts, b, want, avx2_u32, STEP);
+    check_kernel::<Avx2Bmi2, i32>(luts, b, want, avx2_u32, STEP);
+    check_float_kernels(luts, b, want, avx512, avx2_u32);
 }
 
 // Miri runs only the scalar reader, thousands of times slower, so long blocks add nothing there.
@@ -389,6 +482,44 @@ fn unused_entries_do_not_change_the_result() {
     let luts = DecodeLuts::from_slices(&lowers, &widths);
     for bins in [5, 16, 20, 21, 40, 220] {
         check_lengths(&mut rng, &luts, bins, [0, 1, 2, 3]);
+    }
+}
+
+#[test]
+fn unused_wide_gap_bins_still_use_fast_paths() {
+    let mut rng = StdRng::seed_from_u64(5);
+    // Bins 0..16 have narrow widths (<= 16), while unused gap bins 16..18 have widths 30 and 63.
+    let mut lowers: Vec<u64> = (0..18).map(|_| rng.random()).collect();
+    let mut widths: Vec<u8> = (0..16).map(|k| (k % 17) as u8).collect();
+    widths.push(30);
+    widths.push(63);
+    lowers[17] = 0;
+    let luts = DecodeLuts::from_slices(&lowers, &widths);
+    for &n in &[64usize, 130, 513] {
+        let syms = ids(&mut rng, n, 16);
+        let mut b = laid_out(&mut rng, &luts, syms, [0, 1, 2, 3]);
+        // Pass the table-wide max_ebits (63) even though all present IDs have width <= 16.
+        b.max_ebits = 63;
+        let mut want = vec![0u64; n];
+        // SAFETY: `laid_out` sized the lanes from the IDs' widths and added 16 bytes of slack.
+        unsafe {
+            unpack_scalar(
+                &b.ids,
+                b.starts,
+                &b.raw,
+                &luts,
+                b.max_ebits,
+                &mut want,
+                core::convert::identity,
+            );
+        }
+        check_output::<u64>("u64", unpack_block_4way_u64, &luts, &b, &want);
+        check_output::<i64>("i64", unpack_block_4way_i64, &luts, &b, &want);
+        check_output::<u32>("u32", unpack_block_4way_u32, &luts, &b, &want);
+        check_output::<i32>("i32", unpack_block_4way_i32, &luts, &b, &want);
+        check_output::<u16>("u16", unpack_block_4way_u16, &luts, &b, &want);
+        check_output::<i16>("i16", unpack_block_4way_i16, &luts, &b, &want);
+        check_floats(&luts, &b, &want);
     }
 }
 

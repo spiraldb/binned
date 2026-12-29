@@ -52,7 +52,17 @@ pub fn read_lane_offsets(raw_lane_offsets: &[u8], block_idx: usize) -> [usize; 4
 }
 
 // An unaligned field can start seven bits into the first byte.
-#[cfg(any(test, all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
+#[cfg(all(
+    not(miri),
+    any(
+        target_arch = "x86_64",
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )
+    )
+))]
 pub(crate) const MAX_U32_BITS: u8 = 32 - 7;
 pub(crate) const MAX_SINGLE_WORD_BITS: u8 = 64 - 7;
 
@@ -527,6 +537,16 @@ pub unsafe fn unpack_block_4way_f32(
         }
         return;
     }
+    // SAFETY: One output slot per ID; every bit pattern is a valid value.
+    if max_ebits == 0
+        && unsafe {
+            crate::simd::try_expand_dictionary_u32(syms, luts, dst.as_mut_ptr().cast(), |u| {
+                ordered_quant_to_f32(u, tz, width_mask, top_bit).to_bits()
+            })
+        }
+    {
+        return;
+    }
     // SAFETY: Caller upholds `unpack_block_4way_f32` preconditions.
     if unsafe {
         crate::simd::try_unpack_4way_f32(syms, lane_byte_offs, raw_bits, luts, max_ebits, tz, dst)
@@ -648,6 +668,36 @@ unsafe fn unpack_narrow<T: Narrow>(
     dst: &mut [T],
 ) {
     debug_assert_eq!(dst.len(), syms.len());
+    if max_ebits == 0 {
+        let handled = match size_of::<T>() {
+            4 => {
+                // SAFETY: `T` is 4-byte `u32` or `i32`; one output slot per ID.
+                unsafe {
+                    crate::simd::try_expand_dictionary_u32(
+                        syms,
+                        luts,
+                        dst.as_mut_ptr().cast(),
+                        |u| (u ^ T::SIGN) as u32,
+                    )
+                }
+            }
+            2 => {
+                // SAFETY: `T` is 2-byte `u16` or `i16`; one output slot per ID.
+                unsafe {
+                    crate::simd::try_expand_dictionary_u16(
+                        syms,
+                        luts,
+                        dst.as_mut_ptr().cast(),
+                        |u| (u ^ T::SIGN) as u16,
+                    )
+                }
+            }
+            _ => false,
+        };
+        if handled {
+            return;
+        }
+    }
     // SAFETY: Caller upholds `unpack_block_4way_u64` preconditions.
     if unsafe {
         crate::simd::try_unpack_4way_narrow(syms, lane_byte_offs, raw_bits, luts, max_ebits, dst)
