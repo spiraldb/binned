@@ -8,11 +8,13 @@ use binned::DecodeLuts;
 use binned::POW2_EBITS;
 use binned::POW2_LOWERS;
 use binned::ValueType;
+use binned::encode_f32_learned;
 use binned::encode_f64_learned;
 use binned::encode_u64_learned;
 use binned::encode_u64_pow2;
 use binned::pack_4way_from_ordered;
 use binned::read_lane_offsets;
+use binned::unpack_block_4way_f32;
 use binned::unpack_block_4way_f64;
 use binned::unpack_block_4way_i16;
 use binned::unpack_block_4way_i32;
@@ -100,6 +102,39 @@ fn f64_learned_decode(bencher: Bencher) {
                 // SAFETY: `encode_f64_learned` appends 16B trailing slack.
                 unsafe {
                     unpack_block_4way_f64(
+                        syms,
+                        offs,
+                        &enc.raw_bits,
+                        &luts,
+                        enc.max_ebits,
+                        enc.tz,
+                        dst,
+                    );
+                }
+            }
+            divan::black_box(&out);
+        });
+}
+
+#[divan::bench(name = concat!("f32_learned_decode", env!("BINNED_BENCH_SUFFIX")))]
+fn f32_learned_decode(bencher: Bencher) {
+    let input: Vec<f32> = gen_f64_multimodal().into_iter().map(|x| x as f32).collect();
+    let enc = encode_f32_learned(&input, DEFAULT_BLOCK_SIZE);
+    let luts = DecodeLuts::from_slices(&enc.lowers, &enc.ebits);
+    let mut out = vec![0.0f32; input.len()];
+    bencher
+        .counter(divan::counter::BytesCount::new(input.len() * 4))
+        .bench_local(|| {
+            for (b, (syms, dst)) in enc
+                .bin_ids
+                .chunks(DEFAULT_BLOCK_SIZE)
+                .zip(out.chunks_mut(DEFAULT_BLOCK_SIZE))
+                .enumerate()
+            {
+                let offs = read_lane_offsets(&enc.raw_lane_offsets, b);
+                // SAFETY: `encode_f32_learned` appends 16B trailing slack.
+                unsafe {
+                    unpack_block_4way_f32(
                         syms,
                         offs,
                         &enc.raw_bits,

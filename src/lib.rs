@@ -61,6 +61,7 @@ pub use pack::DecodeLuts;
 pub use pack::pack_4way_from_ordered;
 pub use pack::pack_4way_streaming;
 pub use pack::read_lane_offsets;
+pub use pack::unpack_block_4way_f32;
 pub use pack::unpack_block_4way_f64;
 pub use pack::unpack_block_4way_i16;
 pub use pack::unpack_block_4way_i32;
@@ -287,6 +288,36 @@ mod tests {
         });
         assert_eq!(dec_f.len(), f64_vals.len());
         for (a, b) in dec_f.iter().zip(&f64_vals) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        let f32_vals: Vec<f32> = (0..9_000)
+            .map(|i| match i % 7 {
+                0 => 0.0,
+                1 => -0.0,
+                2 => f32::INFINITY,
+                3 => f32::NEG_INFINITY,
+                4 => f32::NAN,
+                _ => (i as f32) * 0.25 - 100.0,
+            })
+            .collect();
+        let enc_f32 = encode_f32_learned(&f32_vals, DEFAULT_BLOCK_SIZE);
+        let dec_f32 = decode_blocks(&enc_f32, DEFAULT_BLOCK_SIZE, |syms, offs, luts, dst| {
+            // SAFETY: `encode_f32_learned` appends 16B slack.
+            unsafe {
+                unpack_block_4way_f32(
+                    syms,
+                    offs,
+                    &enc_f32.raw_bits,
+                    luts,
+                    enc_f32.max_ebits,
+                    enc_f32.tz,
+                    dst,
+                );
+            }
+        });
+        assert_eq!(dec_f32.len(), f32_vals.len());
+        for (a, b) in dec_f32.iter().zip(&f32_vals) {
             assert_eq!(a.to_bits(), b.to_bits());
         }
     }

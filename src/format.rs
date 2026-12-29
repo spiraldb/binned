@@ -16,13 +16,15 @@ use crate::float::MAX_TZ_F16;
 use crate::float::MAX_TZ_F32;
 use crate::float::MAX_TZ_F64;
 use crate::float::ordered_quant_to_f16_bits;
-use crate::float::ordered_quant_to_f32;
-use crate::float::ordered_quant_to_f64;
 use crate::pack::DecodeLuts;
 use crate::pack::read_lane_offsets;
+use crate::pack::unpack_block_4way_f32;
+use crate::pack::unpack_block_4way_f64;
+use crate::pack::unpack_block_4way_i64;
 use crate::pack::unpack_block_4way_u64;
 use crate::pow2::POW2_EBITS;
 use crate::pow2::POW2_LOWERS;
+use crate::simd::BlockScanner;
 
 /// The wire format version this crate reads and writes.
 pub const FORMAT_VERSION: u32 = 1;
@@ -450,6 +452,22 @@ impl<'a> BinnedParts<'a> {
         if has_buffers && (n == 0 || self.raw_lane_offsets.is_empty() || self.raw_bits.is_empty()) {
             return Err(FormatError::BuffersMismatch);
         }
+        let max_ebits = self.validate_streams(ebits, max_symbol, has_buffers)?;
+
+        Ok(Validated {
+            parts: *self,
+            luts: DecodeLuts::from_slices(lowers, ebits),
+            max_ebits,
+            has_buffers,
+        })
+    }
+
+    fn validate_streams(
+        &self,
+        ebits: &[u8],
+        max_symbol: u8,
+        has_buffers: bool,
+    ) -> Result<u8, FormatError> {
         let check_symbol = |row: usize, symbol: u8| {
             if symbol > max_symbol {
                 Err(FormatError::SymbolOutOfRange { row, symbol })
@@ -457,11 +475,17 @@ impl<'a> BinnedParts<'a> {
                 Ok(ebits[usize::from(symbol)])
             }
         };
+        let mut eb_table = [0u8; 256];
+        if self.table == TableKind::Explicit {
+            eb_table[..ebits.len()].copy_from_slice(ebits);
+        }
+        let bin_count = usize::from(max_symbol) + 1;
+        let scanner = BlockScanner::new(self.table, bin_count);
 
         let mut max_ebits = 0;
         if has_buffers {
             let block = self.block_size as usize;
-            let num_blocks = n.div_ceil(block);
+            let num_blocks = self.bin_ids.len().div_ceil(block);
             // Saturate, as no slice is `usize::MAX` bytes long.
             let expected = num_blocks.saturating_mul(16).saturating_add(4);
             if self.raw_lane_offsets.len() != expected {
@@ -474,20 +498,18 @@ impl<'a> BinnedParts<'a> {
             let lane_offset = |index: usize| u32::from_le_bytes(offsets[index]);
             let mut end = 0u32;
             for (b, syms) in self.bin_ids.chunks(block).enumerate() {
-                let quads = syms.len() / 4 * 4;
-                // A lane can hold more than `u32::MAX` bits, which would wrap a 32-bit `usize`.
-                let mut bits = [0u64; 4];
-                for (i, &symbol) in syms.iter().enumerate() {
-                    let width = check_symbol(b * block + i, symbol)?;
-                    max_ebits = max_ebits.max(width);
-                    // Rows after the last full quad go to lane zero.
-                    let lane = if i < quads { i % 4 } else { 0 };
-                    bits[lane] += u64::from(width);
+                let (lane_bits, block_max_sym, block_max_ebits) =
+                    scanner.scan(syms, &eb_table, bin_count);
+                if block_max_sym > max_symbol {
+                    for (i, &symbol) in syms.iter().enumerate() {
+                        check_symbol(b * block + i, symbol)?;
+                    }
                 }
-                for (lane, lane_bits) in bits.into_iter().enumerate() {
+                max_ebits = max_ebits.max(block_max_ebits);
+                for (lane, bits_in_lane) in lane_bits.into_iter().enumerate() {
                     let start = lane_offset(4 * b + lane);
                     let next = lane_offset(4 * b + lane + 1);
-                    let lane_end = u64::from(start) + lane_bits.div_ceil(8);
+                    let lane_end = u64::from(start) + bits_in_lane.div_ceil(8);
                     if start != end || u64::from(next) != lane_end {
                         return Err(FormatError::LaneOffset { block: b, lane });
                     }
@@ -506,19 +528,16 @@ impl<'a> BinnedParts<'a> {
                 return Err(FormatError::RawBitsTooLong { end });
             }
         } else {
-            for (row, &symbol) in self.bin_ids.iter().enumerate() {
-                if check_symbol(row, symbol)? != 0 {
-                    return Err(FormatError::MissingRemainders { row });
+            let (_, max_sym, block_max_ebits) = scanner.scan(self.bin_ids, &eb_table, bin_count);
+            if max_sym > max_symbol || block_max_ebits != 0 {
+                for (row, &symbol) in self.bin_ids.iter().enumerate() {
+                    if check_symbol(row, symbol)? != 0 {
+                        return Err(FormatError::MissingRemainders { row });
+                    }
                 }
             }
         }
-
-        Ok(Validated {
-            parts: *self,
-            luts: DecodeLuts::from_slices(lowers, ebits),
-            max_ebits,
-            has_buffers,
-        })
+        Ok(max_ebits)
     }
 
     fn check_explicit_table(&self) -> Result<(), FormatError> {
@@ -674,6 +693,35 @@ impl<'a> Validated<'a> {
         if !value_type.is_signed_int() {
             return Err(FormatError::WrongValueType(value_type));
         }
+        if value_type == ValueType::I64 && self.parts.table == TableKind::Explicit {
+            let parts = &self.parts;
+            let mut out = vec![0i64; parts.bin_ids.len()];
+            let block = parts.block_size as usize;
+            for (b, (syms, dst)) in parts
+                .bin_ids
+                .chunks(block)
+                .zip(out.chunks_mut(block))
+                .enumerate()
+            {
+                let offsets = if self.has_buffers {
+                    read_lane_offsets(parts.raw_lane_offsets, b)
+                } else {
+                    [0; 4]
+                };
+                // SAFETY: `validate` verified bin IDs, lane offsets, and trailing slack.
+                unsafe {
+                    unpack_block_4way_i64(
+                        syms,
+                        offsets,
+                        parts.raw_bits,
+                        &self.luts,
+                        self.max_ebits,
+                        dst,
+                    );
+                }
+            }
+            return Ok(out);
+        }
         let width = value_type.bit_width();
         // Explicit tables flip the sign bit; `Pow2` holds non-negative values unchanged.
         let flip = match self.parts.table {
@@ -696,13 +744,34 @@ impl<'a> Validated<'a> {
         if self.parts.value_type != ValueType::F64 {
             return Err(FormatError::WrongValueType(self.parts.value_type));
         }
-        let tz = self.parts.tz;
-        let (width_mask, top_bit) = (u64::MAX >> tz, 1u64 << (63 - tz));
-        Ok(self
-            .decode_ordered()
-            .into_iter()
-            .map(|q| ordered_quant_to_f64(q, tz, width_mask, top_bit))
-            .collect())
+        let parts = &self.parts;
+        let mut out = vec![0.0f64; parts.bin_ids.len()];
+        let block = parts.block_size as usize;
+        for (b, (syms, dst)) in parts
+            .bin_ids
+            .chunks(block)
+            .zip(out.chunks_mut(block))
+            .enumerate()
+        {
+            let offsets = if self.has_buffers {
+                read_lane_offsets(parts.raw_lane_offsets, b)
+            } else {
+                [0; 4]
+            };
+            // SAFETY: `validate` verified bin IDs, lane offsets, slack, and `tz <= 52`.
+            unsafe {
+                unpack_block_4way_f64(
+                    syms,
+                    offsets,
+                    parts.raw_bits,
+                    &self.luts,
+                    self.max_ebits,
+                    parts.tz,
+                    dst,
+                );
+            }
+        }
+        Ok(out)
     }
 
     /// Decodes an `f32` column.
@@ -714,13 +783,34 @@ impl<'a> Validated<'a> {
         if self.parts.value_type != ValueType::F32 {
             return Err(FormatError::WrongValueType(self.parts.value_type));
         }
-        let tz = self.parts.tz;
-        let (width_mask, top_bit) = (u32::MAX >> tz, 1u32 << (31 - tz));
-        Ok(self
-            .decode_ordered()
-            .into_iter()
-            .map(|q| ordered_quant_to_f32(q, tz, width_mask, top_bit))
-            .collect())
+        let parts = &self.parts;
+        let mut out = vec![0.0f32; parts.bin_ids.len()];
+        let block = parts.block_size as usize;
+        for (b, (syms, dst)) in parts
+            .bin_ids
+            .chunks(block)
+            .zip(out.chunks_mut(block))
+            .enumerate()
+        {
+            let offsets = if self.has_buffers {
+                read_lane_offsets(parts.raw_lane_offsets, b)
+            } else {
+                [0; 4]
+            };
+            // SAFETY: `validate` verified bin IDs, lane offsets, slack, and `tz <= 23`.
+            unsafe {
+                unpack_block_4way_f32(
+                    syms,
+                    offsets,
+                    parts.raw_bits,
+                    &self.luts,
+                    self.max_ebits,
+                    parts.tz,
+                    dst,
+                );
+            }
+        }
+        Ok(out)
     }
 
     /// Decodes an `f16` column to its binary16 bit patterns.

@@ -9,6 +9,7 @@ mod writer;
 
 pub use decode::DecodeLuts;
 pub use decode::read_lane_offsets;
+pub use decode::unpack_block_4way_f32;
 pub use decode::unpack_block_4way_f64;
 pub use decode::unpack_block_4way_i16;
 pub use decode::unpack_block_4way_i32;

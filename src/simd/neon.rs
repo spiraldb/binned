@@ -1088,6 +1088,34 @@ pub(crate) unsafe fn unpack_block_4way_narrow_neon<T: Narrow>(
     max_ebits: u8,
     dst: &mut [T],
 ) {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: The caller supplies one slot per symbol and valid padded lanes.
+        let handled = unsafe {
+            match size_of::<T>() {
+                2 => super::neon_narrow::try_unpack_u16_neon(
+                    syms,
+                    lane_byte_offs,
+                    raw_bits,
+                    luts,
+                    max_ebits,
+                    dst,
+                ),
+                4 => super::neon_narrow::try_unpack_u32_neon(
+                    syms,
+                    lane_byte_offs,
+                    raw_bits,
+                    luts,
+                    max_ebits,
+                    dst,
+                ),
+                _ => false,
+            }
+        };
+        if handled {
+            return;
+        }
+    }
     let flipped;
     let lo = if T::SIGN == 0 {
         &luts.lo
