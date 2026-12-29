@@ -520,8 +520,140 @@ fn unused_wide_gap_bins_still_use_fast_paths() {
         check_output::<u16>("u16", unpack_block_4way_u16, &luts, &b, &want);
         check_output::<i16>("i16", unpack_block_4way_i16, &luts, &b, &want);
         check_floats(&luts, &b, &want);
+        check_unused_wide_simd_selection(&luts, &b, &want);
     }
 }
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+fn check_unused_wide_simd_selection(luts: &DecodeLuts, b: &Block, want: &[u64]) {
+    use super::avx2_unpack::Avx2Bmi2;
+    use super::avx2_unpack::STEP;
+    use super::avx512_vbmi::Avx512Vbmi2;
+    use super::avx512_vbmi::CHUNK;
+
+    let n = b.ids.len();
+    let avx512 = super::has_avx512_vbmi2();
+    check_kernel::<Avx512Vbmi2, u64>(luts, b, want, avx512, CHUNK);
+    check_kernel::<Avx512Vbmi2, i64>(luts, b, want, avx512, CHUNK);
+    check_kernel::<Avx512Vbmi2, u32>(luts, b, want, avx512, CHUNK);
+    check_kernel::<Avx512Vbmi2, i32>(luts, b, want, avx512, CHUNK);
+    check_kernel::<Avx512Vbmi2, u16>(luts, b, want, avx512, CHUNK);
+    check_kernel::<Avx512Vbmi2, i16>(luts, b, want, avx512, CHUNK);
+
+    let avx2_bmi2 = super::has_avx2() && super::has_bmi2();
+    check_kernel::<Avx2Bmi2, u32>(luts, b, want, avx2_bmi2, STEP);
+    check_kernel::<Avx2Bmi2, i32>(luts, b, want, avx2_bmi2, STEP);
+    check_kernel::<Avx2Bmi2, u16>(luts, b, want, avx2_bmi2, STEP);
+    check_kernel::<Avx2Bmi2, i16>(luts, b, want, avx2_bmi2, STEP);
+
+    let mut padded = b.raw.clone();
+    padded.resize(padded.len() + 64, 0);
+    let block = PackedBlock {
+        syms: &b.ids,
+        lane_byte_offs: b.starts,
+        raw_bits: &padded,
+        max_ebits: b.max_ebits,
+    };
+    if avx512 {
+        for tz in [0u8, 7, 23] {
+            let mut got64 = vec![0.0f64; n];
+            // SAFETY: Padded block with actual widths <= 16 and AVX-512 VBMI2 checked.
+            let rows = unsafe { Avx512Vbmi2::try_unpack_f64(block, luts, tz, &mut got64) }
+                .expect("Avx512Vbmi2 f64 must take narrow block despite unused 63-bit bin");
+            assert_eq!(rows, n / CHUNK * CHUNK);
+            assert_f64_bits(&got64, want, tz);
+
+            let mut got32 = vec![0.0f32; n];
+            // SAFETY: As above.
+            let rows = unsafe { Avx512Vbmi2::try_unpack_f32(block, luts, tz, &mut got32) }
+                .expect("Avx512Vbmi2 f32 must take narrow block despite unused 63-bit bin");
+            assert_eq!(rows, n / CHUNK * CHUNK);
+            assert_f32_bits(&got32, want, tz);
+        }
+    }
+    if avx2_bmi2 {
+        for tz in [0u8, 7, 23] {
+            let mut got32 = vec![0.0f32; n];
+            // SAFETY: Padded block with actual widths <= 16 and AVX2+BMI2 checked.
+            let rows = unsafe { Avx2Bmi2::try_unpack_f32(block, luts, tz, &mut got32) }
+                .expect("Avx2Bmi2 f32 must take narrow block despite unused 63-bit bin");
+            assert_eq!(rows, n / STEP * STEP);
+            assert_f32_bits(&got32, want, tz);
+        }
+    }
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little",
+    not(miri)
+))]
+fn check_unused_wide_simd_selection(luts: &DecodeLuts, b: &Block, want: &[u64]) {
+    let n = b.ids.len();
+    let mut u16_out = vec![0u16; n];
+    // SAFETY: NEON target, valid block with actual widths <= 16.
+    assert!(unsafe {
+        super::neon_narrow::try_unpack_u16_neon(
+            &b.ids,
+            b.starts,
+            &b.raw,
+            luts,
+            b.max_ebits,
+            &mut u16_out,
+        )
+    });
+    assert_eq!(u16_out, want.iter().map(|&w| w as u16).collect::<Vec<_>>());
+
+    let mut u32_out = vec![0u32; n];
+    // SAFETY: As above.
+    assert!(unsafe {
+        super::neon_narrow::try_unpack_u32_neon(
+            &b.ids,
+            b.starts,
+            &b.raw,
+            luts,
+            b.max_ebits,
+            &mut u32_out,
+        )
+    });
+    assert_eq!(u32_out, want.iter().map(|&w| w as u32).collect::<Vec<_>>());
+
+    for tz in [0u8, 7, 23] {
+        let mut f32_out = vec![0.0f32; n];
+        // SAFETY: As above.
+        assert!(unsafe {
+            super::neon_narrow::try_unpack_f32_neon(
+                &b.ids,
+                b.starts,
+                &b.raw,
+                luts,
+                b.max_ebits,
+                tz,
+                &mut f32_out,
+            )
+        });
+        let wm = u32::MAX >> tz;
+        let tb = 1u32 << (31 - tz);
+        for (i, &w) in want.iter().enumerate() {
+            assert_eq!(
+                f32_out[i].to_bits(),
+                ordered_quant_to_f32(w, tz, wm, tb).to_bits()
+            );
+        }
+    }
+}
+
+#[cfg(not(any(
+    all(target_arch = "x86_64", not(miri)),
+    all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little",
+        not(miri)
+    )
+)))]
+fn check_unused_wide_simd_selection(_luts: &DecodeLuts, _b: &Block, _want: &[u64]) {}
 
 #[test]
 fn lanes_in_any_order_stay_in_bounds() {

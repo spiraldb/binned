@@ -365,7 +365,7 @@ pub(super) unsafe fn try_unpack_u16_neon<T: Narrow>(
     max_ebits: u8,
     dst: &mut [T],
 ) -> bool {
-    if syms.len() < 16 || max_ebits > 16 {
+    if syms.len() < 16 || (max_ebits > 16 && !block_fits_width(syms, &luts.eb, 16)) {
         return false;
     }
     let shape = TableShape::of(syms, luts);

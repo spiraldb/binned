@@ -686,8 +686,10 @@ pub(crate) unsafe fn try_unpack_4way_f64(
 ) -> bool {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     if max_ebits > 0 {
-        let fits_single = max_ebits <= MAX_SINGLE_WORD_BITS
-            || block_fits_width(syms, &luts.eb, MAX_SINGLE_WORD_BITS);
+        let can_simd = has_avx512f() || has_avx2();
+        let fits_single = can_simd
+            && (max_ebits <= MAX_SINGLE_WORD_BITS
+                || block_fits_width(syms, &luts.eb, MAX_SINGLE_WORD_BITS));
         if fits_single {
             let block = PackedBlock {
                 syms,
@@ -749,7 +751,7 @@ pub(crate) unsafe fn try_unpack_4way_f64(
                 }
                 return true;
             }
-        } else if tz == 0 && has_bmi2() {
+        } else if max_ebits > MAX_SINGLE_WORD_BITS && tz == 0 && has_bmi2() {
             // SAFETY: BMI2 was checked and the caller upholds the block bounds.
             unsafe {
                 bmi2::unpack_wide_f64(syms, lane_byte_offs, raw_bits, luts, dst);
@@ -822,7 +824,10 @@ pub(crate) unsafe fn try_unpack_4way_f32(
     }
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
-        if max_ebits > 0 && (max_ebits <= 32 || block_fits_width(syms, &luts.eb, 32)) {
+        if max_ebits > 0
+            && (has_avx512f() || has_avx2())
+            && (max_ebits <= 32 || block_fits_width(syms, &luts.eb, 32))
+        {
             let block = PackedBlock {
                 syms,
                 lane_byte_offs,

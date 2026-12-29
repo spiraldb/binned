@@ -52,16 +52,10 @@ pub fn read_lane_offsets(raw_lane_offsets: &[u8], block_idx: usize) -> [usize; 4
 }
 
 // An unaligned field can start seven bits into the first byte.
-#[cfg(all(
-    not(miri),
-    any(
-        target_arch = "x86_64",
-        all(
-            target_arch = "aarch64",
-            target_feature = "neon",
-            target_endian = "little"
-        )
-    )
+#[cfg(any(
+    test,
+    all(not(miri), target_arch = "x86_64"),
+    all(not(miri), target_arch = "aarch64", target_feature = "neon"),
 ))]
 pub(crate) const MAX_U32_BITS: u8 = 32 - 7;
 pub(crate) const MAX_SINGLE_WORD_BITS: u8 = 64 - 7;

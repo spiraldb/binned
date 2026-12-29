@@ -219,7 +219,11 @@ impl Avx2Bmi2 {
         tz: u8,
         dst: &mut [f32],
     ) -> Option<usize> {
-        if !(b.suits_vector_or_scan(MAX_U32_BITS, luts) && super::has_avx2() && super::has_bmi2()) {
+        if !(super::has_avx2()
+            && super::has_bmi2()
+            && b.raw_bits.len() < 1 << 31
+            && b.suits_vector_or_scan(MAX_U32_BITS, luts))
+        {
             return None;
         }
         // SAFETY: `f32` and `u32` have identical layout and every bit pattern is valid.
@@ -232,9 +236,11 @@ impl Avx2Bmi2 {
 impl Kernel<u64> for Avx2Bmi2 {
     #[inline]
     unsafe fn try_unpack(b: PackedBlock<'_>, luts: &DecodeLuts, dst: &mut [u64]) -> Option<usize> {
-        if !(b.suits_vector_or_scan(MAX_SINGLE_WORD_BITS, luts)
-            && super::has_avx2()
-            && super::has_bmi2())
+        if !(super::has_avx2()
+            && super::has_bmi2()
+            && may_support(luts)
+            && b.raw_bits.len() < 1 << 31
+            && b.suits_vector_or_scan(MAX_SINGLE_WORD_BITS, luts))
         {
             return None;
         }
@@ -246,9 +252,11 @@ impl Kernel<u64> for Avx2Bmi2 {
 impl Kernel<i64> for Avx2Bmi2 {
     #[inline]
     unsafe fn try_unpack(b: PackedBlock<'_>, luts: &DecodeLuts, dst: &mut [i64]) -> Option<usize> {
-        if !(b.suits_vector_or_scan(MAX_SINGLE_WORD_BITS, luts)
-            && super::has_avx2()
-            && super::has_bmi2())
+        if !(super::has_avx2()
+            && super::has_bmi2()
+            && may_support(luts)
+            && b.raw_bits.len() < 1 << 31
+            && b.suits_vector_or_scan(MAX_SINGLE_WORD_BITS, luts))
         {
             return None;
         }
@@ -530,7 +538,7 @@ struct Front16 {
 impl<T: Narrow> Kernel<T> for Avx2Bmi2 {
     #[inline]
     unsafe fn try_unpack(b: PackedBlock<'_>, luts: &DecodeLuts, dst: &mut [T]) -> Option<usize> {
-        if !(super::has_avx2() && super::has_bmi2()) {
+        if !(super::has_avx2() && super::has_bmi2() && b.raw_bits.len() < 1 << 31) {
             return None;
         }
         match size_of::<T>() {

@@ -364,7 +364,7 @@ impl Avx512Vbmi2 {
         tz: u8,
         dst: &mut [f64],
     ) -> Option<usize> {
-        if !(b.suits_vector_or_scan(MAX_SINGLE_WORD_BITS, luts) && super::has_avx512_vbmi2()) {
+        if !(super::has_avx512_vbmi2() && b.suits_vector_or_scan(MAX_SINGLE_WORD_BITS, luts)) {
             return None;
         }
         // SAFETY: `f64` and `u64` have identical layout and every bit pattern is valid.
@@ -392,7 +392,7 @@ impl Avx512Vbmi2 {
         tz: u8,
         dst: &mut [f32],
     ) -> Option<usize> {
-        if !(b.suits_vector_or_scan(32, luts) && super::has_avx512_vbmi2()) {
+        if !(super::has_avx512_vbmi2() && b.suits_vector_or_scan(32, luts)) {
             return None;
         }
         // SAFETY: `f32` and `u32` have identical layout and every bit pattern is valid.
@@ -411,7 +411,7 @@ impl Avx512Vbmi2 {
 impl Kernel<u64> for Avx512Vbmi2 {
     #[inline]
     unsafe fn try_unpack(b: PackedBlock<'_>, luts: &DecodeLuts, dst: &mut [u64]) -> Option<usize> {
-        if !(b.suits_vector_or_scan(MAX_SINGLE_WORD_BITS, luts) && super::has_avx512_vbmi2()) {
+        if !(super::has_avx512_vbmi2() && b.suits_vector_or_scan(MAX_SINGLE_WORD_BITS, luts)) {
             return None;
         }
         // SAFETY: The CPU features and widths were checked, and the caller upholds the bounds.
@@ -424,7 +424,7 @@ impl Kernel<u64> for Avx512Vbmi2 {
 impl Kernel<i64> for Avx512Vbmi2 {
     #[inline]
     unsafe fn try_unpack(b: PackedBlock<'_>, luts: &DecodeLuts, dst: &mut [i64]) -> Option<usize> {
-        if !(b.suits_vector_or_scan(MAX_SINGLE_WORD_BITS, luts) && super::has_avx512_vbmi2()) {
+        if !(super::has_avx512_vbmi2() && b.suits_vector_or_scan(MAX_SINGLE_WORD_BITS, luts)) {
             return None;
         }
         // SAFETY: `i64` and `u64` have the same layout.
@@ -440,7 +440,7 @@ impl<T: Narrow> Kernel<T> for Avx512Vbmi2 {
     #[inline]
     unsafe fn try_unpack(b: PackedBlock<'_>, luts: &DecodeLuts, dst: &mut [T]) -> Option<usize> {
         let bits = 8 * size_of::<T>();
-        if !(b.suits_vector_or_scan(bits as u8, luts) && super::has_avx512_vbmi2()) {
+        if !(super::has_avx512_vbmi2() && b.suits_vector_or_scan(bits as u8, luts)) {
             return None;
         }
         let (syms, offs, raw, out) = (b.syms, b.lane_byte_offs, b.raw_bits, dst.as_mut_ptr());
